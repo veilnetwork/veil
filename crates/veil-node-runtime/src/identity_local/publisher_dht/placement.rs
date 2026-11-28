@@ -113,6 +113,35 @@ impl PlacementTracker {
         report
     }
 
+    pub(super) fn offered_on_live_sessions(
+        &self,
+        required_keys: &[[u8; 32]],
+        minimum_sessions: usize,
+        registry: &RwLock<SessionTxRegistry>,
+    ) -> bool {
+        if self.incomplete
+            || !required_keys
+                .iter()
+                .all(|key| self.records.contains_key(key))
+        {
+            return false;
+        }
+        let now = Instant::now();
+        let live = registry.read().unwrap_or_else(|p| p.into_inner());
+        self.records.values().all(|record| {
+            now < record.until
+                && record
+                    .offered
+                    .iter()
+                    .filter(|(peer, registration)| {
+                        live.live_registration(peer) == Some(**registration)
+                    })
+                    .take(minimum_sessions)
+                    .count()
+                    == minimum_sessions
+        })
+    }
+
     fn reconcile_record(
         key: [u8; 32],
         record: &mut Record,
@@ -232,6 +261,28 @@ mod tests {
         assert_ne!(again.query_id, copy.query_id);
         assert_eq!(again.payload, initial.payload);
         assert!(first.try_recv().is_err());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn placement_witness_counts_only_live_registrations_for_the_current_bundle() {
+        let (_, registry, _first, publisher) = setup();
+        let _second = registry.write().unwrap().register([2; 32]);
+        let third = registry.write().unwrap().register([3; 32]);
+        let keys = [[42; 32], [43; 32], [44; 32]];
+        for key in &keys[..2] {
+            publisher.put(*key, vec![1]).await.unwrap();
+        }
+        assert!(!publisher.offered_on_live_sessions(&keys, 3));
+        publisher.put(keys[2], vec![2]).await.unwrap();
+        assert!(publisher.offered_on_live_sessions(&keys, 3));
+        drop(third);
+        assert!(!publisher.offered_on_live_sessions(&keys, 3));
+        let _replacement = registry.write().unwrap().register([3; 32]);
+        assert!(!publisher.offered_on_live_sessions(&keys, 3));
+        assert_eq!(publisher.reconcile_topology().enqueued, keys.len());
+        assert!(publisher.offered_on_live_sessions(&keys, 3));
+        tokio::time::advance(LEASE).await;
+        assert!(!publisher.offered_on_live_sessions(&keys, 3));
     }
 
     #[tokio::test(start_paused = true)]

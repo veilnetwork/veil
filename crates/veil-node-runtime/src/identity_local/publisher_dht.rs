@@ -138,6 +138,22 @@ impl DhtBackedPublisher {
             _ => placement::PlacementReport::default(),
         }
     }
+
+    /// Confirm that the current bundle was offered on live registrations.
+    /// The replication queue does not provide remote storage receipts.
+    pub(crate) fn offered_on_live_sessions(
+        &self,
+        required_keys: &[[u8; 32]],
+        minimum_sessions: usize,
+    ) -> bool {
+        let (Some(tracker), Some(registry)) = (&self.placement, &self.session_tx_registry) else {
+            return false;
+        };
+        tracker
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .offered_on_live_sessions(required_keys, minimum_sessions, registry)
+    }
 }
 
 #[async_trait]

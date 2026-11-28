@@ -7,6 +7,9 @@
 
 use std::sync::Arc;
 use std::time::Duration;
+use veil_proto::identity_document::IdentityDocument;
+use veil_proto::instance_registry::InstanceRegistry;
+use veil_proto::mlkem_cert::MlKemKeyCert;
 
 use super::{NodeRuntime, lock_tasks, supervised_spawn};
 
@@ -111,6 +114,9 @@ impl NodeRuntime {
         let session_tx_registry = Arc::clone(&self.session_tx_registry);
         let sessions_for_first_publish = Arc::clone(&self.session_tx_registry);
         let local_node_id_for_replication = *self.identity.local_identity.node_id.as_bytes();
+        let mobile_leaf = cfg!(any(target_os = "android", target_os = "ios"))
+            && self.dispatcher.role == veil_cfg::NodeRole::Leaf
+            && !self.dispatcher.dht_service;
         // subscribe to routing-table-change notifications so
         // a freshly-joined closer-in-keyspace peer picks up replicas
         // immediately instead of waiting for the next 6h republish.
@@ -319,6 +325,7 @@ impl NodeRuntime {
                 const WARMUP_REPUBLISH_PERIOD: std::time::Duration =
                     std::time::Duration::from_secs(90);
                 const WARMUP_HEALTHY_CONTACTS: usize = 16;
+                const MOBILE_WARMUP_MIN_REPLICAS: usize = 3;
                 const MAX_WARMUP_REPUBLISHES: u32 = 12;
                 let mut warmup_republishes_left = MAX_WARMUP_REPUBLISHES;
 
@@ -790,11 +797,27 @@ impl NodeRuntime {
                             // interval so subsequent `interval.tick`
                             // uses the new period.
                             let contacts = dht_for_density.routing_table_contacts().len();
-                            // Stay in the frequent warmup cadence while the
-                            // routing table is still sparse (and the bound isn't
-                            // exhausted); otherwise use the adaptive steady-state.
+                            // A mobile leaf can have a healthy, deliberately
+                            // small peer set. Keep the first warmup replay, then
+                            // use normal cadence when this bundle was offered
+                            // to several peers that are still live. Topology
+                            // repair keeps publishing to replacement sessions.
+                            let mobile_placement_ready = mobile_leaf
+                                && warmup_republishes_left < MAX_WARMUP_REPUBLISHES
+                                && publisher.offered_on_live_sessions(
+                                    &[
+                                        IdentityDocument::dht_key(sov.node_id()),
+                                        InstanceRegistry::dht_key(&registry.node_id),
+                                        MlKemKeyCert::dht_key(
+                                            sov.node_id(),
+                                            &sov.active_instance_id(),
+                                        ),
+                                    ],
+                                    MOBILE_WARMUP_MIN_REPLICAS,
+                                );
                             let next_period = if warmup_republishes_left > 0
                                 && contacts < WARMUP_HEALTHY_CONTACTS
+                                && !mobile_placement_ready
                             {
                                 warmup_republishes_left -= 1;
                                 WARMUP_REPUBLISH_PERIOD
