@@ -1041,12 +1041,14 @@ impl NodeServices {
         peer: crate::types::PeerConfigEntry,
         session: AttachedDebugSession,
         shutdown: &tokio::sync::watch::Sender<bool>,
+        discovery_peer_target: Option<usize>,
     ) {
         self.spawn_owned_outbound_tasks(shutdown, || {
             crate::outbound_connector::spawn_outbound_peers_with_sessions(
                 std::iter::once((peer, Some(session))),
                 self,
                 shutdown,
+                discovery_peer_target,
             )
         });
     }

@@ -2098,7 +2098,7 @@ async fn fallback_dial_rechecks_target_at_admission_and_can_refill_it() {
     ));
 
     drop(other);
-    let (refilled, _refilled_stream) = timeout(Duration::from_secs(5), async {
+    let (refilled, refilled_stream) = timeout(Duration::from_secs(5), async {
         tokio::join!(dial(), async {
             let (mut stream, _) = listener.accept().await.unwrap();
             handshake(&mut stream).await;
@@ -2109,6 +2109,35 @@ async fn fallback_dial_rechecks_target_at_admission_and_can_refill_it() {
     .unwrap();
     assert!(matches!(refilled, Ok(Some(_))), "{refilled:?}");
     assert_eq!(runtime.sessions().len(), 1);
+
+    // The first authenticated connection is now owned by its reconnect
+    // task. While it drops, another live peer takes its discovery slot.
+    let replacement = wlock!(access.session_tx_registry).register([8; 32]);
+    drop(refilled_stream);
+    timeout(Duration::from_secs(3), async {
+        while !runtime.sessions().is_empty() {
+            sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("old session closes");
+    assert!(
+        timeout(Duration::from_millis(1500), listener.accept())
+            .await
+            .is_err(),
+        "a learned peer must not redial while the fallback target is full"
+    );
+
+    drop(replacement);
+    access.event_bus.publish(veil_proto::EventPayload {
+        kind: veil_proto::event_kind::SESSIONS_CHANGED,
+        payload: vec![],
+    });
+    let (mut reconnected, _) = timeout(Duration::from_millis(1500), listener.accept())
+        .await
+        .expect("a free slot must wake the remembered connector")
+        .unwrap();
+    handshake(&mut reconnected).await;
     shutdown.send_replace(true);
     runtime.stop().await.unwrap();
     let _ = fs::remove_file(path);

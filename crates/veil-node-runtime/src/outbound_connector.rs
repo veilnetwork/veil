@@ -11,7 +11,11 @@ use veil_util::{lock, rlock};
 
 use rand_core::{OsRng, RngCore};
 
-use tokio::{io::AsyncWriteExt, sync::watch, task::JoinHandle};
+use tokio::{
+    io::AsyncWriteExt,
+    sync::{broadcast, watch},
+    task::JoinHandle,
+};
 
 use veil_cfg::NodeRole;
 use veil_dht::iterative::PeerQuerier;
@@ -25,7 +29,10 @@ use veil_proto::{
 use veil_session::manager::RemoteRole;
 
 use crate::runtime::{AttachedDebugSession, NodeServices};
-use crate::types::PeerConfigEntry;
+use crate::{
+    NodeError,
+    types::{PeerConfigEntry, PeerSource},
+};
 
 // Subscriptions belong to the whole connector pass, not the eventual sleep.
 // Notify::notify_waiters does not retain a permit for a later subscription:
@@ -40,6 +47,15 @@ async fn wait_for_retry_wake(
         _ = forced => {},
         _ = gained => {},
     }
+}
+
+async fn wait_for_session_change(changes: &mut broadcast::Receiver<veil_proto::EventPayload>) {
+    while let Ok(event) = changes.recv().await {
+        if event.kind == veil_proto::event_kind::SESSIONS_CHANGED {
+            return;
+        }
+    }
+    // A lagged subscriber rechecks the current live set.
 }
 
 // ── frame builders ────────────────────────────────────────────────────────────
@@ -280,6 +296,7 @@ pub fn spawn_outbound_peers(
         peers.into_iter().map(|peer| (peer, None)),
         access,
         shutdown_tx,
+        None,
     )
 }
 
@@ -287,6 +304,7 @@ pub(crate) fn spawn_outbound_peers_with_sessions(
     peers: impl ExactSizeIterator<Item = (PeerConfigEntry, Option<AttachedDebugSession>)>,
     access: &NodeServices,
     shutdown_tx: &watch::Sender<bool>,
+    discovery_peer_target: Option<usize>,
 ) -> Vec<JoinHandle<()>> {
     let mut handles = Vec::with_capacity(peers.len());
     for (peer, mut initial_session) in peers {
@@ -530,6 +548,26 @@ pub(crate) fn spawn_outbound_peers_with_sessions(
                     }
                     continue;
                 }
+                let peer_target =
+                    discovery_peer_target.filter(|_| attempt.source == PeerSource::Rendezvous);
+                if established.is_none()
+                    && let Some(target) = peer_target
+                {
+                    // Subscribe before checking the live set. A slot can open
+                    // between that check and the task going to sleep.
+                    let mut changes = access.event_bus.subscribe();
+                    if rlock!(access.session_tx_registry).has_at_least_live_peers(target) {
+                        tokio::select! {
+                            _ = shutdown_rx.changed() => break,
+                            _ = forced.as_mut() => {},
+                            _ = wait_for_session_change(&mut changes) => {},
+                            changed = refresh_rx.changed() => {
+                                if changed.is_err() { break; }
+                            }
+                        }
+                        continue;
+                    }
+                }
                 tokio::select! {
                     _ = shutdown_rx.changed() => break,
                     _ = forced.as_mut() => {
@@ -561,7 +599,7 @@ pub(crate) fn spawn_outbound_peers_with_sessions(
                     result = async {
                         match established {
                             Some(session) => Ok(session),
-                            None => access.connect_peer_active(dial_peer_id).await,
+                            None => access.connect_discovered_peer(dial_peer_id, peer_target).await,
                         }
                     } => {
                         match result {
@@ -1053,6 +1091,7 @@ pub(crate) fn spawn_outbound_peers_with_sessions(
                                 // subsequent reconnects are cheap (TCP+handshake
                                 // only, no DHT seed work).
                             }
+                            Err(NodeError::DiscoveryPeerTargetMet) => continue,
                             Err(err) => {
                                 // scale backoff when local battery is low.
                                 let battery = crate::runtime::local_battery_level();
