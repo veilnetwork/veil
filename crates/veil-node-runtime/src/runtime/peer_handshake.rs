@@ -1272,6 +1272,17 @@ pub async fn register_connection_session(
         });
     }
 
+    let peer_requests_reduced_gossip = runtime.dispatcher.role == NodeRole::Core
+        && pending_peer_state.entry.remote_role == RemoteRole::Leaf
+        && remote_identity.remote_caps_stated
+        && pending_peer_state
+            .entry
+            .remote_capabilities
+            .requests_reduced_route_gossip();
+    let local_mobile_leaf = cfg!(any(target_os = "android", target_os = "ios"))
+        && runtime.dispatcher.role == NodeRole::Leaf
+        && !runtime.dispatcher.dht_service;
+
     let (reserved_outbox_rx, referral_session) = {
         // Hard-reject only when even the referral headroom above the data cap
         // is full; otherwise accept (a session at/above max_concurrent is a
@@ -1405,10 +1416,7 @@ pub async fn register_connection_session(
                 reg.set_reduced_route_gossip_owned(
                     &remote_nid,
                     &session_owner,
-                    runtime.dispatcher.role == NodeRole::Core
-                        && entry.remote_role == RemoteRole::Leaf
-                        && remote_identity.remote_caps_stated
-                        && entry.remote_capabilities.requests_reduced_route_gossip(),
+                    peer_requests_reduced_gossip,
                 );
             }
             if evicted_open && rx.is_some() {
@@ -1696,6 +1704,11 @@ pub async fn register_connection_session(
                                 handle,
                                 runtime.handoff.parallel.clone(),
                             );
+                            let offer = if local_mobile_leaf || peer_requests_reduced_gossip {
+                                offer.with_idle_pool()
+                            } else {
+                                offer
+                            };
                             let offer = if remote_identity.supports_reliable_parallel {
                                 offer.with_reliable()
                             } else {
