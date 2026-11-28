@@ -2490,7 +2490,15 @@ impl FrameDispatcher {
             recursive_query_type::FIND_VALUE => {
                 if let Some(mut value) = self.dht.get_local(&q.target_key) {
                     trace_query("local_value", 0, 0);
-                    if value.get(..2)
+                    if veil_proto::identity_document::document_matches_cache_query(
+                        &value,
+                        &q.query_id,
+                        &q.payload,
+                    ) {
+                        // The querying node already has these bytes. An empty
+                        // signed response completes this replica's query.
+                        value.clear();
+                    } else if value.get(..2)
                         == Some(&veil_crypto::space_discovery::SPACE_DISCOVERY_DHT_MAGIC[..])
                         || value.get(..2)
                             == Some(
@@ -4516,6 +4524,76 @@ mod push_owned_tests {
             rx.try_recv().is_err(),
             "must not push records owned by a different node_id",
         );
+    }
+
+    #[test]
+    fn recursive_document_reply_omits_only_exact_cached_bytes() {
+        use crate::DispatchResult;
+        use ed25519_dalek::Verifier as _;
+        use veil_proto::{
+            identity_document::document_cache_query,
+            routing::{RecursiveQueryPayload, RecursiveResponsePayload, recursive_query_type},
+        };
+
+        let mut dispatcher = make_test_dispatcher(NodeRole::Core);
+        let signer = Arc::new(SigningKey::from_bytes(&[0x57; 32]));
+        Arc::get_mut(&mut dispatcher.crypto)
+            .unwrap()
+            .local_signing_key = Some(Arc::clone(&signer));
+        let mut reg = SessionTxRegistry::new();
+        let sender = [0x33; 32];
+        let mut rx = reg.register(sender);
+        dispatcher.session_tx_registry = Some(Arc::new(RwLock::new(reg)));
+        let key = [0x34; 32];
+        let known = b"ID\x01test document";
+        let mut query = RecursiveQueryPayload {
+            query_id: [1; 16],
+            target_key: key,
+            reply_to: sender,
+            ttl: 5,
+            query_type: recursive_query_type::FIND_VALUE,
+            reply_port: 0,
+            payload: vec![],
+        };
+
+        for (index, value, cached, expected) in [
+            (1, known.as_slice(), None, known.as_slice()),
+            (2, known, Some(known.as_slice()), b""),
+            (
+                3,
+                b"ID\x01new document",
+                Some(known.as_slice()),
+                b"ID\x01new document",
+            ),
+            (
+                4,
+                b"other record",
+                Some(b"other record".as_slice()),
+                b"other record",
+            ),
+        ] {
+            dispatcher.dht.store_local(key, value.to_vec());
+            query.query_id = [index; 16];
+            query.payload = cached
+                .map(|bytes| document_cache_query(&query.query_id, &blake3::hash(bytes)))
+                .unwrap_or_default();
+            assert!(matches!(
+                dispatcher.handle_recursive_query(&query.encode(), sender.into()),
+                DispatchResult::NoResponse
+            ));
+            let (_, frame) = rx.try_recv().expect("recursive response");
+            let reply =
+                RecursiveResponsePayload::decode(&frame[veil_proto::HEADER_SIZE..]).unwrap();
+            assert_eq!(reply.query_id, query.query_id);
+            assert_eq!(&reply.payload, expected);
+            signer
+                .verifying_key()
+                .verify(
+                    &reply.signable_bytes(),
+                    &ed25519_dalek::Signature::from_bytes(&reply.signature),
+                )
+                .unwrap();
+        }
     }
 
     ///round 7 / : when `handle_recursive_response`

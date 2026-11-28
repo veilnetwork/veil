@@ -49,7 +49,7 @@ use veil_identity::mlkem_fanout::{VerifiedMlkemCert, verify_mlkem_cert, verify_r
 use veil_identity::verify::verify_identity_document;
 use veil_observability::NodeLogger;
 use veil_proto::header::FrameHeader;
-use veil_proto::identity_document::IdentityDocument;
+use veil_proto::identity_document::{IdentityDocument, document_cache_query};
 use veil_proto::instance_registry::{INSTANCE_REGISTRY_SIG_CONTEXT, InstanceRegistry};
 use veil_proto::mlkem_cert::MlKemKeyCert;
 use veil_proto::relay_key::RelayKeyRecord;
@@ -798,7 +798,7 @@ impl DhtMlKemEkResolver {
                     .candidates
                     .get_or_init(|| {
                         self.collect_document_candidates(
-                            doc_key,
+                            target_node_id,
                             wave.walk
                                 .deadline
                                 .saturating_duration_since(tokio::time::Instant::now()),
@@ -807,7 +807,7 @@ impl DhtMlKemEkResolver {
                     .await
                     .clone()
             } else {
-                self.collect_document_candidates(doc_key, self.step_timeout)
+                self.collect_document_candidates(target_node_id, self.step_timeout)
                     .await
             };
             // Shared bytes are candidates only. No caller may repair the mirror
@@ -905,7 +905,12 @@ impl DhtMlKemEkResolver {
         self.observe_document_ready(&doc).await.then_some(doc)
     }
 
-    async fn collect_document_candidates(&self, key: [u8; 32], timeout: Duration) -> Vec<Vec<u8>> {
+    async fn collect_document_candidates(
+        &self,
+        node_id: [u8; 32],
+        timeout: Duration,
+    ) -> Vec<Vec<u8>> {
+        let key = IdentityDocument::dht_key(&node_id);
         if timeout.is_zero() {
             // A replacement initializer inherits an already-expired wave.
             // Preserve its local candidate without issuing already-late queries.
@@ -916,7 +921,16 @@ impl DhtMlKemEkResolver {
                 .into_iter()
                 .collect();
         }
-        recursive_key_material_candidates(
+        // Keep the bytes used for the hint even if another lookup changes the
+        // floor while this wave awaits network responses. Every caller still
+        // compares the current floor and checks freshness and authorization.
+        let floor = &self.cert_store.document_floor;
+        let known = floor
+            .current(&node_id)
+            .filter(|doc| doc.valid_until_unix >= unix_now() && floor.is_durable(&node_id))
+            .map(|doc| doc.encode());
+        let digest = known.as_deref().map(blake3::hash);
+        let mut candidates = recursive_dht_get_candidates(
             &self.dht,
             &self.session_tx_registry,
             &self.pending_recursive,
@@ -924,9 +938,17 @@ impl DhtMlKemEkResolver {
             key,
             timeout,
             veil_proto::budget::DHT_REPLICATION_K,
+            Some(CandidateRetry::staggered(0, None)),
+            digest.as_ref(),
             |b| IdentityDocument::decode(b).is_ok(),
         )
-        .await
+        .await;
+        if let Some(known) = known
+            && !candidates.contains(&known)
+        {
+            candidates.push(known);
+        }
+        candidates
     }
 
     /// Resolve + verify the recipient's current ML-KEM cert — the full
@@ -2072,6 +2094,7 @@ where
         timeout,
         max_peers,
         Some(CandidateRetry::staggered(0, None)),
+        None,
         is_valid,
     )
     .await
@@ -2106,6 +2129,7 @@ pub(crate) async fn recursive_dht_get_candidates<F>(
     timeout: Duration,
     max_peers: usize,
     retry: Option<CandidateRetry<'_>>,
+    known_document: Option<&blake3::Hash>,
     is_valid: F,
 ) -> Vec<Vec<u8>>
 where
@@ -2143,7 +2167,9 @@ where
             ttl: 40,
             query_type: recursive_query_type::FIND_VALUE,
             reply_port: 0,
-            payload: vec![],
+            payload: known_document
+                .map(|digest| document_cache_query(&query_id, digest))
+                .unwrap_or_default(),
         };
         let q_bytes = q.encode();
         let mut hdr = FrameHeader::new(
@@ -2856,6 +2882,7 @@ mod tests {
                 [0x73; 32],
                 std::time::Duration::from_secs(60),
                 1,
+                None,
                 None,
                 |_| true,
             ));
@@ -3628,6 +3655,7 @@ mod tests {
             Duration::from_secs(3),
             1,
             None,
+            None,
             |_| false,
         ));
         assert!(poll_family_to_stall(lookup.as_mut()).is_pending());
@@ -3734,6 +3762,76 @@ mod tests {
         assert!(lock!(resolver.pending_recursive).is_empty());
     }
 
+    #[tokio::test]
+    async fn document_cache_reply_preserves_known_and_newer_candidates() {
+        use ed25519_dalek::{Signer as _, SigningKey};
+        use veil_proto::identity_document::{DOC_SIG_CONTEXT, document_matches_cache_query};
+
+        let signer = current_cert_signer(0x7b);
+        let target = signer.doc.node_id;
+        let known = signer.doc.encode();
+        let mut fresh = signer.doc.clone();
+        fresh.issued_at_unix += 1;
+        let mut message = DOC_SIG_CONTEXT.to_vec();
+        message.extend_from_slice(&fresh.canonical_signing_bytes());
+        fresh.document_sig = SigningKey::from_bytes(&[0x7b ^ 0xff; 32])
+            .sign(&message)
+            .to_bytes()
+            .to_vec();
+        let dht = Arc::new(KademliaService::new([1; 32]));
+        dht.store_local(IdentityDocument::dht_key(&target), known.clone());
+        let resolver = make_test_resolver(Arc::clone(&dht));
+        assert_eq!(
+            resolver.fetch_verified_document(target, None).await,
+            Some(signer.doc)
+        );
+        let (mut a, mut b) = {
+            let mut reg = wlock!(resolver.session_tx_registry);
+            (reg.register([2; 32]), reg.register([3; 32]))
+        };
+
+        // Compact responses leave the verified document usable. A newer
+        // replica subsequently updates it even after the first empty answer.
+        let updated = fresh.encode();
+        for (response, expected) in [
+            (vec![], known.as_slice()),
+            (updated.clone(), updated.as_slice()),
+        ] {
+            dht.delete_local(&IdentityDocument::dht_key(&target));
+            let mut lookup = Box::pin(resolver.fetch_verified_document(target, None));
+            assert!(poll_family_to_stall(lookup.as_mut()).is_pending());
+            let (_, frame) = a.try_recv().unwrap();
+            let qa = RecursiveQueryPayload::decode(&frame[veil_proto::HEADER_SIZE..]).unwrap();
+            let (_, frame) = b.try_recv().unwrap();
+            let qb = RecursiveQueryPayload::decode(&frame[veil_proto::HEADER_SIZE..]).unwrap();
+            assert!(document_matches_cache_query(
+                &known,
+                &qa.query_id,
+                &qa.payload
+            ));
+            assert!(document_matches_cache_query(
+                &known,
+                &qb.query_id,
+                &qb.payload
+            ));
+            assert_ne!(qa.payload, qb.payload);
+            lock!(resolver.pending_recursive)
+                .remove(&qa.query_id)
+                .unwrap()
+                .tx
+                .send(vec![])
+                .unwrap();
+            assert!(poll_family_to_stall(lookup.as_mut()).is_pending());
+            lock!(resolver.pending_recursive)
+                .remove(&qb.query_id)
+                .unwrap()
+                .tx
+                .send(response)
+                .unwrap();
+            assert_eq!(lookup.await.unwrap().encode(), expected);
+        }
+    }
+
     #[tokio::test(start_paused = true)]
     async fn candidate_retry_is_once_only_and_never_extends_the_deadline() {
         let resolver = make_test_resolver(Arc::new(KademliaService::new([1; 32])));
@@ -3780,6 +3878,7 @@ mod tests {
             Duration::from_secs(3),
             1,
             Some(CandidateRetry::staggered(0, Some(&seen))),
+            None,
             |value| value == [4],
         ));
         assert!(poll_family_to_stall(lookup.as_mut()).is_pending());
@@ -5747,6 +5846,7 @@ mod tests {
             key,
             Duration::from_secs(1),
             2,
+            None,
             None,
             |_| true,
         )

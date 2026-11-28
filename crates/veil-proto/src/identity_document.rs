@@ -42,6 +42,27 @@ use super::cursor::{read_array, read_bytes, read_u8, read_u16, read_u64};
 /// "ID" — identifies an IdentityDocument value in DHT.
 pub const IDENTITY_DOCUMENT_MAGIC: [u8; 2] = *b"ID";
 
+const DOCUMENT_CACHE_QUERY: &[u8; 3] = b"ID\x01";
+
+/// Optional recursive FIND_VALUE request data for an IdentityDocument that the
+/// caller already has. Bind the digest to the query ID so each walk has its own
+/// tag. Responders with other bytes still return their full document.
+pub fn document_cache_query(query_id: &[u8; 16], digest: &blake3::Hash) -> Vec<u8> {
+    let tag = blake3::keyed_hash(digest.as_bytes(), query_id);
+    [DOCUMENT_CACHE_QUERY.as_slice(), tag.as_bytes()].concat()
+}
+
+/// A match only omits transmission of the exact requested bytes. The caller
+/// still verifies its copy and compares the other replicas' responses.
+pub fn document_matches_cache_query(value: &[u8], query_id: &[u8; 16], payload: &[u8]) -> bool {
+    let Some(tag) = payload.strip_prefix(DOCUMENT_CACHE_QUERY) else {
+        return false;
+    };
+    tag.len() == blake3::OUT_LEN
+        && value.starts_with(&IDENTITY_DOCUMENT_MAGIC)
+        && tag == blake3::keyed_hash(blake3::hash(value).as_bytes(), query_id).as_bytes()
+}
+
 /// Wire-format version.
 pub const IDENTITY_DOCUMENT_V1: u8 = 1;
 

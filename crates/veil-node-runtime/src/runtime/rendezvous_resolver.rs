@@ -410,6 +410,7 @@ pub(super) async fn resolve_fresh_rendezvous_ads(
                 // all three instead of accepting whichever seed replies first.
                 veil_proto::budget::DHT_REPLICATION_K,
                 retry,
+                None,
                 move |bytes| {
                     let candidate = decode_rendezvous_ad(bytes)
                         .ok()
@@ -634,6 +635,7 @@ async fn lookup_receiver_documents(
         timeout,
         veil_proto::budget::DHT_REPLICATION_K,
         mailbox.then(|| CandidateRetry::staggered(0, None)),
+        None,
         |bytes| {
             IdentityDocument::decode(bytes).is_ok_and(|doc| {
                 doc.node_id == receiver_id
