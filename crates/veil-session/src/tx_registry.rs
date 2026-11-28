@@ -78,6 +78,13 @@ pub const DEFAULT_TX_QUEUE_DEPTH: usize = 4096;
 /// late teardown prove it is stale instead of deleting the replacement.
 pub type SessionTxOwner = [u8; 32];
 
+/// The recipients of an announcement or withdrawal.
+#[derive(Clone, Copy)]
+pub enum RouteUpdateAudience {
+    FullFeedAndRequesters,
+    Requesters,
+}
+
 const NEIGHBOR_OFFER_REPEAT_INTERVAL: Duration = Duration::from_secs(30);
 const MAX_RECENT_NEIGHBOR_OFFERS: usize = 32;
 const MAX_REQUESTED_ROUTES: usize = 256;
@@ -565,11 +572,16 @@ impl SessionTxRegistry {
     }
 
     /// Keep withdrawals flowing while the peer's query is still in flight.
-    pub fn note_route_request(&self, peer: &NodeIdBytes, target: NodeIdBytes) {
+    pub fn note_route_request(
+        &self,
+        peer: &NodeIdBytes,
+        target: NodeIdBytes,
+        track_full_feed_peer: bool,
+    ) {
         if let Some(entry) = self
             .senders
             .get(peer)
-            .filter(|entry| entry.reduced_route_gossip)
+            .filter(|entry| track_full_feed_peer || entry.reduced_route_gossip)
         {
             record_route_interest(
                 &mut entry
@@ -584,17 +596,19 @@ impl SessionTxRegistry {
     /// A peer can cache the route delivered in an on-demand response. Remember
     /// that destination until this session ends so future updates reach it.
     /// If the bounded set fills, resume full gossip rather than forget a
-    /// route for which the peer may still need a withdrawal.
+    /// route for which the peer may still need a withdrawal. A non-serving
+    /// leaf also tracks requests from peers that normally receive gossip.
     pub fn send_route_response_to(
         &self,
         peer: &NodeIdBytes,
         target: NodeIdBytes,
         bytes: Vec<u8>,
+        track_full_feed_peer: bool,
     ) -> bool {
         let Some(entry) = self.senders.get(peer) else {
             return false;
         };
-        if !entry.reduced_route_gossip {
+        if !track_full_feed_peer && !entry.reduced_route_gossip {
             return self.send_to(peer, INTERACTIVE, bytes);
         }
         let mut requested = entry
@@ -1131,19 +1145,20 @@ impl SessionTxRegistry {
         });
     }
 
-    /// Broadcast a route change to peers taking the full feed and to peers
-    /// that queried this destination. Requests, responses, and a neighbor's
-    /// own availability continue to use their directed or control paths.
+    /// Send a route change to peers that queried this destination and, for
+    /// routes previously announced as gossip, to those taking the full feed.
     pub fn send_route_gossip_except(
         &self,
         origin: &NodeIdBytes,
         excluded: &[NodeIdBytes],
+        audience: RouteUpdateAudience,
         priority: u8,
         bytes: veil_bufpool::PooledShared,
     ) {
         self.send_to_matching(priority, bytes, |peer, entry| {
             !excluded.contains(peer)
-                && (!entry.reduced_route_gossip
+                && ((matches!(audience, RouteUpdateAudience::FullFeedAndRequesters)
+                    && !entry.reduced_route_gossip)
                     || entry
                         .requested_routes
                         .lock()
