@@ -38,7 +38,7 @@
 
 use std::collections::{HashMap, HashSet};
 use std::sync::{
-    Arc, Mutex,
+    Arc, Mutex, RwLock,
     atomic::{AtomicU64, Ordering},
 };
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
@@ -761,17 +761,55 @@ impl SessionTxRegistry {
     /// Returns local queue admission, not remote delivery. Ordinary routing,
     /// responses and transit use their existing send APIs.
     pub fn send_local_replication(
-        registry: &Arc<std::sync::RwLock<Self>>,
+        registry: &Arc<RwLock<Self>>,
         peer_id: NodeIdBytes,
         bytes: Vec<u8>,
     ) -> bool {
+        Self::enqueue_local_replication(registry, peer_id, None, None, bytes)
+    }
+
+    /// Publish the latest value of a locally owned DHT record. If the same
+    /// destination and key are still queued, update that slot before it is sent.
+    pub fn send_latest_local_replication(
+        registry: &Arc<RwLock<Self>>,
+        peer_id: NodeIdBytes,
+        key: [u8; 32],
+        generation: u64,
+        bytes: Vec<u8>,
+    ) -> bool {
+        Self::enqueue_local_replication(registry, peer_id, None, Some((key, generation)), bytes)
+    }
+
+    /// A placement offer belongs to the registration the tracker recorded.
+    /// Its successor will receive its own repair if it needs a copy.
+    pub fn send_local_replication_for_registration(
+        registry: &Arc<RwLock<Self>>,
+        peer_id: NodeIdBytes,
+        registration: u64,
+        bytes: Vec<u8>,
+    ) -> bool {
+        Self::enqueue_local_replication(registry, peer_id, Some(registration), None, bytes)
+    }
+
+    fn enqueue_local_replication(
+        registry: &Arc<RwLock<Self>>,
+        peer_id: NodeIdBytes,
+        registration: Option<u64>,
+        publication: Option<([u8; 32], u64)>,
+        bytes: Vec<u8>,
+    ) -> bool {
         let guard = registry.read().unwrap_or_else(|p| p.into_inner());
-        if !guard.has_session(&peer_id) {
+        let Some(live) = guard.live_registration(&peer_id) else {
+            return false;
+        };
+        if registration.is_some_and(|expected| expected != live) {
             return false;
         }
         let accepted = guard.replication.enqueue(
             Arc::downgrade(registry),
             peer_id,
+            registration,
+            publication,
             bytes,
             Arc::clone(&guard.drops_total),
         );

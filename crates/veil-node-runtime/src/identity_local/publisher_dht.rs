@@ -182,6 +182,30 @@ pub(crate) fn replicate_dht_value(
     dht_key: [u8; 32],
     value: Vec<u8>,
 ) {
+    queue_dht_value(dht, tx_reg, local_node_id, dht_key, value, None);
+}
+
+/// Advertise the newest local rendezvous slot, replacing an older version if
+/// it has not yet left the local publication queue.
+pub(crate) fn replicate_latest_dht_value(
+    dht: &Arc<KademliaService>,
+    tx_reg: &Arc<RwLock<SessionTxRegistry>>,
+    local_node_id: [u8; 32],
+    dht_key: [u8; 32],
+    value: Vec<u8>,
+    generation: u64,
+) {
+    queue_dht_value(dht, tx_reg, local_node_id, dht_key, value, Some(generation));
+}
+
+fn queue_dht_value(
+    dht: &Arc<KademliaService>,
+    tx_reg: &Arc<RwLock<SessionTxRegistry>>,
+    local_node_id: [u8; 32],
+    dht_key: [u8; 32],
+    value: Vec<u8>,
+    generation: Option<u64>,
+) {
     let candidates = replication_targets(dht, tx_reg, local_node_id, dht_key);
     if candidates.is_empty() {
         return;
@@ -190,7 +214,17 @@ pub(crate) fn replicate_dht_value(
     // Own best-effort records retain the same aggregate paced BACKGROUND
     // queue; interactive resolves and opaque relay transit are untouched.
     for peer in candidates {
-        let _ = SessionTxRegistry::send_local_replication(tx_reg, peer, frame.clone());
+        if let Some(generation) = generation {
+            SessionTxRegistry::send_latest_local_replication(
+                tx_reg,
+                peer,
+                dht_key,
+                generation,
+                frame.clone(),
+            );
+        } else {
+            SessionTxRegistry::send_local_replication(tx_reg, peer, frame.clone());
+        }
     }
 }
 

@@ -139,7 +139,12 @@ impl PlacementTracker {
             // recursive STORE may have visited this peer before it was eligible.
             let bytes = frame
                 .get_or_insert_with(|| super::encode_replication(local, key, record.value.clone()));
-            let admitted = SessionTxRegistry::send_local_replication(registry, peer, bytes.clone());
+            let admitted = SessionTxRegistry::send_local_replication_for_registration(
+                registry,
+                peer,
+                registration,
+                bytes.clone(),
+            );
             let unchanged = registry
                 .read()
                 .unwrap_or_else(|p| p.into_inner())
@@ -227,6 +232,24 @@ mod tests {
         assert_ne!(again.query_id, copy.query_id);
         assert_eq!(again.payload, initial.payload);
         assert!(first.try_recv().is_err());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn queued_placement_is_not_replayed_into_a_replacement_session() {
+        let (_, registry, _first, publisher) = setup();
+        let key = [42; 32];
+        publisher.put(key, vec![7; 100]).await.unwrap();
+        // Replace the session before yielding to the replication worker.
+        let mut replacement = registry.write().unwrap().register([1; 32]);
+        assert_eq!(publisher.reconcile_topology().enqueued, 1);
+        let current = receive(&mut replacement).await;
+        assert_eq!((current.target_key, current.payload), (key, vec![7; 100]));
+        assert!(
+            tokio::time::timeout(Duration::from_secs(1), replacement.recv())
+                .await
+                .is_err(),
+            "the superseded placement must not also reach the replacement"
+        );
     }
 
     #[tokio::test(start_paused = true)]

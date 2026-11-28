@@ -1,5 +1,6 @@
 //! Pace this node's own best-effort background records across all neighbors.
 //! Independent of calls, remote priorities and forwarded traffic.
+use std::collections::HashMap;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, RwLock, Weak};
 use std::time::Duration;
@@ -17,15 +18,22 @@ const MAX_WAIT: Duration = Duration::from_secs(60);
 
 struct Record {
     peer: NodeIdBytes,
+    payload: Mutex<Option<Payload>>,
+}
+
+struct Payload {
+    registration: Option<u64>,
+    generation: u64,
     bytes: Vec<u8>,
     queued_at: Instant,
-    _permit: OwnedSemaphorePermit,
+    permit: OwnedSemaphorePermit,
 }
 
 #[derive(Debug)]
 struct Worker {
-    sender: mpsc::Sender<Record>,
+    sender: mpsc::Sender<Arc<Record>>,
     abort: AbortHandle,
+    pending: HashMap<(NodeIdBytes, [u8; 32]), Weak<Record>>,
 }
 
 impl Drop for Worker {
@@ -56,13 +64,12 @@ impl LocalReplication {
         &self,
         registry: Weak<RwLock<SessionTxRegistry>>,
         peer: NodeIdBytes,
+        registration: Option<u64>,
+        publication: Option<([u8; 32], u64)>,
         bytes: Vec<u8>,
         dropped: Arc<AtomicU64>,
     ) -> bool {
         let Ok(cost) = u32::try_from(bytes.len().max(1)) else {
-            return false;
-        };
-        let Ok(permit) = Arc::clone(&self.bytes).try_acquire_many_owned(cost) else {
             return false;
         };
         let mut worker = self.worker.lock().unwrap_or_else(|p| p.into_inner());
@@ -80,46 +87,105 @@ impl LocalReplication {
             *worker = Some(Worker {
                 sender,
                 abort: task.abort_handle(),
+                pending: HashMap::new(),
             });
         }
-        worker
-            .as_ref()
-            .unwrap()
-            .sender
-            .try_send(Record {
-                peer,
+        let worker = worker.as_mut().unwrap();
+        let key = publication.map(|(key, _)| (peer, key));
+        let generation = publication.map_or(0, |(_, generation)| generation);
+        if let Some(key) = key {
+            worker
+                .pending
+                .retain(|_, record| record.strong_count() != 0);
+            if let Some(record) = worker.pending.get(&key).and_then(Weak::upgrade) {
+                let mut pending = record.payload.lock().unwrap_or_else(|p| p.into_inner());
+                if let Some(payload) = pending.as_mut() {
+                    if generation < payload.generation {
+                        // A slower signer may finish after the newer batch.
+                        return true;
+                    }
+                    // Update a queued slot in place. It keeps its position and
+                    // can be replaced even if there are no free frame slots.
+                    let reserved = payload.permit.num_permits();
+                    let cost = cost as usize;
+                    if cost > reserved {
+                        let Ok(extra) = Arc::clone(&self.bytes)
+                            .try_acquire_many_owned((cost - reserved) as u32)
+                        else {
+                            return false;
+                        };
+                        payload.permit.merge(extra);
+                    } else if cost < reserved {
+                        drop(payload.permit.split(reserved - cost));
+                    }
+                    payload.registration = registration;
+                    payload.generation = generation;
+                    payload.bytes = bytes;
+                    payload.queued_at = Instant::now();
+                    return true;
+                }
+            }
+        }
+        let Ok(permit) = Arc::clone(&self.bytes).try_acquire_many_owned(cost) else {
+            return false;
+        };
+        let record = Arc::new(Record {
+            peer,
+            payload: Mutex::new(Some(Payload {
+                registration,
+                generation,
                 bytes,
                 queued_at: Instant::now(),
-                _permit: permit,
-            })
-            .is_ok()
+                permit,
+            })),
+        });
+        if worker.sender.try_send(record.clone()).is_err() {
+            return false;
+        }
+        if let Some(key) = key {
+            worker.pending.insert(key, Arc::downgrade(&record));
+        }
+        true
     }
 }
 
 async fn drain(
     registry: Weak<RwLock<SessionTxRegistry>>,
-    mut records: mpsc::Receiver<Record>,
+    mut records: mpsc::Receiver<Arc<Record>>,
     dropped: Arc<AtomicU64>,
 ) {
     let mut ready = Instant::now();
     while let Some(record) = records.recv().await {
-        if ready > record.queued_at + MAX_WAIT {
-            dropped.fetch_add(1, Ordering::Relaxed);
-            continue;
-        }
         tokio::time::sleep_until(ready).await;
+        let payload = record
+            .payload
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .take()
+            .unwrap();
         let now = Instant::now();
-        if now.saturating_duration_since(record.queued_at) > MAX_WAIT {
+        if now.saturating_duration_since(payload.queued_at) > MAX_WAIT {
             dropped.fetch_add(1, Ordering::Relaxed);
             continue;
         }
-        let cost = record.bytes.len().max(1);
+        let cost = payload.bytes.len().max(1);
         let sent = {
             let Some(registry) = registry.upgrade() else {
                 return;
             };
             let guard = registry.read().unwrap_or_else(|p| p.into_inner());
-            guard.send_to(&record.peer, veil_proto::priority::BACKGROUND, record.bytes)
+            if payload
+                .registration
+                .is_some_and(|expected| guard.live_registration(&record.peer) != Some(expected))
+            {
+                false
+            } else {
+                guard.send_to(
+                    &record.peer,
+                    veil_proto::priority::BACKGROUND,
+                    payload.bytes,
+                )
+            }
         };
         // Actual emission time, not planned deadlines: a stalled executor must
         // not release accumulated catch-up credit as another publication burst.
@@ -173,6 +239,107 @@ mod tests {
         let second = b.recv().await.unwrap();
         assert_eq!(second.0, BACKGROUND);
         assert_eq!(&second.1[..], &[2; 1024]);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_paced_record_sends_only_its_latest_value_for_each_peer_and_key() {
+        let (registry, mut a, mut b) = setup();
+        assert!(SessionTxRegistry::send_local_replication(
+            &registry,
+            [1; 32],
+            vec![0; 1024]
+        ));
+        assert_eq!(a.recv().await.unwrap().1.len(), 1024);
+        let key = [3; 32];
+        assert!(SessionTxRegistry::send_latest_local_replication(
+            &registry,
+            [1; 32],
+            key,
+            1,
+            vec![1; 1024]
+        ));
+        tokio::task::yield_now().await;
+        assert!(SessionTxRegistry::send_latest_local_replication(
+            &registry,
+            [1; 32],
+            key,
+            2,
+            vec![2; 128]
+        ));
+        assert!(SessionTxRegistry::send_latest_local_replication(
+            &registry,
+            [1; 32],
+            key,
+            1,
+            vec![1; 64]
+        ));
+        assert!(SessionTxRegistry::send_latest_local_replication(
+            &registry,
+            [2; 32],
+            key,
+            1,
+            vec![3; 128]
+        ));
+        assert!(SessionTxRegistry::send_latest_local_replication(
+            &registry,
+            [1; 32],
+            [4; 32],
+            1,
+            vec![4; 128]
+        ));
+        assert_eq!(&a.recv().await.unwrap().1[..], &[2; 128]);
+        assert_eq!(&b.recv().await.unwrap().1[..], &[3; 128]);
+        assert_eq!(&a.recv().await.unwrap().1[..], &[4; 128]);
+        assert!(
+            tokio::time::timeout(Duration::from_secs(1), a.recv())
+                .await
+                .is_err()
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn replacement_reuses_a_full_queue_slot_and_rebalances_its_byte_permit() {
+        let (registry, mut a, _) = setup();
+        let key = [3; 32];
+        assert!(SessionTxRegistry::send_latest_local_replication(
+            &registry,
+            [1; 32],
+            key,
+            1,
+            vec![1; MAX_PENDING_BYTES]
+        ));
+        assert!(!SessionTxRegistry::send_local_replication(
+            &registry,
+            [1; 32],
+            vec![1]
+        ));
+        assert!(SessionTxRegistry::send_latest_local_replication(
+            &registry,
+            [1; 32],
+            key,
+            2,
+            vec![2]
+        ));
+        for _ in 1..MAX_PENDING_FRAMES {
+            assert!(SessionTxRegistry::send_local_replication(
+                &registry,
+                [1; 32],
+                vec![3]
+            ));
+        }
+        assert!(!SessionTxRegistry::send_local_replication(
+            &registry,
+            [1; 32],
+            vec![4]
+        ));
+        assert!(SessionTxRegistry::send_latest_local_replication(
+            &registry,
+            [1; 32],
+            key,
+            3,
+            vec![5; 128]
+        ));
+        assert_eq!(&a.recv().await.unwrap().1[..], &[5; 128]);
     }
 
     #[tokio::test(start_paused = true)]

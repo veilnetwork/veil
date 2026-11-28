@@ -1347,12 +1347,13 @@ impl NodeRuntime {
             if let Some(tx_reg) = session_tx_registry
                 && entry.ephemeral_ad_identity.is_none()
             {
-                crate::identity_local::publisher_dht::replicate_dht_value(
+                crate::identity_local::publisher_dht::replicate_latest_dht_value(
                     dht,
                     tx_reg,
                     receiver_node_id,
                     dht_key,
                     bytes.clone(),
+                    valid_from,
                 );
             }
             dht.store_local(dht_key, bytes);
