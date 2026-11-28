@@ -12,7 +12,7 @@
 //! Each helper captures the state it needs via `Arc::clone` and
 //! installs the resulting JoinHandle on `self.tasks`.
 
-use std::sync::Arc;
+use std::{collections::HashMap, sync::Arc};
 use veil_util::{lock, rlock, wlock};
 
 use crate::types::{NodeIdBytes, PeerConfigEntry, PeerId};
@@ -426,18 +426,6 @@ pub(crate) type LiveSessions = Arc<
     std::sync::Mutex<std::collections::BTreeMap<crate::types::LinkId, crate::types::SessionInfo>>,
 >;
 
-/// True iff there is an Active session to `node_id`.
-fn rendezvous_session_live(live: &LiveSessions, node_id: &[u8; 32]) -> bool {
-    let g = lock!(live);
-    g.values().any(|info| {
-        info.state == crate::types::SessionState::Active
-            && info
-                .node_id
-                .as_ref()
-                .is_some_and(|n| n.as_bytes() == node_id)
-    })
-}
-
 /// True iff `node_id` has a relay-directory entry in our local DHT shard — i.e.
 /// it is `relay_capable` AND published, so a sender can resolve + reach it.
 fn rendezvous_relay_published(dht: &Arc<veil_dht::KademliaService>, node_id: &[u8; 32]) -> bool {
@@ -736,16 +724,13 @@ pub(crate) async fn warm_connected_relay_directory(
 /// `NodeRuntime::register_with_rendezvous`, which is unavailable from the task's
 /// `NodeServices` handle).
 ///
-/// Returns `true` iff the frame was actually queued on the relay's session (the
-/// relay is in the tx registry). `false` means the picked "live session" has no
-/// tx channel yet, so the caller MUST NOT treat the relay as registered — a
-/// fire-and-forget send must not be claimed as a registration that never left.
-pub(crate) fn rendezvous_register_with(
+/// Returns the live session registration only if its outbox admitted the frame.
+fn rendezvous_register_with(
     session_tx_registry: &Arc<std::sync::RwLock<veil_session::SessionTxRegistry>>,
     anonymity: &Arc<super::anonymity_state::AnonymityState>,
     relay: &[u8; 32],
     cookie: [u8; 16],
-) -> bool {
+) -> Option<u64> {
     use veil_anonymity::rendezvous::RegisterRendezvousPayload;
     use veil_proto::{
         codec::encode_header,
@@ -766,8 +751,11 @@ pub(crate) fn rendezvous_register_with(
     hdr.set_priority(veil_proto::priority::INTERACTIVE);
     let mut frame = encode_header(&hdr).to_vec();
     frame.extend_from_slice(&body);
-    let guard = wlock!(session_tx_registry);
-    guard.send_to(relay, veil_proto::priority::INTERACTIVE, frame)
+    let guard = rlock!(session_tx_registry);
+    let registration = guard.live_registration(relay)?;
+    guard
+        .send_to(relay, veil_proto::priority::INTERACTIVE, frame)
+        .then_some(registration)
 }
 
 /// Register/refresh a rendezvous publisher entry (the maintenance tick publishes
@@ -957,131 +945,139 @@ fn retain_recipient_publishers_for_relays(
     });
 }
 
-/// Shared cold-path re-pick + re-register for the rendezvous-recipient task.
-///
-/// SINGLE source of truth for the `!current_ok` block, called from BOTH the
-/// backstop-tick arm and the event-driven (`SESSIONS_CHANGED`) arm so the two
-/// can never drift. It re-applies the stickiness gate itself (early-returns when
-/// the current relay's session is still live), so it is idempotent and safe to
-/// call from either arm — an event for an unrelated peer is a no-op while the
-/// current relay stays live. Must be an `async fn` (not a closure) because it
-/// awaits [`warm_connected_relay_directory`] and async closures are unstable;
-/// `current` is `&mut` so it mutates the long-lived loop local, `log_key` lets
-/// the tick vs event arm emit distinct observability keys.
+/// Snapshot only usable outboxes. For automatic mobile selection a working
+/// set of three or more advertised relays can keep serving introductions
+/// without publishing another set whenever an extra candidate joins.
+fn rendezvous_registration_targets(
+    candidates: Vec<NodeIdBytes>,
+    registry: &veil_session::SessionTxRegistry,
+    previous: &HashMap<NodeIdBytes, u64>,
+    keep_working: bool,
+) -> Vec<(NodeIdBytes, u64)> {
+    let mut targets: Vec<_> = candidates
+        .into_iter()
+        .filter_map(|relay| registry.live_registration(&relay).map(|id| (relay, id)))
+        .collect();
+    if keep_working
+        && targets
+            .iter()
+            .filter(|(relay, id)| previous.get(relay) == Some(id))
+            .take(3)
+            .count()
+            == 3
+    {
+        targets.retain(|(relay, _)| previous.contains_key(relay));
+    }
+    targets
+}
+
 #[allow(clippy::too_many_arguments)]
-pub(crate) async fn rendezvous_recipient_recheck(
-    current: &mut Option<[u8; 32]>,
+fn rendezvous_recipient_recheck(
+    registrations: &mut HashMap<NodeIdBytes, u64>,
     live_sessions: &LiveSessions,
     dht: &Arc<veil_dht::KademliaService>,
     cap_flags: &PeerCapFlags,
-    outbox: &Arc<dyn veil_dht::FrameRouter>,
     session_tx_registry: &Arc<std::sync::RwLock<veil_session::SessionTxRegistry>>,
     anonymity: &Arc<super::anonymity_state::AnonymityState>,
-    identity: &Arc<super::identity_state::IdentityState>,
+    local_identity: &crate::local_identity::HandshakeIdentity,
+    sovereign: &super::identity_state::SovereignIdentityCell,
     logger: &Arc<veil_observability::NodeLogger>,
     pinned: &[[u8; 32]],
     local_node_id: &[u8; 32],
     cookie: [u8; 16],
-    log_key: &'static str,
-    force: bool,
+    keep_working: bool,
+    refresh: bool,
 ) {
-    let current_ok = current.is_some_and(|r| rendezvous_session_live(live_sessions, &r));
-    if current_ok && !force {
-        return;
-    }
-    // Cold-start: actively pull + verify connected peers' relay-directory
-    // entries into the local store so pick (get_local) can find one without
-    // waiting on passive DHT replication.
-    warm_connected_relay_directory(live_sessions, dht, outbox, logger, Some(cap_flags)).await;
+    // A signed relay can accept registration on its current transport even if
+    // its directory record is absent locally. Send paths handle their own lookup.
     let candidates =
         pick_rendezvous_relays_deterministic(live_sessions, dht, cap_flags, pinned, local_node_id);
-    // A closed relay session also loses its subscriber. Release its publisher
-    // slot before trying replacements, including when all old relays are gone.
-    // Pruning after the first successful insert cannot recover a full registry.
-    let connected = lock!(live_sessions)
-        .values()
-        .filter(|session| session.state == crate::types::SessionState::Active)
-        .filter_map(|session| session.node_id.as_ref().map(|node| *node.as_bytes()))
-        .collect();
-    retain_recipient_publishers_for_relays(
-        &mut lock!(anonymity.rendezvous_publisher_entries),
-        cookie,
-        &connected,
+    let targets = rendezvous_registration_targets(
+        candidates,
+        &rlock!(session_tx_registry),
+        registrations,
+        keep_working,
     );
-    let mut registered = Vec::with_capacity(candidates.len());
-    for relay in candidates {
-        if rendezvous_register_with(session_tx_registry, anonymity, &relay, cookie) {
-            // The publisher slots are BOUNDED, and a refusal means this relay
-            // gets no ad — so it is not a relay we are reachable through and
-            // must not be counted as one. Counting it anyway put a relay with
-            // no advertisement in `current`, and the node then waited at a
-            // meeting point no sender was ever told about (report20 V18-M13).
-            if !rendezvous_register_publisher(
+    if !refresh
+        && targets.len() == registrations.len()
+        && targets
+            .iter()
+            .all(|(relay, id)| registrations.get(relay) == Some(id))
+    {
+        return;
+    }
+
+    let mut entries = lock!(anonymity.rendezvous_publisher_entries);
+    // Free abandoned slots first so a full registry can accept a replacement.
+    let selected = targets.iter().map(|(relay, _)| *relay).collect();
+    retain_recipient_publishers_for_relays(&mut entries, cookie, &selected);
+    drop(entries);
+
+    let mut registered = HashMap::new();
+    for (relay, session_id) in targets {
+        let already_registered = registrations.get(&relay) == Some(&session_id);
+        if already_registered && !refresh {
+            registered.insert(relay, session_id);
+            continue;
+        }
+        let Some(session_id) =
+            rendezvous_register_with(session_tx_registry, anonymity, &relay, cookie)
+        else {
+            // A full outbox during periodic refresh does not cancel an
+            // already queued registration on the same session.
+            if already_registered
+                && rlock!(session_tx_registry).live_registration(&relay) == Some(session_id)
+            {
+                registered.insert(relay, session_id);
+            }
+            continue;
+        };
+        let has_publisher = lock!(anonymity.rendezvous_publisher_entries)
+            .iter()
+            .any(|entry| {
+                entry.rendezvous_node_id == relay
+                    && entry.auth_cookie == cookie
+                    && entry.ephemeral_ad_identity.is_none()
+            });
+        if has_publisher
+            || rendezvous_register_publisher(
                 anonymity,
                 &relay,
                 cookie,
                 RENDEZVOUS_AD_VALIDITY_SECS,
                 None,
-            ) {
-                logger.info(
-                    "anonymity.rendezvous_recipient.no_ad_slot",
-                    format!(
-                        "relay {} took no publisher slot (all {} in use); not counted \
-                         as registered",
-                        veil_util::hex_short(&relay),
-                        veil_anonymity::rendezvous::MAX_RENDEZVOUS_AD_SLOTS,
-                    ),
-                );
-                continue;
-            }
-            registered.push(relay);
+            )
+        {
+            registered.insert(relay, session_id);
         } else {
             logger.info(
-                "anonymity.rendezvous_recipient.send_failed",
+                "anonymity.rendezvous_recipient.no_ad_slot",
                 format!(
-                    "relay {} not yet sendable (no tx channel); retrying",
-                    veil_util::hex_short(&relay),
+                    "relay {} took no publisher slot",
+                    veil_util::hex_short(&relay)
                 ),
             );
         }
     }
-    if registered.is_empty() {
-        *current = None;
-        logger.info(
-            "anonymity.rendezvous_recipient.no_relay",
-            "no reachable published rendezvous relay yet; retrying",
-        );
-        return;
-    }
 
-    // Keep only live plain-identity slots for this cookie. Ephemeral onion
-    // services have independent publisher identities and must not be touched.
+    let same_relays = registered.len() == registrations.len()
+        && registered
+            .keys()
+            .all(|relay| registrations.contains_key(relay));
     retain_recipient_publishers_for_relays(
         &mut lock!(anonymity.rendezvous_publisher_entries),
         cookie,
-        &registered.iter().copied().collect(),
+        &registered.keys().copied().collect(),
     );
-    *current = registered.first().copied();
-    logger.info(
-        log_key,
-        format!(
-            "registered with {} rendezvous relays: {}",
-            registered.len(),
-            registered
-                .iter()
-                .map(veil_util::hex_short)
-                .collect::<Vec<_>>()
-                .join(","),
-        ),
-    );
-    // Once per address the receiver must be findable at: the device id every
-    // sender knows how to verify, and — when a sovereign identity's address is
-    // a different value — the identity address its contacts actually look up.
+    *registrations = registered;
+    if same_relays || registrations.is_empty() {
+        return;
+    }
     let published = super::NodeRuntime::tick_publish_rendezvous_ads(
         &anonymity.rendezvous_publisher_entries,
         anonymity.x25519_sk.as_ref(),
-        identity.local_identity.as_ref(),
-        &identity.sovereign_identity,
+        local_identity,
+        sovereign,
         dht,
         logger,
         Some(session_tx_registry),
@@ -1453,9 +1449,6 @@ impl NodeRuntime {
         let session_tx_registry = Arc::clone(&self.session_tx_registry);
         let anonymity = Arc::clone(&self.anonymity);
         let identity = Arc::clone(&self.identity);
-        // RPC outbox for active FIND_VALUE of connected peers' relay-directory
-        // entries (cold-start discovery — see warm_connected_relay_directory).
-        let session_outbox = Arc::clone(&self.session_outbox);
         // Operator-pinned rendezvous relays (node-id hex), if any.
         let pinned: Vec<[u8; 32]> = config
             .anonymity
@@ -1484,163 +1477,79 @@ impl NodeRuntime {
         let local_node_id = self.receiver_node_id();
         let cookie = rendezvous_cookie_from_node_id(&local_node_id);
 
+        let keep_working = cfg!(any(target_os = "android", target_os = "ios"))
+            && config
+                .identity
+                .as_ref()
+                .is_some_and(|identity| identity.role == veil_cfg::NodeRole::Leaf)
+            && !config.dht.participate
+            && pinned.is_empty();
+        let mut sessions_rx = event_bus.subscribe();
+
         let handle = supervised_spawn(
             Arc::clone(&self.logger),
             "rendezvous_recipient",
             async move {
-                let outbox: Arc<dyn veil_dht::FrameRouter> = session_outbox;
-                let mut interval = tokio::time::interval(RENDEZVOUS_RECIPIENT_CHECK_INTERVAL);
-                // Don't let the backstop burst-catch-up after time spent in the
-                // event arm or the jitter sleep.
-                interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
-                let mut current: Option<[u8; 32]> = None;
-                let mut ticks: u64 = 0;
-                let mut sessions_rx = event_bus.subscribe();
-                // Seed one debounce-window in the past so the FIRST session change
-                // re-checks immediately.
-                let mut last_event_check =
-                    tokio::time::Instant::now() - RENDEZVOUS_SESSION_EVENT_DEBOUNCE;
+                use rand_core::{OsRng, RngCore};
+                use tokio::time::{Instant, sleep_until};
+                let jitter = || {
+                    std::time::Duration::from_millis(OsRng.next_u64() % RENDEZVOUS_TICK_JITTER_MS)
+                };
+                let mut next_tick = Instant::now() + jitter();
+                let mut pending_event = None;
+                let mut registrations = HashMap::new();
+                let mut ticks = 0u64;
                 loop {
-                    tokio::select! {
-                        _ = interval.tick() => {
+                    let refresh = tokio::select! {
+                        _ = sleep_until(next_tick) => {
                             ticks = ticks.wrapping_add(1);
-                            // Per-tick fresh random jitter (0..3s) so the backstop
-                            // cadence is not a fixed, identity-linkable heartbeat.
-                            // MissedTickBehavior::Delay keeps this sleep from
-                            // bursting the backstop.
-                            {
-                                use rand_core::{OsRng, RngCore};
-                                let j = OsRng.next_u64() % RENDEZVOUS_TICK_JITTER_MS;
-                                if j > 0 {
-                                    tokio::time::sleep(
-                                        std::time::Duration::from_millis(j),
-                                    )
-                                    .await;
-                                }
-                            }
-                            // STICKINESS (cold-start churn fix): keep the current
-                            // relay as long as our SESSION to it is live. We must
-                            // NOT abandon a working relay just because its
-                            // relay-directory entry transiently aged out of our
-                            // LOCAL store (`get_local` has a TTL; it's refreshed
-                            // only on `!current_ok`, a chicken-and-egg). The old
-                            // `&& rendezvous_relay_published` made `current_ok`
-                            // flip false roughly hourly even with the session up,
-                            // so the recipient re-picked a RANDOM relay — churning
-                            // the published ad so a cold sender resolves a relay we
-                            // already left (+ unregistered from) and its introduce
-                            // black-holes. The directory entry is still required at
-                            // PICK time (`pick_rendezvous_relay`) to build the
-                            // circuit; for KEEPING, session liveness is the bound.
-                            let current_ok = current
-                                .is_some_and(|r| rendezvous_session_live(&live_sessions, &r));
-                            if !current_ok {
-                                rendezvous_recipient_recheck(
-                                    &mut current,
-                                    &live_sessions,
-                                    &dht,
-                                    &peer_cap_flags,
-                                    &outbox,
-                                    &session_tx_registry,
-                                    &anonymity,
-                                    &identity,
-                                    &logger,
-                                    &pinned,
-                                    &local_node_id,
-                                    cookie,
-                                    "anonymity.rendezvous_recipient.registered",
-                                    false,
-                                )
-                                .await;
-                            } else if ticks.is_multiple_of(RENDEZVOUS_REREGISTER_EVERY_TICKS) {
-                                // Refresh every live replica registration. Relay
-                                // subscriber maps are in-memory, and sessions to
-                                // mobile/obfs peers can churn independently.
-                                rendezvous_recipient_recheck(
-                                    &mut current,
-                                    &live_sessions,
-                                    &dht,
-                                    &peer_cap_flags,
-                                    &outbox,
-                                    &session_tx_registry,
-                                    &anonymity,
-                                    &identity,
-                                    &logger,
-                                    &pinned,
-                                    &local_node_id,
-                                    cookie,
-                                    "anonymity.rendezvous_recipient.refreshed",
-                                    true,
-                                )
-                                .await;
-                            }
+                            // Schedule the randomized backstop independently so
+                            // it never holds up session-change recovery.
+                            next_tick = Instant::now() + RENDEZVOUS_RECIPIENT_CHECK_INTERVAL + jitter();
+                            ticks.is_multiple_of(RENDEZVOUS_REREGISTER_EVERY_TICKS)
                         }
                         recv = sessions_rx.recv() => {
-                            // Event-driven wake: collapse the no-subscriber window
-                            // from a full backstop tick to the reconnect+register
-                            // RTT. The shared fn re-applies the stickiness gate, so
-                            // an event for an unrelated peer is a no-op while the
-                            // current relay stays live.
                             let changed = match recv {
-                                Ok(ev) => {
-                                    ev.kind == veil_proto::event_kind::SESSIONS_CHANGED
-                                }
-                                // Buffer overflowed: re-check anyway (the shared fn
-                                // is a no-op when current_ok); the backstop tick
-                                // catches anything dropped.
+                                Ok(ev) => ev.kind == veil_proto::event_kind::SESSIONS_CHANGED,
                                 Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => true,
-                                // Bus dropped (shutdown); exit the loop.
                                 Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
                             };
                             if changed {
-                                let now = tokio::time::Instant::now();
-                                if now.duration_since(last_event_check)
-                                    >= RENDEZVOUS_SESSION_EVENT_DEBOUNCE
-                                {
-                                    last_event_check = now;
-                                    // Coalesce a burst: drain queued events
-                                    // non-blockingly so a 200+/s storm collapses
-                                    // into a SINGLE re-check.
-                                    loop {
-                                        match sessions_rx.try_recv() {
-                                            Ok(_) => {}
-                                            Err(tokio::sync::broadcast::error::TryRecvError::Empty) => {
-                                                break
-                                            }
-                                            Err(tokio::sync::broadcast::error::TryRecvError::Lagged(_)) => {
-                                                break
-                                            }
-                                            Err(tokio::sync::broadcast::error::TryRecvError::Closed) => {
-                                                break
-                                            }
-                                        }
-                                    }
-                                    rendezvous_recipient_recheck(
-                                        &mut current,
-                                        &live_sessions,
-                                        &dht,
-                                        &peer_cap_flags,
-                                        &outbox,
-                                        &session_tx_registry,
-                                        &anonymity,
-                                        &identity,
-                                        &logger,
-                                        &pinned,
-                                        &local_node_id,
-                                        cookie,
-                                        "anonymity.rendezvous_recipient.event_driven_reregister",
-                                        true,
-                                    )
-                                    .await;
-                                }
+                                // A burst is checked at its trailing deadline,
+                                // even if no more events arrive after debounce.
+                                pending_event.get_or_insert_with(|| Instant::now() + RENDEZVOUS_SESSION_EVENT_DEBOUNCE);
                             }
+                            continue;
                         }
-                        _ = shutdown_rx.changed() => {
-                            if *shutdown_rx.borrow() {
-                                break;
+                        _ = async {
+                            if let Some(at) = pending_event {
+                                sleep_until(at).await;
                             }
+                        }, if pending_event.is_some() => {
+                            pending_event = None;
+                            false
                         }
-                    }
+                        changed = shutdown_rx.changed() => {
+                            if changed.is_err() || *shutdown_rx.borrow() { break; }
+                            continue;
+                        }
+                    };
+                    rendezvous_recipient_recheck(
+                        &mut registrations,
+                        &live_sessions,
+                        &dht,
+                        &peer_cap_flags,
+                        &session_tx_registry,
+                        &anonymity,
+                        identity.local_identity.as_ref(),
+                        &identity.sovereign_identity,
+                        &logger,
+                        &pinned,
+                        &local_node_id,
+                        cookie,
+                        keep_working,
+                        refresh,
+                    );
                 }
             },
         );

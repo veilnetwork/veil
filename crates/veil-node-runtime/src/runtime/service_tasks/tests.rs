@@ -843,36 +843,6 @@ fn the_runtime_registration_uses_the_bounded_admission() {
     );
 }
 
-/// report20 V18-M13: a refused publisher slot must stop the relay from
-/// being counted as one we are reachable through.
-///
-/// `insert_publisher_entry` returns whether the entry actually took a
-/// slot, and the re-pick loop threw that answer away: the relay went into
-/// `registered`, `current` could become a relay carrying NO ad, and the
-/// node then sat at a meeting point no sender was ever told about. There
-/// is no seam to call this loop through — it wants a live session
-/// registry, a DHT and an outbox — so the guard is on the source: the
-/// answer has to be read.
-#[test]
-fn the_repick_loop_reads_the_publisher_slot_answer() {
-    let src = production_source(include_str!("../service_tasks.rs"));
-    // The definition itself matches the same shape; only CALLS count.
-    let calls = src.matches("rendezvous_register_publisher(\n").count()
-        - src.matches("fn rendezvous_register_publisher(\n").count();
-    assert!(
-        calls >= 1,
-        "the re-pick loop no longer registers a publisher at all; this \
-         guard is now vacuous and has to be re-aimed"
-    );
-    assert_eq!(
-        src.matches("if !rendezvous_register_publisher(\n").count(),
-        calls,
-        "a call to rendezvous_register_publisher ignores its answer: a \
-         refused slot means no ad, and the relay must not be counted as \
-         one this node is reachable through"
-    );
-}
-
 #[test]
 fn a_peer_is_recorded_under_the_algorithm_it_proved() {
     use veil_cfg::SignatureAlgorithm;
@@ -3167,6 +3137,154 @@ fn reply_path_picker_prefers_a_relay_whose_directory_entry_is_held() {
             "draw {draw}: a relay we can build a path to beats one we cannot",
         );
     }
+}
+
+#[test]
+fn mobile_recipient_keeps_working_relays_and_repairs_changed_sessions() {
+    use crate::types::{LinkId, NodeId, SessionInfo, SessionSource, SessionState};
+    use veil_anonymity::rendezvous::{decode_rendezvous_ad, rendezvous_ad_dht_key_at};
+    let key = veil_crypto::generate_keypair(SignatureAlgorithm::Ed25519);
+    let id =
+        veil_cfg::NodeId::from_public_key(SignatureAlgorithm::Ed25519, &key.public_key).unwrap();
+    let identity = crate::local_identity::HandshakeIdentity {
+        algo: SignatureAlgorithm::Ed25519,
+        public_key: key.public_key,
+        private_key: key.private_key,
+        nonce: "AAAA".to_owned(),
+        node_id: id,
+    };
+    let local = *identity.node_id.as_bytes();
+    let cookie = rendezvous_cookie_from_node_id(&local);
+    let sovereign = super::super::identity_state::SovereignIdentityCell::new(None);
+    let mut registrations = HashMap::new();
+    let live = LiveSessions::default();
+    let caps = PeerCapFlags::default();
+    let registry = Arc::new(std::sync::RwLock::new(
+        veil_session::SessionTxRegistry::new(),
+    ));
+    let connect = |n: u8| {
+        let relay = [n; 32];
+        let link_id = LinkId::new(u64::from(n));
+        lock!(live).insert(
+            link_id,
+            SessionInfo {
+                link_id,
+                node_id: Some(NodeId::from(relay)),
+                sovereign_node_id: None,
+                nonce: None,
+                matched_peer_id: None,
+                source: SessionSource::Inbound(crate::types::ListenId::new(1)),
+                listener_handle: None,
+                state: SessionState::Active,
+                transport: "test".to_owned(),
+                remote_addr: None,
+                description: String::new(),
+            },
+        );
+        wlock!(caps).insert(relay, veil_proto::session::cap_flags::ANONYMITY_RELAY);
+        wlock!(registry).register(relay)
+    };
+    let anonymity = Arc::new(super::super::anonymity_state::AnonymityState::new(
+        false,
+        0,
+        Arc::new(x25519_dalek::StaticSecret::from([7; 32])),
+        None,
+        Vec::new(),
+    ));
+    let logger = Arc::new(veil_observability::NodeLogger::new_noop());
+    let dht = Arc::new(veil_dht::KademliaService::new(local));
+    let recheck = |registrations: &mut HashMap<NodeIdBytes, u64>| {
+        rendezvous_recipient_recheck(
+            registrations,
+            &live,
+            &dht,
+            &caps,
+            &registry,
+            &anonymity,
+            &identity,
+            &sovereign,
+            &logger,
+            &[],
+            &local,
+            cookie,
+            true,
+            false,
+        );
+    };
+    let ads = || {
+        (0..3)
+            .map(|slot| {
+                dht.get_local(&rendezvous_ad_dht_key_at(&local, slot))
+                    .unwrap()
+            })
+            .collect::<Vec<_>>()
+    };
+    let received_registration = |outbox: &mut veil_session::FrameOutbox| {
+        let (_, frame) = outbox.try_recv().unwrap();
+        let header = veil_proto::codec::decode_header(&frame).unwrap();
+        assert_eq!(
+            header.msg_type,
+            veil_proto::family::RelayChainMsg::RegisterRendezvous as u16
+        );
+    };
+
+    let mut first = connect(1);
+    let mut second = connect(2);
+    let mut third = connect(3);
+    recheck(&mut registrations);
+    for outbox in [&mut first, &mut second, &mut third] {
+        received_registration(outbox);
+    }
+    let initial = ads();
+    let mut spare = connect(4);
+    recheck(&mut registrations);
+    assert_eq!(ads(), initial);
+    assert!(spare.try_recv().is_err());
+    assert!(first.try_recv().is_err());
+    assert!(second.try_recv().is_err());
+    assert!(third.try_recv().is_err());
+
+    let mut resumed = connect(2);
+    recheck(&mut registrations);
+    received_registration(&mut resumed);
+    assert!(first.try_recv().is_err());
+    assert!(third.try_recv().is_err());
+    assert_eq!(ads(), initial);
+
+    // Losing one advertised relay opens a slot for the already connected spare.
+    drop(first);
+    lock!(live).remove(&LinkId::new(1));
+    recheck(&mut registrations);
+    received_registration(&mut spare);
+    assert!(third.try_recv().is_err());
+    assert!(resumed.try_recv().is_err());
+    let mut relays: Vec<_> = ads()
+        .iter()
+        .map(|bytes| decode_rendezvous_ad(bytes).unwrap().rendezvous_node_id)
+        .collect();
+    relays.sort_unstable();
+    assert_eq!(relays, [[2; 32], [3; 32], [4; 32]]);
+
+    // A queued control frame alone is insufficient. With every publisher
+    // slot taken by unrelated services, none of these relays can be advertised.
+    lock!(anonymity.rendezvous_publisher_entries).clear();
+    for slot in 0..veil_anonymity::rendezvous::MAX_RENDEZVOUS_AD_SLOTS {
+        assert!(rendezvous_register_publisher(
+            &anonymity,
+            &[slot + 10; 32],
+            [0; 16],
+            RENDEZVOUS_AD_VALIDITY_SECS,
+            None,
+        ));
+    }
+    registrations.clear();
+    recheck(&mut registrations);
+    assert!(registrations.is_empty());
+    assert!(
+        lock!(anonymity.rendezvous_publisher_entries)
+            .iter()
+            .all(|entry| entry.auth_cookie == [0; 16])
+    );
 }
 
 #[test]
