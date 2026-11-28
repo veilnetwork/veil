@@ -944,6 +944,19 @@ pub(crate) fn rendezvous_register_publisher_with_kem(
     insert_publisher_entry(&mut lock!(entries), entry)
 }
 
+fn retain_recipient_publishers_for_relays(
+    entries: &mut Vec<veil_anonymity::rendezvous::RendezvousPublisherEntry>,
+    cookie: [u8; 16],
+    relays: &std::collections::HashSet<NodeIdBytes>,
+) {
+    entries.retain(|entry| {
+        entry.ephemeral_ad_identity.is_some()
+            || !entry.rendezvous_kem_pk.is_empty()
+            || entry.auth_cookie != cookie
+            || relays.contains(&entry.rendezvous_node_id)
+    });
+}
+
 /// Shared cold-path re-pick + re-register for the rendezvous-recipient task.
 ///
 /// SINGLE source of truth for the `!current_ok` block, called from BOTH the
@@ -982,6 +995,19 @@ pub(crate) async fn rendezvous_recipient_recheck(
     warm_connected_relay_directory(live_sessions, dht, outbox, logger, Some(cap_flags)).await;
     let candidates =
         pick_rendezvous_relays_deterministic(live_sessions, dht, cap_flags, pinned, local_node_id);
+    // A closed relay session also loses its subscriber. Release its publisher
+    // slot before trying replacements, including when all old relays are gone.
+    // Pruning after the first successful insert cannot recover a full registry.
+    let connected = lock!(live_sessions)
+        .values()
+        .filter(|session| session.state == crate::types::SessionState::Active)
+        .filter_map(|session| session.node_id.as_ref().map(|node| *node.as_bytes()))
+        .collect();
+    retain_recipient_publishers_for_relays(
+        &mut lock!(anonymity.rendezvous_publisher_entries),
+        cookie,
+        &connected,
+    );
     let mut registered = Vec::with_capacity(candidates.len());
     for relay in candidates {
         if rendezvous_register_with(session_tx_registry, anonymity, &relay, cookie) {
@@ -1030,12 +1056,11 @@ pub(crate) async fn rendezvous_recipient_recheck(
 
     // Keep only live plain-identity slots for this cookie. Ephemeral onion
     // services have independent publisher identities and must not be touched.
-    let live_set: std::collections::HashSet<_> = registered.iter().copied().collect();
-    lock!(anonymity.rendezvous_publisher_entries).retain(|entry| {
-        entry.ephemeral_ad_identity.is_some()
-            || entry.auth_cookie != cookie
-            || live_set.contains(&entry.rendezvous_node_id)
-    });
+    retain_recipient_publishers_for_relays(
+        &mut lock!(anonymity.rendezvous_publisher_entries),
+        cookie,
+        &registered.iter().copied().collect(),
+    );
     *current = registered.first().copied();
     logger.info(
         log_key,

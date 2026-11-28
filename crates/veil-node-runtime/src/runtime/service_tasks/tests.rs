@@ -2837,6 +2837,46 @@ fn the_publisher_registry_is_no_larger_than_what_gets_published() {
     assert_eq!(entries.len(), slots);
 }
 
+#[test]
+fn stale_recipient_publishers_cannot_block_a_replacement_relay() {
+    use veil_anonymity::rendezvous::{MAX_RENDEZVOUS_AD_SLOTS, RendezvousPublisherEntry};
+
+    let cookie = [0x17; 16];
+    let entry = |relay, auth_cookie| RendezvousPublisherEntry {
+        rendezvous_node_id: [relay; 32],
+        auth_cookie,
+        validity_window_secs: RENDEZVOUS_AD_VALIDITY_SECS,
+        push_envelope: Vec::new(),
+        wake_hmac_envelope: Vec::new(),
+        rendezvous_kem_algo: 0,
+        rendezvous_kem_pk: Vec::new(),
+        rendezvous_kem_valid_until_unix: 0,
+        ephemeral_ad_identity: None,
+    };
+    let mut entries = Vec::new();
+    let other_cookie = [0x44; 16];
+    assert!(insert_publisher_entry(
+        &mut entries,
+        entry(0x22, other_cookie)
+    ));
+    for relay in 0..MAX_RENDEZVOUS_AD_SLOTS - 1 {
+        assert!(insert_publisher_entry(&mut entries, entry(relay, cookie)));
+    }
+
+    let replacement = entry(0x31, cookie);
+    assert!(!insert_publisher_entry(&mut entries, replacement.clone()));
+
+    retain_recipient_publishers_for_relays(
+        &mut entries,
+        cookie,
+        &[[0x31; 32]].into_iter().collect(),
+    );
+    assert!(insert_publisher_entry(&mut entries, replacement));
+    assert_eq!(entries.len(), 2);
+    assert_eq!(entries[0].auth_cookie, other_cookie);
+    assert_eq!(entries[1].rendezvous_node_id, [0x31; 32]);
+}
+
 /// And a replacement keeps the KEM key the app registered.
 ///
 /// The built-in task re-registers KEM-LESS on its tick; a full overwrite
