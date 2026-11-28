@@ -1059,17 +1059,17 @@ impl FrameDispatcher {
         peer_id: NodeId,
         fwd_dst: NodeIdBytes,
     ) -> bool {
-        let closest = self.dht.find_closest_nodes(&fwd_dst, 3);
         let Some(reg) = &self.session_tx_registry else {
             return false;
         };
+        let live_peers = rlock!(reg).active_node_ids();
+        let closest = self.dht.find_closest_nodes_matching(&fwd_dst, 3, |next| {
+            next != peer_id.as_bytes() && *next != self.local_node_id && live_peers.contains(next)
+        });
         let reg_guard = rlock!(reg);
         let mut frame = None;
         for next in &closest {
-            if next == peer_id.as_bytes()
-                || *next == self.local_node_id
-                || reg_guard.get_sender(next).is_none()
-            {
+            if !reg_guard.has_session(next) {
                 continue;
             }
             let frame = frame.get_or_insert_with(|| {
@@ -2442,22 +2442,25 @@ impl FrameDispatcher {
             Some(r) => r,
             None => return false,
         };
-        let closest = self.dht.find_closest_nodes(&rr.dst_node_id, 3);
+        let live_peers = rlock!(reg).active_node_ids();
+        let closest = self
+            .dht
+            .find_closest_nodes_matching(&rr.dst_node_id, 3, |next| {
+                next != peer_id.as_bytes()
+                    && *next != self.local_node_id
+                    && *next != rr.dst_node_id
+                    && live_peers.contains(next)
+            });
         let reg_guard = rlock!(reg);
         let mut frame = None;
         for next in &closest {
-            // Split horizon, self-loop, and the destination already tried above.
-            if next == peer_id.as_bytes() || *next == self.local_node_id || *next == rr.dst_node_id
-            {
-                continue;
-            }
             // skip peers without transit reputation.
             if let Some(ref rep) = self.reputation
                 && !lock!(rep).can_transit(&(*next).into())
             {
                 continue;
             }
-            if reg_guard.get_sender(next).is_none() {
+            if !reg_guard.has_session(next) {
                 continue;
             }
 
@@ -3976,8 +3979,9 @@ mod tests {
         use veil_util::wlock;
 
         let target = [0xC0; 32];
-        let closest = [0xC1; 32];
-        let alternate = [0xC2; 32];
+        let offline = [[0xC1; 32], [0xC2; 32], [0xC3; 32]];
+        let closest = [0xC4; 32];
+        let alternate = [0xC5; 32];
         let incoming = [0x55; 32];
         let forward = ForwardPayload {
             next_hop_node_id: target,
@@ -4022,7 +4026,7 @@ mod tests {
             let mut dispatcher = crate::make_test_dispatcher(veil_cfg::NodeRole::Core);
             dispatcher.local_node_id = [0x44; 32];
             dispatcher.session_tx_registry = Some(Arc::clone(&registry));
-            for id in [closest, alternate] {
+            for id in offline.into_iter().chain([closest, alternate]) {
                 dispatcher
                     .dht
                     .add_contact_trusted(veil_dht::routing::Contact::new(
@@ -4030,10 +4034,7 @@ mod tests {
                         "quic://192.0.2.1:18443",
                     ));
             }
-            assert_eq!(
-                dispatcher.dht.find_closest_nodes(&target, 3),
-                [closest, alternate]
-            );
+            assert_eq!(dispatcher.dht.find_closest_nodes(&target, 3), offline);
 
             if path == "origin" {
                 assert!(dispatcher.try_recursive_relay_via_dht(&forward, incoming.into(), target));

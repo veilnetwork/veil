@@ -1491,9 +1491,22 @@ impl KademliaService {
     }
 
     pub fn find_closest_nodes(&self, target: &[u8; 32], k: usize) -> Vec<[u8; 32]> {
+        self.find_closest_nodes_matching(target, k, |_| true)
+    }
+
+    /// Apply the caller's transport constraints before limiting a DHT walk
+    /// to its closest eligible contacts.
+    pub fn find_closest_nodes_matching(
+        &self,
+        target: &[u8; 32],
+        k: usize,
+        mut eligible: impl FnMut(&[u8; 32]) -> bool,
+    ) -> Vec<[u8; 32]> {
         lock!(self.inner)
             .routing
-            .find_closest_filtered(target, k, |c| self.count_service_skip(c))
+            .find_closest_filtered(target, k, |c| {
+                eligible(&c.node_id) && self.count_service_skip(c)
+            })
             .into_iter()
             .map(|c| c.node_id)
             .collect()
