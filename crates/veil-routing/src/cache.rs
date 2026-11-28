@@ -854,8 +854,7 @@ impl RouteCache {
     // ── snapshot ──────────────────────────────────────────────────────────
 
     /// Return `(dst_node_id, best_next_hop, hop_count)` for every non-expired
-    /// destination. Used by `on_session_opened` to bootstrap a new peer's
-    /// routing knowledge with the full local routing table.
+    /// destination.
     pub fn all_routes(&mut self) -> Vec<([u8; 32], [u8; 32], u8)> {
         let now = Instant::now();
         let mut out = Vec::with_capacity(self.entries.len());
@@ -868,6 +867,26 @@ impl RouteCache {
         // Remove now-empty buckets.
         self.entries.retain(|_, b| !b.is_empty());
         out
+    }
+
+    /// Best fresh path per destination whose next hop can carry our traffic.
+    /// Gossip must leave persisted hints and paths through the recipient out
+    /// of the snapshot. If the preferred path fails that check, try the
+    /// remaining candidates in score order without changing cache state.
+    pub fn routes_for_gossip(
+        &self,
+        can_use_next_hop: impl Fn(&[u8; 32]) -> bool,
+    ) -> Vec<([u8; 32], u8)> {
+        let now = Instant::now();
+        self.entries
+            .iter()
+            .filter_map(|(dst, bucket)| {
+                let best = bucket.iter().find(|route| {
+                    !route.is_stale && !route.is_expired(now) && can_use_next_hop(&route.next_hop)
+                })?;
+                Some((*dst, best.hop_count))
+            })
+            .collect()
     }
 
     /// Number of distinct destinations cached. Cheap O(1) accessor for

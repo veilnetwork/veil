@@ -502,15 +502,22 @@ impl FrameDispatcher {
         // stop once it no longer removes a route this node knows about.
         if (removed || withdrew_announcement)
             && p.hop_count < self.max_gossip_hops
-            && let Some(frame) = self.build_withdraw_forward(&p)
             && let Some(reg) = &self.session_tx_registry
         {
-            wlock!(reg).send_to_all_except_two_with_priority(
-                peer_id.as_bytes(),
-                &p.origin_node_id,
-                veil_proto::header::priority::BACKGROUND,
-                veil_bufpool::pooled_shared_from_vec(frame),
-            );
+            // Losing an indirect path to a directly connected destination
+            // does not withdraw our own route to that destination. Its
+            // signed self-withdrawal still passes through below.
+            let targets = rlock!(reg);
+            let still_direct =
+                p.origin_node_id != p.via_node_id && targets.has_session(&p.origin_node_id);
+            if !still_direct && let Some(frame) = self.build_withdraw_forward(&p) {
+                targets.send_to_all_except_two_with_priority(
+                    peer_id.as_bytes(),
+                    &p.origin_node_id,
+                    veil_proto::header::priority::BACKGROUND,
+                    veil_bufpool::pooled_shared_from_vec(frame),
+                );
+            }
         }
         DispatchResult::NoResponse
     }
@@ -1451,7 +1458,7 @@ impl FrameDispatcher {
         }
 
         // 2. Tell new_peer about all existing DIRECT peers.
-        let existing_peers = wlock!(reg_arc).peer_ids();
+        let existing_peers = rlock!(reg_arc).active_node_ids();
         for existing in &existing_peers {
             if *existing == new_peer || *existing == self.local_node_id {
                 continue;
@@ -1492,12 +1499,13 @@ impl FrameDispatcher {
             }
         }
 
-        // 3. Tell new_peer about all INDIRECT routes currently in our RouteCache
-        // (routes learned via gossip from other peers). This bootstraps the
-        // new peer's routing table immediately without waiting for the next
-        // periodic refresh cycle.
-        let indirect_routes = wlock!(self.route_cache).all_routes();
-        for (dst, _next_hop, hop_count) in indirect_routes {
+        // 3. Bootstrap the new peer with paths we can forward independently
+        // of its own session. Sending a path back to its next hop can make
+        // that peer pick us as a backup for a route through itself.
+        let indirect_routes = rlock!(self.route_cache).routes_for_gossip(|next_hop| {
+            *next_hop != new_peer && existing_peers.contains(next_hop)
+        });
+        for (dst, hop_count) in indirect_routes {
             // Skip if dst is a direct peer (already announced in step 2) or self.
             if existing_peers.contains(&dst) || dst == self.local_node_id || dst == new_peer {
                 continue;
@@ -3424,6 +3432,60 @@ mod gossip_forward_throttle_tests {
 }
 
 #[cfg(test)]
+mod route_snapshot_tests {
+    use super::*;
+    use crate::{NodeRole, make_test_dispatcher};
+    use ed25519_dalek::SigningKey;
+    use veil_proto::{codec::decode_header, family::FrameFamily, header::HEADER_SIZE};
+
+    #[test]
+    fn new_session_only_receives_routes_through_other_live_peers() {
+        let mut dispatcher = make_test_dispatcher(NodeRole::Leaf);
+        Arc::get_mut(&mut dispatcher.crypto)
+            .unwrap()
+            .local_signing_key = Some(Arc::new(SigningKey::from_bytes(&[0x57; 32])));
+        let recipient = [0x58; 32];
+        let alternate = [0x59; 32];
+        let closed = [0x5a; 32];
+        let only_through_recipient = [0x5b; 32];
+        let has_alternate = [0x5c; 32];
+        let only_through_closed = [0x5d; 32];
+        let mut registry = veil_session::SessionTxRegistry::new();
+        let mut received = registry.register(recipient);
+        let _alternate_queue = registry.register(alternate);
+        drop(registry.register(closed));
+        dispatcher.session_tx_registry = Some(Arc::new(std::sync::RwLock::new(registry)));
+        {
+            let mut cache = wlock!(dispatcher.route_cache);
+            cache.insert(only_through_recipient, recipient, 100, 2);
+            cache.insert(has_alternate, recipient, 100, 2);
+            cache.insert(has_alternate, closed, 200, 3);
+            cache.insert(has_alternate, alternate, 300, 4);
+            cache.insert(only_through_closed, closed, 100, 1);
+        }
+
+        dispatcher.on_session_opened(recipient, None, None, &[]);
+
+        let mut announced = Vec::new();
+        while let Ok((_, frame)) = received.try_recv() {
+            let header = decode_header(&frame[..HEADER_SIZE]).unwrap();
+            if header.family == FrameFamily::Routing as u8
+                && header.msg_type == RoutingMsg::RouteAnnounce as u16
+            {
+                let route = RouteAnnouncePayload::decode(&frame[HEADER_SIZE..]).unwrap();
+                announced.push((route.origin_node_id, route.hop_count));
+            }
+        }
+        announced.sort_unstable();
+        assert_eq!(announced, [(alternate, 1), (has_alternate, 5)]);
+        assert_eq!(
+            rlock!(dispatcher.route_cache).lookup(&has_alternate),
+            Some(recipient)
+        );
+    }
+}
+
+#[cfg(test)]
 mod route_withdrawal_tests {
     use super::*;
     use crate::{NodeRole, make_test_dispatcher};
@@ -3445,7 +3507,8 @@ mod route_withdrawal_tests {
         let alternate = [0x54; 32];
         let mut registry = veil_session::SessionTxRegistry::new();
         let mut observer_frames = registry.register(observer);
-        let mut origin_frames = registry.register(origin);
+        let origin_frames = registry.register(origin);
+        let _via_frames = registry.register(via);
         dispatcher.session_tx_registry = Some(Arc::new(std::sync::RwLock::new(registry)));
         let withdraw = |origin, sequence| {
             let mut payload = RouteWithdrawPayload {
@@ -3465,24 +3528,32 @@ mod route_withdrawal_tests {
         wlock!(dispatcher.route_cache).insert(origin, via, 100, 1);
         wlock!(dispatcher.route_cache).insert(origin, alternate, 200, 2);
         withdraw(origin, 1);
-        assert!(observer_frames.try_recv().is_ok());
-        assert!(origin_frames.try_recv().is_err());
+        assert!(observer_frames.try_recv().is_err());
         assert_eq!(
             rlock!(dispatcher.route_cache).lookup_all(&origin),
             vec![alternate]
         );
+        drop(origin_frames);
+        wlock!(dispatcher.route_cache).insert(origin, via, 100, 1);
         withdraw(origin, 2);
+        assert!(observer_frames.try_recv().is_ok());
+        withdraw(origin, 3);
         assert!(observer_frames.try_recv().is_err());
 
         // The downstream cache may still have our announcement after our
         // own entry was evicted. Its withdrawal is also sent exactly once.
         let evicted = [0x55; 32];
         assert!(dispatcher.forward_is_worth_it(evicted, via, 2));
-        withdraw(evicted, 3);
-        assert!(observer_frames.try_recv().is_ok());
         withdraw(evicted, 4);
+        assert!(observer_frames.try_recv().is_ok());
+        withdraw(evicted, 5);
         assert!(observer_frames.try_recv().is_err());
         assert!(dispatcher.forward_is_worth_it(evicted, alternate, 2));
+
+        // A directly connected peer can withdraw itself when overloaded.
+        wlock!(dispatcher.route_cache).insert(via, via, 100, 0);
+        withdraw(via, 6);
+        assert!(observer_frames.try_recv().is_ok());
     }
 }
 
