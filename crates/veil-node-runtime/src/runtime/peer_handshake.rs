@@ -1396,13 +1396,19 @@ pub async fn register_connection_session(
                 session_owner,
             );
             if rx.is_some() {
+                let entry = &pending_peer_state.entry;
                 reg.set_direct_app_chunks_owned(
                     &remote_nid,
-                    &remote_identity.session_keys.session_id,
-                    pending_peer_state
-                        .entry
-                        .remote_capabilities
-                        .supports_direct_app_chunks(),
+                    &session_owner,
+                    entry.remote_capabilities.supports_direct_app_chunks(),
+                );
+                reg.set_reduced_route_gossip_owned(
+                    &remote_nid,
+                    &session_owner,
+                    runtime.dispatcher.role == NodeRole::Core
+                        && entry.remote_role == RemoteRole::Leaf
+                        && remote_identity.remote_caps_stated
+                        && entry.remote_capabilities.requests_reduced_route_gossip(),
                 );
             }
             if evicted_open && rx.is_some() {

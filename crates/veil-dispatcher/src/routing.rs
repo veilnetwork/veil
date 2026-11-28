@@ -418,9 +418,9 @@ impl FrameDispatcher {
             // received in 15 minutes were about itself, all at hop_count 2 —
             // i.e. every one came through this forward. The three other announce
             // sites already exclude their subject; this one did not.
-            wlock!(reg).send_to_all_except_two_with_priority(
-                peer_id.as_bytes(),
+            rlock!(reg).send_route_gossip_except(
                 &p.origin_node_id,
+                &[*peer_id.as_bytes(), p.origin_node_id],
                 veil_proto::header::priority::BACKGROUND,
                 veil_bufpool::pooled_shared_from_vec(frame),
             );
@@ -511,9 +511,9 @@ impl FrameDispatcher {
             let still_direct =
                 p.origin_node_id != p.via_node_id && targets.has_session(&p.origin_node_id);
             if !still_direct && let Some(frame) = self.build_withdraw_forward(&p) {
-                targets.send_to_all_except_two_with_priority(
-                    peer_id.as_bytes(),
+                targets.send_route_gossip_except(
                     &p.origin_node_id,
+                    &[*peer_id.as_bytes(), p.origin_node_id],
                     veil_proto::header::priority::BACKGROUND,
                     veil_bufpool::pooled_shared_from_vec(frame),
                 );
@@ -814,6 +814,7 @@ impl FrameDispatcher {
                     return DispatchResult::NoResponse;
                 }
                 let registry = rlock!(reg);
+                registry.note_route_request(peer_id.as_bytes(), fwd.target_node_id);
                 let priority = veil_proto::header::priority::BACKGROUND;
                 if fwd.ttl == 0 {
                     // At the final hop only the exact target can answer. Other
@@ -975,7 +976,13 @@ impl FrameDispatcher {
                     p.target_labels.clone(),
                 );
                 self.route_updated.notify_waiters();
-                self.send_discovery_reply(back, RoutingMsg::RouteResponse, body);
+                if let Some(reg) = &self.session_tx_registry {
+                    rlock!(reg).send_route_response_to(
+                        &back,
+                        p.target_node_id,
+                        encode_routing_frame(RoutingMsg::RouteResponse, body),
+                    );
+                }
                 return DispatchResult::NoResponse;
             }
             // Route toward requester.
@@ -986,16 +993,16 @@ impl FrameDispatcher {
                 let route_cache_fallback = rlock!(self.route_cache).lookup(&p.requester_node_id);
                 let guard = wlock!(reg);
                 // Try direct session to requester first.
-                if !guard.send_to(
+                if !guard.send_route_response_to(
                     &p.requester_node_id,
-                    veil_proto::header::priority::INTERACTIVE,
+                    p.target_node_id,
                     frame.clone(),
                 ) {
                     // Fallback: route via cache, excluding peer_id (split-horizon).
                     if let Some(hop) = route_cache_fallback
                         && &hop != peer_id.as_bytes()
                     {
-                        guard.send_to(&hop, veil_proto::header::priority::INTERACTIVE, frame);
+                        guard.send_route_response_to(&hop, p.target_node_id, frame);
                     }
                 }
             }
@@ -1355,8 +1362,8 @@ impl FrameDispatcher {
         }
     }
 
-    /// Gossip a fresh peer sample to every active session — the 300 s exchange
-    /// heartbeat and the on-session-drop re-spread.
+    /// Gossip a fresh peer sample to every active session on the periodic
+    /// exchange heartbeat.
     pub fn gossip_peer_sample_to_all(&self, limit: usize) {
         let Some(reg) = &self.session_tx_registry else {
             return;
@@ -1450,34 +1457,15 @@ impl FrameDispatcher {
             let sig_bytes = key.sign(&p.signable_bytes()).to_bytes();
             p.signature = sig_bytes;
             let frame = encode_routing_frame(RoutingMsg::RouteAnnounce, &p.encode());
-            wlock!(reg_arc).send_to_all_except_with_priority(
+            rlock!(reg_arc).send_route_gossip_except(
                 &new_peer,
+                &[new_peer],
                 veil_proto::header::priority::BACKGROUND,
                 veil_bufpool::pooled_shared_from_vec(frame),
             );
         }
 
-        // 2. Tell new_peer about all existing DIRECT peers.
-        let existing_peers = rlock!(reg_arc).active_node_ids();
-        for existing in &existing_peers {
-            if *existing == new_peer || *existing == self.local_node_id {
-                continue;
-            }
-            let seq = self.announce_seq.fetch_add(1, Ordering::Relaxed);
-            let mut p = RouteAnnouncePayload {
-                origin_node_id: *existing,
-                via_node_id: self.local_node_id,
-                hop_count: 1,
-                ttl: 7,
-                sequence: seq,
-                timestamp: now_ts,
-                signature: [0u8; 64],
-            };
-            let sig_bytes = key.sign(&p.signable_bytes()).to_bytes();
-            p.signature = sig_bytes;
-            let frame = encode_routing_frame(RoutingMsg::RouteAnnounce, &p.encode());
-            wlock!(reg_arc).send_to(&new_peer, veil_proto::header::priority::INTERACTIVE, frame);
-        }
+        self.send_route_snapshot(reg_arc, new_peer, key, now_ts);
 
         // Update DHT routing table: new peer is now reachable via a direct
         // session. Use the TRUSTED insert — this peer just completed an OVL1
@@ -1497,33 +1485,6 @@ impl FrameDispatcher {
             if matches!(self.role, veil_cfg::NodeRole::Core) {
                 cm.set_relay_sessions(total);
             }
-        }
-
-        // 3. Bootstrap the new peer with paths we can forward independently
-        // of its own session. Sending a path back to its next hop can make
-        // that peer pick us as a backup for a route through itself.
-        let indirect_routes = rlock!(self.route_cache).routes_for_gossip(|next_hop| {
-            *next_hop != new_peer && existing_peers.contains(next_hop)
-        });
-        for (dst, hop_count) in indirect_routes {
-            // Skip if dst is a direct peer (already announced in step 2) or self.
-            if existing_peers.contains(&dst) || dst == self.local_node_id || dst == new_peer {
-                continue;
-            }
-            let seq = self.announce_seq.fetch_add(1, Ordering::Relaxed);
-            let mut p = RouteAnnouncePayload {
-                origin_node_id: dst,
-                via_node_id: self.local_node_id,
-                hop_count: hop_count.saturating_add(1),
-                ttl: 7,
-                sequence: seq,
-                timestamp: now_ts,
-                signature: [0u8; 64],
-            };
-            let sig_bytes = key.sign(&p.signable_bytes()).to_bytes();
-            p.signature = sig_bytes;
-            let frame = encode_routing_frame(RoutingMsg::RouteAnnounce, &p.encode());
-            wlock!(reg_arc).send_to(&new_peer, veil_proto::header::priority::INTERACTIVE, frame);
         }
 
         // 4. : removed eager MAILBOX_FETCH on session establishment
@@ -1551,6 +1512,53 @@ impl FrameDispatcher {
         // session ceiling accepts a transient session, and this gives the
         // would-be client freer nodes to dial before that session closes.
         self.gossip_peer_sample_to(&new_peer, PEER_GOSSIP_SAMPLE);
+    }
+
+    fn send_route_snapshot(
+        &self,
+        registry: &std::sync::RwLock<veil_session::SessionTxRegistry>,
+        target: NodeIdBytes,
+        key: &ed25519_dalek::SigningKey,
+        timestamp: u32,
+    ) {
+        let existing_peers = {
+            let registry = rlock!(registry);
+            if !registry.receives_route_gossip(&target) {
+                return;
+            }
+            registry.active_node_ids()
+        };
+        // A path learned through the recipient would make the recipient
+        // consider us as a backup route through itself.
+        let indirect = rlock!(self.route_cache)
+            .routes_for_gossip(|next_hop| *next_hop != target && existing_peers.contains(next_hop));
+        let routes = existing_peers.iter().copied().map(|peer| (peer, 1)).chain(
+            indirect
+                .into_iter()
+                .filter(|(dst, _)| !existing_peers.contains(dst))
+                .map(|(dst, hops)| (dst, hops.saturating_add(1))),
+        );
+        for (origin, hops) in routes {
+            if origin == target || origin == self.local_node_id {
+                continue;
+            }
+            let mut announcement = RouteAnnouncePayload {
+                origin_node_id: origin,
+                via_node_id: self.local_node_id,
+                hop_count: hops,
+                ttl: 7,
+                sequence: self.announce_seq.fetch_add(1, Ordering::Relaxed),
+                timestamp,
+                signature: [0u8; 64],
+            };
+            announcement.signature = key.sign(&announcement.signable_bytes()).to_bytes();
+            let frame = encode_routing_frame(RoutingMsg::RouteAnnounce, &announcement.encode());
+            let registry = rlock!(registry);
+            if !registry.receives_route_gossip(&target) {
+                return;
+            }
+            registry.send_to(&target, veil_proto::header::priority::INTERACTIVE, frame);
+        }
     }
 
     /// scan local DHT store for owned signed records (magic "AP"
@@ -1784,8 +1792,9 @@ impl FrameDispatcher {
         let sig_bytes = key.sign(&p.signable_bytes()).to_bytes();
         p.signature = sig_bytes;
         let frame = encode_routing_frame(RoutingMsg::RouteWithdraw, &p.encode());
-        wlock!(reg_arc).send_to_all_except_with_priority(
+        rlock!(reg_arc).send_route_gossip_except(
             &closed_peer,
+            &[closed_peer],
             veil_proto::header::priority::BACKGROUND,
             veil_bufpool::pooled_shared_from_vec(frame),
         );
@@ -1814,13 +1823,21 @@ impl FrameDispatcher {
         // subsystem; nothing per-peer to evict here.
         let _ = closed_peer;
 
-        // Peer-exchange on session DROP: a neighbour just left, so re-spread a
-        // fresh peer sample to the remaining sessions to help the mesh re-knit
-        // around the loss. Bounded by our (capped) session degree. Skipped for
-        // transient referral closes (see `was_referral` above) to avoid churn
-        // amplification when a saturated node cycles referral sessions.
+        // Refresh discovery for the remaining mesh neighbors. Mobile clients
+        // retain their own session and get samples on admission and the
+        // periodic heartbeat, so other peers' disconnects need no sample.
         if !was_referral {
-            self.gossip_peer_sample_to_all(PEER_GOSSIP_SAMPLE);
+            let targets: Vec<_> = {
+                let registry = rlock!(reg_arc);
+                registry
+                    .active_node_ids()
+                    .into_iter()
+                    .filter(|peer| registry.receives_route_gossip(peer))
+                    .collect()
+            };
+            for target in targets {
+                self.gossip_peer_sample_to(&target, PEER_GOSSIP_SAMPLE);
+            }
         }
     }
 
@@ -1854,8 +1871,9 @@ impl FrameDispatcher {
             };
             p.signature = key.sign(&p.signable_bytes()).to_bytes();
             let frame = encode_routing_frame(RoutingMsg::RouteAnnounce, &p.encode());
-            wlock!(reg_arc).send_to_all_except_with_priority(
+            rlock!(reg_arc).send_route_gossip_except(
                 peer,
+                &[*peer],
                 veil_proto::header::priority::BACKGROUND,
                 veil_bufpool::pooled_shared_from_vec(frame),
             );
@@ -3481,6 +3499,199 @@ mod route_snapshot_tests {
         assert_eq!(
             rlock!(dispatcher.route_cache).lookup(&has_alternate),
             Some(recipient)
+        );
+    }
+
+    #[test]
+    fn mobile_session_can_exchange_directed_routes_without_bulk_gossip() {
+        let mut core = make_test_dispatcher(NodeRole::Core);
+        core.pow_difficulty = 0;
+        Arc::get_mut(&mut core.crypto).unwrap().local_signing_key =
+            Some(Arc::new(SigningKey::from_bytes(&[0x60; 32])));
+        let mobile = [0x61; 32];
+        let legacy = [0x62; 32];
+        let other = [0x63; 32];
+        let mobile_owner = [0x64; 32];
+        let mut registry = veil_session::SessionTxRegistry::new();
+        let mut mobile_frames = registry.register_owned(mobile, mobile_owner);
+        let mut legacy_frames = registry.register(legacy);
+        let other_frames = registry.register(other);
+        assert!(registry.set_reduced_route_gossip_owned(&mobile, &mobile_owner, true));
+        core.session_tx_registry = Some(Arc::new(std::sync::RwLock::new(registry)));
+        wlock!(core.route_cache).insert([0x65; 32], legacy, 100, 2);
+
+        core.on_session_opened(mobile, None, None, &[]);
+        core.on_session_opened(legacy, None, None, &[]);
+        core.refresh_all_routes();
+        core.dht
+            .add_contact_trusted(veil_dht::routing::Contact::new(
+                [0x65; 32],
+                "tcp://192.0.2.1:18443",
+            ));
+        drop(other_frames);
+        core.on_session_closed(other.into(), false);
+
+        let drain_routes = |queue: &mut veil_session::FrameOutbox| {
+            let mut frames = Vec::new();
+            while let Ok((_, frame)) = queue.try_recv() {
+                let header = decode_header(&frame[..HEADER_SIZE]).unwrap();
+                if header.family == FrameFamily::Routing as u8 {
+                    frames.push(RoutingMsg::try_from(header.msg_type).unwrap());
+                }
+            }
+            frames
+        };
+        assert!(mobile_frames.try_recv().is_err());
+        let ordinary = drain_routes(&mut legacy_frames);
+        assert!(ordinary.contains(&RoutingMsg::RouteAnnounce));
+        assert!(ordinary.contains(&RoutingMsg::RouteWithdraw));
+
+        let header = FrameHeader::new(FrameFamily::Routing as u8, RoutingMsg::RouteRequest as u16);
+        let request = RouteRequestPayload {
+            requester_node_id: legacy,
+            target_node_id: mobile,
+            request_id: 1,
+            ttl: 1,
+            signature: [0u8; 64],
+        };
+        assert!(matches!(
+            core.dispatch_routing(&header, &request.encode(), legacy.into()),
+            DispatchResult::NoResponse
+        ));
+        assert_eq!(drain_routes(&mut mobile_frames), [RoutingMsg::RouteRequest]);
+
+        let own_request = RouteRequestPayload {
+            requester_node_id: mobile,
+            target_node_id: core.local_node_id,
+            request_id: 2,
+            ..request
+        };
+        let DispatchResult::Response(reply) =
+            core.dispatch_routing(&header, &own_request.encode(), mobile.into())
+        else {
+            panic!("client route request must still receive a response");
+        };
+        let response = RouteResponsePayload::decode(&reply[HEADER_SIZE..]).unwrap();
+        assert_eq!(response.requester_node_id, mobile);
+        assert_eq!(response.target_node_id, core.local_node_id);
+
+        core.reannounce_self(core.local_node_id.into());
+        core.withdraw_self(core.local_node_id.into());
+        assert_eq!(
+            drain_routes(&mut mobile_frames),
+            [RoutingMsg::RouteAnnounce, RoutingMsg::RouteWithdraw]
+        );
+        core.gossip_peer_sample_to_all(PEER_GOSSIP_SAMPLE);
+        let (_, sample) = mobile_frames
+            .try_recv()
+            .expect("periodic sample still arrives");
+        let header = decode_header(&sample[..HEADER_SIZE]).unwrap();
+        assert_eq!(header.family, FrameFamily::Control as u8);
+        assert_eq!(
+            header.msg_type,
+            veil_proto::family::ControlMsg::NeighborOffer as u16
+        );
+    }
+
+    #[test]
+    fn two_mobile_peers_can_find_each_other_through_a_core_without_gossip() {
+        let mut core = make_test_dispatcher(NodeRole::Core);
+        let core_key = Arc::new(SigningKey::from_bytes(&[0x68; 32]));
+        let core_public = core_key.verifying_key().to_bytes();
+        core.local_node_id = *blake3::hash(&core_public).as_bytes();
+        Arc::get_mut(&mut core.crypto).unwrap().local_signing_key = Some(core_key);
+        let mut caller = make_test_dispatcher(NodeRole::Leaf);
+        caller.local_node_id = [0x66; 32];
+        lock!(caller.crypto.peer_pubkeys).insert_lru(
+            core.local_node_id,
+            (0, core_public.to_vec()),
+            64,
+        );
+        let mut callee = make_test_dispatcher(NodeRole::Leaf);
+        let callee_key = Arc::new(SigningKey::from_bytes(&[0x67; 32]));
+        callee.local_node_id = *blake3::hash(callee_key.verifying_key().as_bytes()).as_bytes();
+        callee.pow_difficulty = 0;
+        Arc::get_mut(&mut callee.crypto).unwrap().local_signing_key = Some(callee_key);
+
+        let mut registry = veil_session::SessionTxRegistry::new();
+        let mut caller_frames = registry.register_owned(caller.local_node_id, [1; 32]);
+        let mut callee_frames = registry.register_owned(callee.local_node_id, [2; 32]);
+        assert!(registry.set_reduced_route_gossip_owned(&caller.local_node_id, &[1; 32], true));
+        assert!(registry.set_reduced_route_gossip_owned(&callee.local_node_id, &[2; 32], true));
+        core.session_tx_registry = Some(Arc::new(std::sync::RwLock::new(registry)));
+        core.on_session_opened(caller.local_node_id, None, None, &[]);
+        core.on_session_opened(callee.local_node_id, None, None, &[]);
+        assert!(caller_frames.try_recv().is_err());
+        assert!(callee_frames.try_recv().is_err());
+        assert_eq!(
+            rlock!(caller.route_cache).lookup(&callee.local_node_id),
+            None
+        );
+
+        let request = RouteRequestPayload {
+            requester_node_id: caller.local_node_id,
+            target_node_id: callee.local_node_id,
+            request_id: 1,
+            ttl: 1,
+            signature: [0; 64],
+        };
+        let header = FrameHeader::new(FrameFamily::Routing as u8, RoutingMsg::RouteRequest as u16);
+        assert!(matches!(
+            core.dispatch_routing(&header, &request.encode(), caller.local_node_id.into()),
+            DispatchResult::NoResponse
+        ));
+        let (_, request) = callee_frames
+            .try_recv()
+            .expect("callee receives route request");
+        let DispatchResult::Response(response) = callee.dispatch_routing(
+            &decode_header(&request[..HEADER_SIZE]).unwrap(),
+            &request[HEADER_SIZE..],
+            core.local_node_id.into(),
+        ) else {
+            panic!("callee must provide its signed route");
+        };
+        assert!(matches!(
+            core.dispatch_routing(
+                &decode_header(&response[..HEADER_SIZE]).unwrap(),
+                &response[HEADER_SIZE..],
+                callee.local_node_id.into(),
+            ),
+            DispatchResult::NoResponse
+        ));
+        let (_, response) = caller_frames
+            .try_recv()
+            .expect("core forwards response to caller");
+        assert!(matches!(
+            caller.dispatch_routing(
+                &decode_header(&response[..HEADER_SIZE]).unwrap(),
+                &response[HEADER_SIZE..],
+                core.local_node_id.into(),
+            ),
+            DispatchResult::NoResponse
+        ));
+        assert_eq!(
+            rlock!(caller.route_cache).lookup(&callee.local_node_id),
+            Some(core.local_node_id)
+        );
+
+        drop(callee_frames);
+        core.on_session_closed(callee.local_node_id.into(), true);
+        let (_, withdrawal) = caller_frames
+            .try_recv()
+            .expect("caller gets route withdrawal");
+        let withdrawal_header = decode_header(&withdrawal[..HEADER_SIZE]).unwrap();
+        assert_eq!(withdrawal_header.msg_type, RoutingMsg::RouteWithdraw as u16);
+        assert!(matches!(
+            caller.dispatch_routing(
+                &withdrawal_header,
+                &withdrawal[HEADER_SIZE..],
+                core.local_node_id.into(),
+            ),
+            DispatchResult::NoResponse
+        ));
+        assert_eq!(
+            rlock!(caller.route_cache).lookup(&callee.local_node_id),
+            None
         );
     }
 }

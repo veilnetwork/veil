@@ -36,7 +36,7 @@
 //! `peer_ids`, `active_node_ids`) filter closed channels inline so callers
 //! never observe a stale entry.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::{
     Arc, Mutex,
     atomic::{AtomicU64, Ordering},
@@ -80,6 +80,17 @@ pub type SessionTxOwner = [u8; 32];
 
 const NEIGHBOR_OFFER_REPEAT_INTERVAL: Duration = Duration::from_secs(30);
 const MAX_RECENT_NEIGHBOR_OFFERS: usize = 32;
+const MAX_REQUESTED_ROUTES: usize = 256;
+
+fn record_route_interest(requested: &mut Option<HashSet<NodeIdBytes>>, target: NodeIdBytes) {
+    if let Some(targets) = requested.as_mut() {
+        if targets.len() >= MAX_REQUESTED_ROUTES && !targets.contains(&target) {
+            *requested = None;
+        } else {
+            targets.insert(target);
+        }
+    }
+}
 
 #[derive(Debug)]
 struct NeighborOfferStamp {
@@ -95,6 +106,8 @@ struct SessionTxEntry {
     tx: FrameSender,
     owner: Option<SessionTxOwner>,
     direct_app_chunks: bool,
+    reduced_route_gossip: bool,
+    requested_routes: Mutex<Option<HashSet<NodeIdBytes>>>,
     /// Local registration witness, including replacements under the same peer.
     registration: u64,
     recent_neighbor_offers: Mutex<Vec<NeighborOfferStamp>>,
@@ -290,6 +303,8 @@ impl SessionTxRegistry {
                 tx,
                 owner: None,
                 direct_app_chunks: false,
+                reduced_route_gossip: false,
+                requested_routes: Mutex::new(Some(HashSet::new())),
                 registration: self.latest_registration,
                 recent_neighbor_offers: Mutex::default(),
             },
@@ -317,6 +332,8 @@ impl SessionTxRegistry {
                 tx,
                 owner: Some(owner),
                 direct_app_chunks: false,
+                reduced_route_gossip: false,
+                requested_routes: Mutex::new(Some(HashSet::new())),
                 registration: self.latest_registration,
                 recent_neighbor_offers: Mutex::default(),
             },
@@ -351,6 +368,8 @@ impl SessionTxRegistry {
                 tx,
                 owner: None,
                 direct_app_chunks: false,
+                reduced_route_gossip: false,
+                requested_routes: Mutex::new(Some(HashSet::new())),
                 registration: self.latest_registration,
                 recent_neighbor_offers: Mutex::default(),
             },
@@ -456,6 +475,8 @@ impl SessionTxRegistry {
                 tx,
                 owner: Some(owner),
                 direct_app_chunks: false,
+                reduced_route_gossip: false,
+                requested_routes: Mutex::new(Some(HashSet::new())),
                 registration: self.latest_registration,
                 recent_neighbor_offers: Mutex::default(),
             },
@@ -516,6 +537,74 @@ impl SessionTxRegistry {
             return false;
         }
         entry.direct_app_chunks = enabled;
+        true
+    }
+
+    /// Bind the authenticated preference to this exact connection lifetime.
+    pub fn set_reduced_route_gossip_owned(
+        &mut self,
+        peer: &NodeIdBytes,
+        owner: &SessionTxOwner,
+        reduced: bool,
+    ) -> bool {
+        let Some(entry) = self.senders.get_mut(peer) else {
+            return false;
+        };
+        if entry.owner.as_ref() != Some(owner) {
+            return false;
+        }
+        entry.reduced_route_gossip = reduced;
+        true
+    }
+
+    /// Whether a live peer receives unsolicited routes about other nodes.
+    pub fn receives_route_gossip(&self, peer: &NodeIdBytes) -> bool {
+        self.senders
+            .get(peer)
+            .is_some_and(|entry| !entry.reduced_route_gossip && !entry.tx.is_closed())
+    }
+
+    /// Keep withdrawals flowing while the peer's query is still in flight.
+    pub fn note_route_request(&self, peer: &NodeIdBytes, target: NodeIdBytes) {
+        if let Some(entry) = self
+            .senders
+            .get(peer)
+            .filter(|entry| entry.reduced_route_gossip)
+        {
+            record_route_interest(
+                &mut entry
+                    .requested_routes
+                    .lock()
+                    .unwrap_or_else(|p| p.into_inner()),
+                target,
+            );
+        }
+    }
+
+    /// A peer can cache the route delivered in an on-demand response. Remember
+    /// that destination until this session ends so future updates reach it.
+    /// If the bounded set fills, resume full gossip rather than forget a
+    /// route for which the peer may still need a withdrawal.
+    pub fn send_route_response_to(
+        &self,
+        peer: &NodeIdBytes,
+        target: NodeIdBytes,
+        bytes: Vec<u8>,
+    ) -> bool {
+        let Some(entry) = self.senders.get(peer) else {
+            return false;
+        };
+        if !entry.reduced_route_gossip {
+            return self.send_to(peer, INTERACTIVE, bytes);
+        }
+        let mut requested = entry
+            .requested_routes
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if !self.send_to(peer, INTERACTIVE, bytes) {
+            return false;
+        }
+        record_route_interest(&mut requested, target);
         true
     }
 
@@ -972,20 +1061,7 @@ impl SessionTxRegistry {
         priority: u8,
         bytes: veil_bufpool::PooledShared,
     ) {
-        for (peer_id, entry) in self.senders.iter() {
-            if peer_id == exclude_peer {
-                continue;
-            }
-            match entry.tx.try_send((priority, bytes.clone())) {
-                Ok(_) => {}
-                Err(mpsc::error::TrySendError::Full(_)) => {
-                    self.drops_total.fetch_add(1, Ordering::Relaxed);
-                }
-                Err(mpsc::error::TrySendError::Closed(_)) => {
-                    // Lazy cleanup — next write-lock op prunes.
-                }
-            }
-        }
+        self.send_to_matching(priority, bytes, |peer, _| peer != exclude_peer);
     }
 
     /// Send `bytes` to every registered session except TWO peers.
@@ -1002,8 +1078,41 @@ impl SessionTxRegistry {
         priority: u8,
         bytes: veil_bufpool::PooledShared,
     ) {
-        for (peer_id, entry) in self.senders.iter() {
-            if peer_id == exclude_a || peer_id == exclude_b {
+        self.send_to_matching(priority, bytes, |peer, _| {
+            peer != exclude_a && peer != exclude_b
+        });
+    }
+
+    /// Broadcast a route change to peers taking the full feed and to peers
+    /// that queried this destination. Requests, responses, and a neighbor's
+    /// own availability continue to use their directed or control paths.
+    pub fn send_route_gossip_except(
+        &self,
+        origin: &NodeIdBytes,
+        excluded: &[NodeIdBytes],
+        priority: u8,
+        bytes: veil_bufpool::PooledShared,
+    ) {
+        self.send_to_matching(priority, bytes, |peer, entry| {
+            !excluded.contains(peer)
+                && (!entry.reduced_route_gossip
+                    || entry
+                        .requested_routes
+                        .lock()
+                        .unwrap_or_else(|poisoned| poisoned.into_inner())
+                        .as_ref()
+                        .is_none_or(|targets| targets.contains(origin)))
+        });
+    }
+
+    fn send_to_matching(
+        &self,
+        priority: u8,
+        bytes: veil_bufpool::PooledShared,
+        eligible: impl Fn(&NodeIdBytes, &SessionTxEntry) -> bool,
+    ) {
+        for (peer_id, entry) in &self.senders {
+            if !eligible(peer_id, entry) {
                 continue;
             }
             match entry.tx.try_send((priority, bytes.clone())) {

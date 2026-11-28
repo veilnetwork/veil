@@ -418,6 +418,10 @@ pub mod cap_extra_flags2 {
     /// All auxiliary record types are available without a mixed reliable
     /// child. Allows each endpoint to spend that connection slot locally.
     pub const SUPPORTS_AUXILIARY_ONLY: u8 = 1 << 4;
+    /// A leaf asks its core neighbor to omit unsolicited routes and
+    /// churn-triggered peer samples about other nodes. Directed discovery
+    /// and the neighbor's own reachability announcements remain available.
+    pub const REDUCE_ROUTE_GOSSIP: u8 = 1 << 5;
 }
 
 #[cfg(test)]
@@ -659,6 +663,11 @@ impl CapabilitiesPayload {
     /// status quo.
     pub fn dht_service(&self) -> bool {
         self.flags & cap_flags::NO_DHT_SERVICE == 0
+    }
+
+    /// Whether the authenticated peer asks to receive less routing gossip.
+    pub fn requests_reduced_route_gossip(&self) -> bool {
+        self.extra_flags2 & cap_extra_flags2::REDUCE_ROUTE_GOSSIP != 0
     }
 
     /// Realtime DATAGRAM negotiation succeeds only when both peers advertise
@@ -2421,6 +2430,25 @@ mod tests {
             discovery_mode: 1, // ContactsOnly
         };
         assert_eq!(CapabilitiesPayload::decode(&p.encode()).unwrap(), p);
+    }
+
+    #[test]
+    fn reduced_route_gossip_requires_the_authenticated_extension() {
+        let role = veil_types::NodeRole::Leaf;
+        let mut caps = CapabilitiesPayload::from_node_role(role);
+        assert!(!caps.requests_reduced_route_gossip());
+        caps.extra_flags2 |= cap_extra_flags2::REDUCE_ROUTE_GOSSIP;
+        let wire = caps.encode();
+        assert!(
+            CapabilitiesPayload::decode(&wire)
+                .unwrap()
+                .requests_reduced_route_gossip()
+        );
+        assert!(
+            !CapabilitiesPayload::decode(&wire[..3])
+                .unwrap()
+                .requests_reduced_route_gossip()
+        );
     }
 
     /// The DHT-service bit is NEGATIVE, and this is the property that makes a

@@ -1216,6 +1216,9 @@ fn local_capabilities(
     // affected — see the bit's own doc.
     if !dht_service {
         caps.flags |= cap_flags::NO_DHT_SERVICE;
+        if cfg!(any(target_os = "android", target_os = "ios")) && role == NodeRole::Leaf {
+            caps.extra_flags2 |= veil_proto::session::cap_extra_flags2::REDUCE_ROUTE_GOSSIP;
+        }
     }
     // advertise SUPPORTS_HYBRID_KEX iff we
     // have ML-KEM material to back it up (local DK seed for
