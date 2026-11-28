@@ -65,6 +65,10 @@ pub struct ForwardedRoute {
 }
 
 impl FrameDispatcher {
+    fn serves_route_discovery(&self) -> bool {
+        self.role != NodeRole::Leaf || self.dht_service
+    }
+
     pub fn dispatch_routing(
         &self,
         _header: &FrameHeader,
@@ -404,8 +408,10 @@ impl FrameDispatcher {
             p.hop_count,
             Vec::new(),
         );
-        // Forward if TTL allows, and if this is NEWS rather than repetition.
-        if p.ttl > 0
+        // Consumer leaves keep learned routes locally. They still advertise
+        // changes in the reachability of their own neighbors.
+        if (self.serves_route_discovery() || p.origin_node_id == p.via_node_id)
+            && p.ttl > 0
             && p.hop_count < self.max_gossip_hops
             && self.forward_is_worth_it(p.origin_node_id, p.via_node_id, p.hop_count)
             && let Some(frame) = self.build_announce_forward(&p)
@@ -499,7 +505,8 @@ impl FrameDispatcher {
             }
         };
         // Each forward has a new signer and sequence. A returning copy must
-        // stop once it no longer removes a route this node knows about.
+        // stop once it no longer removes a route this node knows about. Even
+        // a consumer leaf can have carried a directed response for that route.
         if (removed || withdrew_announcement)
             && p.hop_count < self.max_gossip_hops
             && let Some(reg) = &self.session_tx_registry
@@ -773,7 +780,7 @@ impl FrameDispatcher {
             // destination or along a route it already knows. Legacy peers can
             // still send it floods, but it must not amplify those into a new
             // search across all of its sessions.
-            let directed_only = self.role == NodeRole::Leaf && !self.dht_service;
+            let directed_only = !self.serves_route_discovery();
             let cached_hop = if directed_only && ttl > 1 {
                 rlock!(self.route_cache).lookup(&p.target_node_id)
             } else {
@@ -1547,8 +1554,13 @@ impl FrameDispatcher {
         };
         // A path learned through the recipient would make the recipient
         // consider us as a backup route through itself.
-        let indirect = rlock!(self.route_cache)
-            .routes_for_gossip(|next_hop| *next_hop != target && existing_peers.contains(next_hop));
+        let indirect = if self.serves_route_discovery() {
+            rlock!(self.route_cache).routes_for_gossip(|next_hop| {
+                *next_hop != target && existing_peers.contains(next_hop)
+            })
+        } else {
+            Vec::new()
+        };
         let routes = existing_peers.iter().copied().map(|peer| (peer, 1)).chain(
             indirect
                 .into_iter()
@@ -3499,20 +3511,24 @@ mod route_snapshot_tests {
             cache.insert(only_through_closed, closed, 100, 1);
         }
 
-        dispatcher.on_session_opened(recipient, None, None, &[]);
-
-        let mut announced = Vec::new();
-        while let Ok((_, frame)) = received.try_recv() {
-            let header = decode_header(&frame[..HEADER_SIZE]).unwrap();
-            if header.family == FrameFamily::Routing as u8
-                && header.msg_type == RoutingMsg::RouteAnnounce as u16
-            {
-                let route = RouteAnnouncePayload::decode(&frame[HEADER_SIZE..]).unwrap();
-                announced.push((route.origin_node_id, route.hop_count));
+        let mut snapshot = |dispatcher: &FrameDispatcher| {
+            dispatcher.on_session_opened(recipient, None, None, &[]);
+            let mut announced = Vec::new();
+            while let Ok((_, frame)) = received.try_recv() {
+                let header = decode_header(&frame[..HEADER_SIZE]).unwrap();
+                if header.family == FrameFamily::Routing as u8
+                    && header.msg_type == RoutingMsg::RouteAnnounce as u16
+                {
+                    let route = RouteAnnouncePayload::decode(&frame[HEADER_SIZE..]).unwrap();
+                    announced.push((route.origin_node_id, route.hop_count));
+                }
             }
-        }
-        announced.sort_unstable();
-        assert_eq!(announced, [(alternate, 1), (has_alternate, 5)]);
+            announced.sort_unstable();
+            announced
+        };
+        assert_eq!(snapshot(&dispatcher), [(alternate, 1), (has_alternate, 5)]);
+        dispatcher.dht_service = false;
+        assert_eq!(snapshot(&dispatcher), [(alternate, 1)]);
         assert_eq!(
             rlock!(dispatcher.route_cache).lookup(&has_alternate),
             Some(recipient)
@@ -3795,6 +3811,57 @@ mod route_withdrawal_tests {
     use super::*;
     use crate::{NodeRole, make_test_dispatcher};
     use ed25519_dalek::SigningKey;
+
+    #[test]
+    fn non_serving_leaf_uses_indirect_announces_locally_and_keeps_withdrawals() {
+        let mut leaf = make_test_dispatcher(NodeRole::Leaf);
+        leaf.dht_service = false;
+        Arc::get_mut(&mut leaf.crypto).unwrap().local_signing_key =
+            Some(Arc::new(SigningKey::from_bytes(&[0x56; 32])));
+        let signer = SigningKey::from_bytes(&[0x57; 32]);
+        let public = signer.verifying_key().to_bytes();
+        let neighbor = *blake3::hash(&public).as_bytes();
+        lock!(leaf.crypto.peer_pubkeys).insert_lru(neighbor, (0, public.to_vec()), 64);
+        let destination = [0x58; 32];
+        let mut registry = veil_session::SessionTxRegistry::new();
+        let _neighbor_frames = registry.register(neighbor);
+        let mut other_frames = registry.register([0x59; 32]);
+        leaf.session_tx_registry = Some(Arc::new(std::sync::RwLock::new(registry)));
+
+        for (origin, hop_count) in [(destination, 1), (neighbor, 0)] {
+            let mut announce = RouteAnnouncePayload {
+                origin_node_id: origin,
+                via_node_id: neighbor,
+                hop_count,
+                ttl: 7,
+                sequence: 1,
+                timestamp: veil_util::unix_secs_now_u32(),
+                signature: [0; 64],
+            };
+            announce.signature = signer.sign(&announce.signable_bytes()).to_bytes();
+            assert!(matches!(
+                leaf.handle_route_announce(&announce.encode(), neighbor.into()),
+                DispatchResult::NoResponse
+            ));
+            assert_eq!(rlock!(leaf.route_cache).lookup(&origin), Some(neighbor));
+            assert_eq!(other_frames.try_recv().is_ok(), origin == neighbor);
+
+            let mut withdraw = RouteWithdrawPayload {
+                origin_node_id: origin,
+                via_node_id: neighbor,
+                sequence: 2,
+                signature: [0; 64],
+                hop_count,
+            };
+            withdraw.signature = signer.sign(&withdraw.signable_bytes()).to_bytes();
+            assert!(matches!(
+                leaf.handle_route_withdraw(&withdraw.encode(), neighbor.into()),
+                DispatchResult::NoResponse
+            ));
+            assert_eq!(rlock!(leaf.route_cache).lookup(&origin), None);
+            assert!(other_frames.try_recv().is_ok());
+        }
+    }
 
     #[test]
     fn a_withdrawal_only_propagates_when_it_changes_a_route() {
