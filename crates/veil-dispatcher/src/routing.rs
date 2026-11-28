@@ -2,7 +2,7 @@ use std::sync::Arc;
 use std::sync::atomic::Ordering;
 use std::time::{Duration, Instant};
 use veil_cfg::NodeId;
-use veil_types::NodeIdBytes;
+use veil_types::{NodeIdBytes, NodeRole};
 use veil_util::{lock, rlock, wlock};
 
 use ed25519_dalek::{Signature, Signer, Verifier, VerifyingKey};
@@ -769,6 +769,16 @@ impl FrameDispatcher {
         // trusting anybody.
         let ttl = p.ttl.min(veil_proto::budget::MAX_ROUTE_REQUEST_TTL);
         if ttl > 0 {
+            // A leaf that declined DHT service still routes to a connected
+            // destination or along a route it already knows. Legacy peers can
+            // still send it floods, but it must not amplify those into a new
+            // search across all of its sessions.
+            let directed_only = self.role == NodeRole::Leaf && !self.dht_service;
+            let cached_hop = if directed_only && ttl > 1 {
+                rlock!(self.route_cache).lookup(&p.target_node_id)
+            } else {
+                None
+            };
             // Rate-limit fan-out: a peer that sends RouteRequests faster than
             // MAX_DHT_OPS_PER_PEER_PER_WINDOW cannot amplify traffic to all peers.
             // Audit batch 2026-05-24: emit Violation instead of silent drop so
@@ -814,15 +824,22 @@ impl FrameDispatcher {
                     return DispatchResult::NoResponse;
                 }
                 let registry = rlock!(reg);
-                registry.note_route_request(peer_id.as_bytes(), fwd.target_node_id);
                 let priority = veil_proto::header::priority::BACKGROUND;
-                if fwd.ttl == 0 {
-                    // At the final hop only the exact target can answer. Other
-                    // neighbors would receive the request and discard it.
-                    if &fwd.target_node_id != peer_id.as_bytes() {
-                        registry.send_to(&fwd.target_node_id, priority, frame);
+                if directed_only || fwd.ttl == 0 {
+                    // A final hop cannot use a cached relay. Avoid bouncing
+                    // a request back to its ingress even on a known route.
+                    let next_hop = [Some(fwd.target_node_id), cached_hop]
+                        .into_iter()
+                        .flatten()
+                        .find(|hop| {
+                            hop != peer_id.as_bytes() && registry.get_sender(hop).is_some()
+                        });
+                    if let Some(hop) = next_hop {
+                        registry.note_route_request(peer_id.as_bytes(), fwd.target_node_id);
+                        registry.send_to(&hop, priority, frame);
                     }
                 } else {
+                    registry.note_route_request(peer_id.as_bytes(), fwd.target_node_id);
                     registry.send_to_all_except_with_priority(
                         peer_id.as_bytes(),
                         priority,
@@ -3500,6 +3517,83 @@ mod route_snapshot_tests {
             rlock!(dispatcher.route_cache).lookup(&has_alternate),
             Some(recipient)
         );
+    }
+
+    #[test]
+    fn non_serving_leaf_routes_known_destinations_without_flooding() {
+        let mut leaf = make_test_dispatcher(NodeRole::Leaf);
+        leaf.dht_service = false;
+        leaf.pow_difficulty = 0;
+        let ingress = [0x61; 32];
+        let direct = [0x62; 32];
+        let next_hop = [0x63; 32];
+        let unrelated = [0x64; 32];
+        let cached = [0x65; 32];
+        let unknown = [0x66; 32];
+        let loops_to_ingress = [0x67; 32];
+        let mut registry = veil_session::SessionTxRegistry::new();
+        let mut ingress_frames = registry.register(ingress);
+        let mut direct_frames = registry.register(direct);
+        let mut next_hop_frames = registry.register(next_hop);
+        let mut unrelated_frames = registry.register(unrelated);
+        leaf.session_tx_registry = Some(Arc::new(std::sync::RwLock::new(registry)));
+        wlock!(leaf.route_cache).insert(cached, next_hop, 100, 2);
+        wlock!(leaf.route_cache).insert(loops_to_ingress, ingress, 100, 2);
+        let header = FrameHeader::new(FrameFamily::Routing as u8, RoutingMsg::RouteRequest as u16);
+        let dispatch = |leaf: &FrameDispatcher, target, request_id, ttl| {
+            let request = RouteRequestPayload {
+                target_node_id: target,
+                requester_node_id: ingress,
+                request_id,
+                ttl,
+                signature: [0u8; 64],
+            };
+            leaf.dispatch_routing(&header, &request.encode(), ingress.into())
+        };
+
+        assert!(matches!(
+            dispatch(&leaf, leaf.local_node_id, 1, 7),
+            DispatchResult::Response(_)
+        ));
+        for (target, id, ttl) in [
+            (direct, 2, 7),
+            (cached, 3, 7),
+            (cached, 4, 1),
+            (unknown, 5, 7),
+            (loops_to_ingress, 6, 7),
+        ] {
+            assert!(matches!(
+                dispatch(&leaf, target, id, ttl),
+                DispatchResult::NoResponse
+            ));
+        }
+        for (frames, target, request_id) in [
+            (&mut direct_frames, direct, 2),
+            (&mut next_hop_frames, cached, 3),
+        ] {
+            let (_, frame) = frames
+                .try_recv()
+                .expect("known target must remain reachable");
+            let forwarded = RouteRequestPayload::decode(&frame[HEADER_SIZE..]).unwrap();
+            assert_eq!(
+                (
+                    forwarded.target_node_id,
+                    forwarded.request_id,
+                    forwarded.ttl
+                ),
+                (target, request_id, 6)
+            );
+            assert!(frames.try_recv().is_err());
+        }
+        assert!(ingress_frames.try_recv().is_err());
+        assert!(unrelated_frames.try_recv().is_err());
+
+        leaf.dht_service = true;
+        assert!(matches!(
+            dispatch(&leaf, unknown, 7, 7),
+            DispatchResult::NoResponse
+        ));
+        assert!(unrelated_frames.try_recv().is_ok());
     }
 
     #[test]
