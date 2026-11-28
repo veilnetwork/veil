@@ -4564,6 +4564,7 @@ fn try_open_circuit(
         // make the receiver storm re-register cycles; reset to 0 the moment
         // a cycle confirms its full relay set.
         let mut early_refresh_streak = 0u32;
+        let mut attempted_relays = HashSet::new();
         let mut session_repair_relays: Option<HashSet<[u8; 32]>> = None;
         let mut session_repair_backoff = InboundSessionRepairBackoff::default();
         loop {
@@ -4583,7 +4584,7 @@ fn try_open_circuit(
                     tokio::time::sleep(CIRCUIT_REFRESH_POLL).await;
                 }
             }
-            let opened = match open_inbound_circuits(
+            let attempts = match open_inbound_circuits(
                 &services_bg,
                 me,
                 &reg_kp_bg,
@@ -4606,7 +4607,7 @@ fn try_open_circuit(
             };
 
             let results = start_then_confirm_inbound(
-                opened,
+                attempts.opened,
                 |(relay, candidate, recv_rx)| {
                     // Start the receiver before probing its registration.
                     spawn_circuit_feed(
@@ -4643,15 +4644,12 @@ fn try_open_circuit(
             ).await;
             let mut confirmed = Vec::with_capacity(results.len());
             let mut confirmed_relays = Vec::with_capacity(results.len());
-            let mut unconfirmed_relay_count = 0usize;
             for (relay, candidate) in results {
                 if let Some(candidate) = candidate {
                     if let Some(relay) = relay {
                         confirmed_relays.push(relay);
                     }
                     confirmed.push(candidate);
-                } else if relay.is_some() {
-                    unconfirmed_relay_count += 1;
                 }
             }
 
@@ -4667,8 +4665,11 @@ fn try_open_circuit(
                 continue;
             }
 
-            session_repair_relays = None;
-            let retired = {
+            if session_repair_relays.take().is_none() {
+                attempted_relays.clear();
+            }
+            attempted_relays.extend(attempts.relays);
+            let (retired, live_relays) = {
                 // MERGE the freshly confirmed circuits into the slot instead of
                 // replacing it wholesale (device-verified 2026-07-06): on a
                 // lossy WAN one refresh cycle often confirms only a SUBSET of
@@ -4701,9 +4702,14 @@ fn try_open_circuit(
                     }
                 }
                 next.extend(confirmed);
+                let live_relays: HashSet<_> = next
+                    .iter()
+                    .filter_map(|circuit| circuit.relay_path().last().copied())
+                    .collect();
                 *slot = next;
-                retired
+                (retired, live_relays)
             };
+            let unconfirmed_relay_count = attempted_relays.difference(&live_relays).count();
             let generation_opened_at = Instant::now();
             generation += 1;
             backoff_ms = 1_500;
@@ -4799,19 +4805,15 @@ fn try_open_circuit(
                 let generation_age = now.saturating_duration_since(generation_opened_at);
                 let idle_for = circuit_idle_for(&activity_bg);
                 if mode == CircuitMode::PublishedRendezvous {
-                    let have = circuit_slot.lock().await.len();
                     let mut wanted = services_bg.local_published_rendezvous_relays();
                     retain_stream_circuit_relays(&services_bg, &mut wanted);
-                    let want = wanted.len();
-                    if want > have
+                    if has_untried_inbound_relay(&wanted, &attempted_relays, &live_relays)
                         && generation_age >= CIRCUIT_PUBLISHED_RELAY_EXPAND_AFTER
                         && idle_for >= CIRCUIT_PUBLISHED_RELAY_EXPAND_AFTER
                     {
                         diag_node(
                             &me,
-                            &format!(
-                                "published rendezvous set expanded {have}->{want} — refreshing inbound circuits"
-                            ),
+                            "new published rendezvous relay — refreshing inbound circuits",
                         );
                         break;
                     }
@@ -4977,6 +4979,23 @@ type OpenedInboundCircuit = (
     mpsc::Receiver<Vec<u8>>,
 );
 
+struct InboundCircuitAttempts {
+    relays: Vec<[u8; 32]>,
+    opened: Vec<OpenedInboundCircuit>,
+}
+
+fn has_untried_inbound_relay(
+    published: &[[u8; 32]],
+    attempted: &HashSet<[u8; 32]>,
+    live: &HashSet<[u8; 32]>,
+) -> bool {
+    // A failed open or confirmation remains a retry on the original schedule.
+    // A new relay can replace an existing one without changing the set size.
+    published
+        .iter()
+        .any(|relay| !attempted.contains(relay) && !live.contains(relay))
+}
+
 /// A receive-anonymous/mailbox peer need not hold relay circuit state. Do not
 /// repeatedly rebuild a healthy stream pool to cover a publisher whose
 /// authenticated handshake explicitly says it cannot carry onion circuits.
@@ -5083,14 +5102,17 @@ async fn open_inbound_circuits(
     mode: CircuitMode,
     path_group: &veil_node_runtime::LocalCircuitPathGroup,
     repair_relays: Option<&HashSet<[u8; 32]>>,
-) -> Result<Vec<OpenedInboundCircuit>, veil_types::AnonOnionSendError> {
+) -> Result<InboundCircuitAttempts, veil_types::AnonOnionSendError> {
     use veil_types::AnonOnionSendError;
 
     match mode {
         CircuitMode::ValidationMinRouting => services
             .open_stream_circuit_auto(reg_kp, epoch)
             .await
-            .map(|(circuit, rx)| vec![(None, circuit, rx)]),
+            .map(|(circuit, rx)| InboundCircuitAttempts {
+                relays: Vec::new(),
+                opened: vec![(None, circuit, rx)],
+            }),
         CircuitMode::PublishedRendezvous => {
             // A self-ad lookup cannot create an onion first hop when every
             // connected peer explicitly declines circuit transit. Unknown
@@ -5138,7 +5160,7 @@ async fn open_inbound_circuits(
 
             let mut opened = Vec::with_capacity(relays.len());
             let mut last_err = AnonOnionSendError::NoRelays;
-            for relay in relays {
+            for &relay in &relays {
                 match services
                     .open_stream_circuit_to_rendezvous_relay_in_group(
                         relay,
@@ -5175,7 +5197,7 @@ async fn open_inbound_circuits(
             if opened.is_empty() {
                 Err(last_err)
             } else {
-                Ok(opened)
+                Ok(InboundCircuitAttempts { relays, opened })
             }
         }
     }
@@ -6294,6 +6316,33 @@ mod tests {
     };
     use veil_anonymity::circuit_register::COOKIE_LEN;
     use veil_onion_stream::wire::{DATA_OVERHEAD, Frame, MAX_CELL};
+
+    #[test]
+    fn missing_registration_is_a_retry_and_same_size_replacement_is_expansion() {
+        let healthy = [1; 32];
+        let unconfirmed = [2; 32];
+        let failed_to_open = [3; 32];
+        let new = [4; 32];
+        let live_from_earlier_attempt = [5; 32];
+        let attempted = std::collections::HashSet::from([healthy, unconfirmed, failed_to_open]);
+        let live = std::collections::HashSet::from([healthy, live_from_earlier_attempt]);
+
+        assert!(!super::has_untried_inbound_relay(
+            &[
+                healthy,
+                unconfirmed,
+                failed_to_open,
+                live_from_earlier_attempt
+            ],
+            &attempted,
+            &live,
+        ));
+        assert!(super::has_untried_inbound_relay(
+            &[healthy, new],
+            &attempted,
+            &live,
+        ));
+    }
 
     #[test]
     fn inbound_session_repair_preserves_healthy_relays_and_reconnect_bypasses_cooldown() {
