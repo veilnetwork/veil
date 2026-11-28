@@ -57,6 +57,13 @@ pub const MIN_DIRECT_RELAY_SCORE: u32 = 20_000;
 /// exchange stays O(degree) regardless of routing-table size.
 pub const PEER_GOSSIP_SAMPLE: usize = 8;
 
+/// A forwarded announcement and the next hop that backed it.
+pub struct ForwardedRoute {
+    sent_at: Instant,
+    hop_count: u8,
+    next_hop: NodeIdBytes,
+}
+
 impl FrameDispatcher {
     pub fn dispatch_routing(
         &self,
@@ -400,7 +407,7 @@ impl FrameDispatcher {
         // Forward if TTL allows, and if this is NEWS rather than repetition.
         if p.ttl > 0
             && p.hop_count < self.max_gossip_hops
-            && self.forward_is_worth_it(p.origin_node_id, p.hop_count)
+            && self.forward_is_worth_it(p.origin_node_id, p.via_node_id, p.hop_count)
             && let Some(frame) = self.build_announce_forward(&p)
             && let Some(reg) = &self.session_tx_registry
         {
@@ -475,15 +482,32 @@ impl FrameDispatcher {
                 return DispatchResult::NoResponse; // old or replayed sequence
             }
         }
-        // Remove the specific hop from RouteCache.
-        wlock!(self.route_cache).invalidate_hop(&p.origin_node_id, &p.via_node_id);
-        // Forward withdrawal to other peers (hop_count gate prevents O(N²) amplification).
-        if p.hop_count < self.max_gossip_hops
+        let removed = wlock!(self.route_cache).invalidate_hop(&p.origin_node_id, &p.via_node_id);
+        // A downstream peer can still hold our last announcement after the
+        // corresponding local cache entry was evicted. Withdraw it once and
+        // let a replacement announcement through immediately.
+        let withdrew_announcement = {
+            let mut last = lock!(self.route_forward_last);
+            if last
+                .get(&p.origin_node_id)
+                .is_some_and(|entry| entry.next_hop == p.via_node_id)
+            {
+                last.remove(&p.origin_node_id);
+                true
+            } else {
+                false
+            }
+        };
+        // Each forward has a new signer and sequence. A returning copy must
+        // stop once it no longer removes a route this node knows about.
+        if (removed || withdrew_announcement)
+            && p.hop_count < self.max_gossip_hops
             && let Some(frame) = self.build_withdraw_forward(&p)
             && let Some(reg) = &self.session_tx_registry
         {
-            wlock!(reg).send_to_all_except_with_priority(
+            wlock!(reg).send_to_all_except_two_with_priority(
                 peer_id.as_bytes(),
+                &p.origin_node_id,
                 veil_proto::header::priority::BACKGROUND,
                 veil_bufpool::pooled_shared_from_vec(frame),
             );
@@ -1921,7 +1945,12 @@ impl FrameDispatcher {
     ///
     /// `RouteWithdraw` is deliberately NOT throttled. A withdrawal is not a
     /// refresh — it is the one message whose delay is felt as a black hole.
-    fn forward_is_worth_it(&self, origin: [u8; 32], hop_count: u8) -> bool {
+    fn forward_is_worth_it(
+        &self,
+        origin: NodeIdBytes,
+        next_hop: NodeIdBytes,
+        hop_count: u8,
+    ) -> bool {
         let ttl = rlock!(self.route_cache).ttl();
         if ttl.is_zero() {
             return true;
@@ -1930,8 +1959,8 @@ impl FrameDispatcher {
         let now = Instant::now();
         let mut last = lock!(self.route_forward_last);
         match last.get(&origin) {
-            Some(&(when, relayed_hops))
-                if now.duration_since(when) < window && hop_count >= relayed_hops =>
+            Some(entry)
+                if now.duration_since(entry.sent_at) < window && hop_count >= entry.hop_count =>
             {
                 if let Some(m) = &self.metrics {
                     m.inc_gossip_forward_suppressed();
@@ -1946,12 +1975,19 @@ impl FrameDispatcher {
             && !last.contains_key(&origin)
             && let Some(&oldest) = last
                 .iter()
-                .min_by_key(|(_, (when, _))| *when)
+                .min_by_key(|(_, entry)| entry.sent_at)
                 .map(|(k, _)| k)
         {
             last.remove(&oldest);
         }
-        last.insert(origin, (now, hop_count));
+        last.insert(
+            origin,
+            ForwardedRoute {
+                sent_at: now,
+                hop_count,
+                next_hop,
+            },
+        );
         true
     }
 
@@ -3317,13 +3353,14 @@ mod gossip_forward_throttle_tests {
 
     const ORIGIN: [u8; 32] = [0x42; 32];
     const OTHER: [u8; 32] = [0x43; 32];
+    const NEXT_HOP: [u8; 32] = [0x44; 32];
 
     /// The first relay of an origin always goes out.
     #[test]
     fn news_about_an_unseen_origin_is_relayed() {
         let d = make_test_dispatcher(NodeRole::Core);
         assert!(
-            d.forward_is_worth_it(ORIGIN, 1),
+            d.forward_is_worth_it(ORIGIN, NEXT_HOP, 1),
             "an origin we have never relayed is news"
         );
     }
@@ -3335,13 +3372,13 @@ mod gossip_forward_throttle_tests {
     #[test]
     fn relaying_the_same_origin_again_inside_the_window_is_suppressed() {
         let d = make_test_dispatcher(NodeRole::Core);
-        assert!(d.forward_is_worth_it(ORIGIN, 1));
+        assert!(d.forward_is_worth_it(ORIGIN, NEXT_HOP, 1));
         assert!(
-            !d.forward_is_worth_it(ORIGIN, 1),
+            !d.forward_is_worth_it(ORIGIN, NEXT_HOP, 1),
             "the downstream entry we just refreshed does not need refreshing again"
         );
         assert!(
-            !d.forward_is_worth_it(ORIGIN, 2),
+            !d.forward_is_worth_it(ORIGIN, NEXT_HOP, 2),
             "a LONGER path is not news either"
         );
     }
@@ -3354,13 +3391,13 @@ mod gossip_forward_throttle_tests {
     #[test]
     fn a_shorter_path_is_relayed_immediately() {
         let d = make_test_dispatcher(NodeRole::Core);
-        assert!(d.forward_is_worth_it(ORIGIN, 3));
+        assert!(d.forward_is_worth_it(ORIGIN, NEXT_HOP, 3));
         assert!(
-            d.forward_is_worth_it(ORIGIN, 2),
+            d.forward_is_worth_it(ORIGIN, NEXT_HOP, 2),
             "a shorter path to the same origin is news, not repetition"
         );
         assert!(
-            d.forward_is_worth_it(ORIGIN, 1),
+            d.forward_is_worth_it(ORIGIN, NEXT_HOP, 1),
             "and so is a shorter one again"
         );
     }
@@ -3370,11 +3407,74 @@ mod gossip_forward_throttle_tests {
     #[test]
     fn the_throttle_does_not_leak_between_origins() {
         let d = make_test_dispatcher(NodeRole::Core);
-        assert!(d.forward_is_worth_it(ORIGIN, 1));
+        assert!(d.forward_is_worth_it(ORIGIN, NEXT_HOP, 1));
         assert!(
-            d.forward_is_worth_it(OTHER, 1),
+            d.forward_is_worth_it(OTHER, NEXT_HOP, 1),
             "a different origin has its own downstream entry"
         );
+    }
+}
+
+#[cfg(test)]
+mod route_withdrawal_tests {
+    use super::*;
+    use crate::{NodeRole, make_test_dispatcher};
+    use ed25519_dalek::SigningKey;
+
+    #[test]
+    fn a_withdrawal_only_propagates_when_it_changes_a_route() {
+        let mut dispatcher = make_test_dispatcher(NodeRole::Leaf);
+        Arc::get_mut(&mut dispatcher.crypto)
+            .unwrap()
+            .local_signing_key = Some(Arc::new(SigningKey::from_bytes(&[0x50; 32])));
+        let sender = SigningKey::from_bytes(&[0x51; 32]);
+        let sender_key = sender.verifying_key().to_bytes();
+        let via = *blake3::hash(&sender_key).as_bytes();
+        lock!(dispatcher.crypto.peer_pubkeys).insert_lru(via, (0, sender_key.to_vec()), 64);
+
+        let origin = [0x52; 32];
+        let observer = [0x53; 32];
+        let alternate = [0x54; 32];
+        let mut registry = veil_session::SessionTxRegistry::new();
+        let mut observer_frames = registry.register(observer);
+        let mut origin_frames = registry.register(origin);
+        dispatcher.session_tx_registry = Some(Arc::new(std::sync::RwLock::new(registry)));
+        let withdraw = |origin, sequence| {
+            let mut payload = RouteWithdrawPayload {
+                origin_node_id: origin,
+                via_node_id: via,
+                sequence,
+                signature: [0u8; 64],
+                hop_count: 1,
+            };
+            payload.signature = sender.sign(&payload.signable_bytes()).to_bytes();
+            assert!(matches!(
+                dispatcher.handle_route_withdraw(&payload.encode(), NodeId::from(via)),
+                DispatchResult::NoResponse
+            ));
+        };
+
+        wlock!(dispatcher.route_cache).insert(origin, via, 100, 1);
+        wlock!(dispatcher.route_cache).insert(origin, alternate, 200, 2);
+        withdraw(origin, 1);
+        assert!(observer_frames.try_recv().is_ok());
+        assert!(origin_frames.try_recv().is_err());
+        assert_eq!(
+            rlock!(dispatcher.route_cache).lookup_all(&origin),
+            vec![alternate]
+        );
+        withdraw(origin, 2);
+        assert!(observer_frames.try_recv().is_err());
+
+        // The downstream cache may still have our announcement after our
+        // own entry was evicted. Its withdrawal is also sent exactly once.
+        let evicted = [0x55; 32];
+        assert!(dispatcher.forward_is_worth_it(evicted, via, 2));
+        withdraw(evicted, 3);
+        assert!(observer_frames.try_recv().is_ok());
+        withdraw(evicted, 4);
+        assert!(observer_frames.try_recv().is_err());
+        assert!(dispatcher.forward_is_worth_it(evicted, alternate, 2));
     }
 }
 

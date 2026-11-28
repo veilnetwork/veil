@@ -622,8 +622,9 @@ impl RouteCache {
     // ── invalidate ────────────────────────────────────────────────────────
 
     /// Remove a **specific** next-hop for `dst_node_id` (e.g. after a send
-    /// failure). Other hops for the same destination remain intact.
-    pub fn invalidate_hop(&mut self, dst_node_id: &[u8; 32], next_hop: &[u8; 32]) {
+    /// failure). Other hops for the same destination remain intact. Returns
+    /// whether a matching entry was removed.
+    pub fn invalidate_hop(&mut self, dst_node_id: &[u8; 32], next_hop: &[u8; 32]) -> bool {
         // Mutate the bucket first; then decrement via_count after the borrow drops.
         let (hop_removed, bucket_empty) = {
             if let Some(bucket) = self.entries.get_mut(dst_node_id) {
@@ -641,6 +642,7 @@ impl RouteCache {
         if bucket_empty {
             self.entries.remove(dst_node_id);
         }
+        hop_removed
     }
 
     /// Remove **all** routes whose next-hop is `via` (e.g. after the session

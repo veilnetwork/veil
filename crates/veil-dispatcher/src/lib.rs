@@ -1023,7 +1023,7 @@ pub struct FrameDispatcher {
     ///
     /// Bounded to `MAX_ROUTE_ORIGIN_SEQ_CACHE`; the oldest entry is evicted
     /// when full, which is also the least useful one to keep.
-    pub route_forward_last: Arc<Mutex<HashMap<NodeIdBytes, (Instant, u8)>>>,
+    pub route_forward_last: Arc<Mutex<HashMap<NodeIdBytes, routing::ForwardedRoute>>>,
     /// What we last pushed to a peer on session establish, and when.
     ///
     /// `push_owned_dht_records` fires on EVERY session open, including inbound
