@@ -12,6 +12,8 @@ pub enum NodeError {
     Json(#[from] serde_json::Error),
     #[error("node handshake error: {0}")]
     Handshake(String),
+    #[error("enough live peers for fallback discovery")]
+    DiscoveryPeerTargetMet,
     #[error("unsupported node operation: {0}")]
     Unsupported(String),
     #[error("admin protocol error: {0}")]

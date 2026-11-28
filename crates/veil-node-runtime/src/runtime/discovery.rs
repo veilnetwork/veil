@@ -59,6 +59,20 @@ use super::{
 /// success and the seeds still waited fifteen minutes.
 const REMEMBERED_RETRY_FLOOR: std::time::Duration = std::time::Duration::from_secs(30);
 
+/// Restrict optional fallback dials on a mobile consumer to the already
+/// configured target. Pinned peers and dialling a known peer are separate.
+fn mobile_fallback_peer_target(config: &veil_cfg::Config) -> Option<usize> {
+    (cfg!(any(target_os = "android", target_os = "ios"))
+        && config
+            .identity
+            .as_ref()
+            .is_some_and(|id| id.role == veil_cfg::NodeRole::Leaf)
+        && !config.dht.participate
+        && !config.global.bootstrap
+        && config.global.meeting_policy == veil_cfg::MeetingPolicy::Fallback)
+        .then_some(config.global.meeting_min_peers as usize)
+}
+
 /// How long until the next remembered-peers pass.
 ///
 /// The ordinary cadence once a pass has reached every address it tried (or
@@ -100,15 +114,19 @@ async fn dial_remembered_concurrently<F, Fut>(
 ) -> (usize, usize)
 where
     F: FnMut(String) -> Option<Fut>,
-    Fut: std::future::Future<Output = bool>,
+    Fut: std::future::Future<Output = Option<bool>>,
 {
     let mut candidates = candidates.into_iter();
     let mut seen = std::collections::HashSet::new();
     let mut pending = FuturesUnordered::new();
     let mut tried = 0;
     let mut taken = 0;
+    let mut target_met = false;
     loop {
-        while taken + pending.len() < MAX_RENDEZVOUS_PEERS && tried < MAX_RENDEZVOUS_ATTEMPTS {
+        while !target_met
+            && taken + pending.len() < MAX_RENDEZVOUS_PEERS
+            && tried < MAX_RENDEZVOUS_ATTEMPTS
+        {
             let Some(transport) = candidates.next() else {
                 break;
             };
@@ -123,7 +141,13 @@ where
         let Some(met) = pending.next().await else {
             break;
         };
-        taken += usize::from(met);
+        if let Some(met) = met {
+            taken += usize::from(met);
+        } else {
+            // Give existing handshakes their ordinary completion path.
+            target_met = true;
+            tried -= 1;
+        }
     }
     (tried, taken)
 }
@@ -159,6 +183,7 @@ impl NodeRuntime {
         let announce_schedule = config.global.announce_schedule;
         let policy = config.global.meeting_policy;
         let want_peers = config.global.meeting_min_peers;
+        let peer_target = mobile_fallback_peer_target(config);
         let live_sessions = Arc::clone(&self.live_sessions);
         let dial_scheme = rendezvous_dial_scheme(config);
 
@@ -237,6 +262,7 @@ impl NodeRuntime {
                 // Every dial spends budget, success or not. See MAX_RENDEZVOUS_ATTEMPTS.
                 let mut tried = 0usize;
                 let mut already_had = 0usize;
+                let mut target_met = false;
                 let now = std::time::SystemTime::now()
                     .duration_since(std::time::UNIX_EPOCH)
                     .map(|d| d.as_secs())
@@ -348,16 +374,25 @@ impl NodeRuntime {
                         );
                         continue;
                     }
-                    tried += 1;
-                    match dial_and_learn(&access, &state, transport, &shutdown_tx).await {
-                        Ok(node) => {
+                    match dial_and_learn(&access, &state, transport, &shutdown_tx, peer_target)
+                        .await
+                    {
+                        Ok(Some(node)) => {
+                            tried += 1;
                             taken += 1;
                             logger.info(
                                 "mainline.met",
                                 format!("met {node} at {transport}, learned from the rendezvous"),
                             );
                         }
-                        Err(e) => logger.debug("mainline.unreachable", format!("{transport}: {e}")),
+                        Ok(None) => {
+                            target_met = true;
+                            break;
+                        }
+                        Err(e) => {
+                            tried += 1;
+                            logger.debug("mainline.unreachable", format!("{transport}: {e}"));
+                        }
                     }
                 }
                 logger.debug(
@@ -368,7 +403,7 @@ impl NodeRuntime {
                     ),
                 );
 
-                if taken == 0 {
+                if taken == 0 && !target_met {
                     // Two different facts, and the old message told the wrong one:
                     // a node already in session with everybody at the rendezvous
                     // was reported as unable to reach anyone.
@@ -428,6 +463,7 @@ impl NodeRuntime {
         let announce_schedule = config.global.announce_schedule;
         let policy = config.global.meeting_policy;
         let want_peers = config.global.meeting_min_peers;
+        let peer_target = mobile_fallback_peer_target(config);
         let live_sessions = Arc::clone(&self.live_sessions);
         let dial_scheme = rendezvous_dial_scheme(config);
         let secret = self.identity.local_identity.private_key.clone();
@@ -534,6 +570,7 @@ impl NodeRuntime {
                 // Every dial spends budget, success or not. See MAX_RENDEZVOUS_ATTEMPTS.
                 let mut tried = 0usize;
                 let mut already_had = 0usize;
+                let mut target_met = false;
                 let mut seen = std::collections::HashSet::new();
                 // Every relay and both labels, gathered before a single dial:
                 // the draw has to run over the whole rendezvous, not over
@@ -660,16 +697,25 @@ impl NodeRuntime {
                         );
                         continue;
                     }
-                    tried += 1;
-                    match dial_and_learn(&access, &state, transport, &shutdown_tx).await {
-                        Ok(node) => {
+                    match dial_and_learn(&access, &state, transport, &shutdown_tx, peer_target)
+                        .await
+                    {
+                        Ok(Some(node)) => {
+                            tried += 1;
                             taken += 1;
                             logger.info(
                                 "nostr.met",
                                 format!("met {node} at {transport}, learned from a relay"),
                             );
                         }
-                        Err(e) => logger.debug("nostr.unreachable", format!("{transport}: {e}")),
+                        Ok(None) => {
+                            target_met = true;
+                            break;
+                        }
+                        Err(e) => {
+                            tried += 1;
+                            logger.debug("nostr.unreachable", format!("{transport}: {e}"));
+                        }
                     }
                 }
 
@@ -681,7 +727,7 @@ impl NodeRuntime {
                     ),
                 );
 
-                if taken == 0 {
+                if taken == 0 && !target_met {
                     if already_had > 0 {
                         logger.info(
                             "nostr.already_connected",
@@ -744,6 +790,7 @@ impl NodeRuntime {
         }
         let policy = config.global.meeting_policy;
         let want_peers = config.global.meeting_min_peers;
+        let peer_target = mobile_fallback_peer_target(config);
         let live_sessions = Arc::clone(&self.live_sessions);
         let announce_config = config.clone();
         // Whether anybody could dial US — the same fact the meeting-point
@@ -805,17 +852,20 @@ impl NodeRuntime {
                     let shutdown_tx = &shutdown_tx;
                     let logger = &logger;
                     Some(async move {
-                        match dial_and_learn(access, state, &transport, shutdown_tx).await {
-                            Ok(node) => {
+                        match dial_and_learn(access, state, &transport, shutdown_tx, peer_target)
+                            .await
+                        {
+                            Ok(Some(node)) => {
                                 logger.info(
                                     "remembered.met",
                                     format!("met {node} at {transport}, remembered from before"),
                                 );
-                                true
+                                Some(true)
                             }
+                            Ok(None) => None,
                             Err(e) => {
                                 logger.debug("remembered.unreachable", format!("{transport}: {e}"));
-                                false
+                                Some(false)
                             }
                         }
                     })
@@ -1114,12 +1164,12 @@ mod tests {
                 Some(async move {
                     if address == "relay" {
                         met.send(true).unwrap();
-                        true
+                        Some(true)
                     } else {
                         // These dials cannot finish until the relay is probed.
                         // A serial scheduler therefore never reaches the relay.
                         wait_for_relay.wait_for(|ready| *ready).await.unwrap();
-                        false
+                        Some(false)
                     }
                 })
             },
@@ -1141,7 +1191,7 @@ mod tests {
                         return None; // A known/self address consumes no budget.
                     }
                     started += 1;
-                    Some(std::future::ready(succeeds))
+                    Some(std::future::ready(Some(succeeds)))
                 },
             )
             .await;

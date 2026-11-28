@@ -1382,6 +1382,15 @@ pub async fn register_connection_session(
                 .session_tx_registry
                 .write()
                 .unwrap_or_else(|p| p.into_inner());
+            // Independent discovery sources may have dialled before any of
+            // them registered. Check the target under the same lock that
+            // publishes the next sender. A reconnect uses no discovery target.
+            if runtime
+                .discovery_peer_target
+                .is_some_and(|count| reg.has_at_least_live_peers(count))
+            {
+                return Err(NodeError::DiscoveryPeerTargetMet);
+            }
             // A one-sided mobile Leaf is normally absent from a Core's dial
             // rows. Its old half-open link used to reject even an authenticated
             // resume until the reaper noticed it. The verified ticket may

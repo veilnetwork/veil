@@ -2016,7 +2016,7 @@ async fn rendezvous_runs_the_first_authenticated_connection() {
     };
     let result = timeout(Duration::from_secs(5), async {
         tokio::join!(
-            service_tasks::dial_and_learn(&access, &access.state, &transport, &shutdown),
+            service_tasks::dial_and_learn(&access, &access.state, &transport, &shutdown, None),
             remote,
         )
     })
@@ -2025,8 +2025,93 @@ async fn rendezvous_runs_the_first_authenticated_connection() {
     runtime.stop().await.unwrap();
     let _ = fs::remove_file(path);
     let (learned, remote) = result.expect("the initial connection receives a route probe");
-    assert!(learned.is_ok(), "{learned:?}");
+    assert!(matches!(learned, Ok(Some(_))), "{learned:?}");
     remote.expect("the initial connection receives an encrypted route probe");
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn fallback_dial_rechecks_target_at_admission_and_can_refill_it() {
+    async fn handshake(stream: &mut TcpStream) {
+        perform_ovl1_handshake(
+            stream,
+            resumption_leaf_identity(),
+            veil_cfg::NodeRole::Core,
+            veil_cfg::DiscoveryMode::Public,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            &[],
+            false,
+            true,
+            None,
+            None,
+            None,
+        )
+        .await
+        .unwrap();
+    }
+
+    // Provision the fixture before timing any handshake.
+    resumption_leaf_identity();
+    let mut config = runtime_config_with_listen();
+    config.peers.clear();
+    config.listen.clear();
+    config.global.builtin_seed_policy = veil_cfg::BuiltinSeedPolicy::Never;
+    config.global.meeting_points = veil_cfg::MeetingPoints::Only(Vec::new());
+    config.pex.enabled = false;
+    config.identity.as_mut().unwrap().lazy_mining = false;
+    let path = save_test_config("fallback-target-admission", config).unwrap();
+    let mut runtime = NodeRuntime::start(&path, true).await.unwrap();
+    let access = runtime.access();
+    let (shutdown, _) = tokio::sync::watch::channel(false);
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let transport = format!("tcp://{}", listener.local_addr().unwrap());
+    let dial =
+        || service_tasks::dial_and_learn(&access, &access.state, &transport, &shutdown, Some(1));
+
+    let (result, (other, _first_stream)) = timeout(Duration::from_secs(5), async {
+        tokio::join!(dial(), async {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            // A different discovery source gains the last slot while the
+            // TCP dial is already open and waiting to authenticate.
+            let other = access
+                .session_tx_registry
+                .write()
+                .unwrap()
+                .register([7; 32]);
+            handshake(&mut stream).await;
+            (other, stream)
+        })
+    })
+    .await
+    .unwrap();
+    assert!(matches!(result, Ok(None)), "{result:?}");
+    assert!(runtime.sessions().is_empty());
+    assert!(runtime.peers().is_empty());
+    assert!(matches!(
+        timeout(Duration::from_secs(1), dial()).await.unwrap(),
+        Ok(None)
+    ));
+
+    drop(other);
+    let (refilled, _refilled_stream) = timeout(Duration::from_secs(5), async {
+        tokio::join!(dial(), async {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            handshake(&mut stream).await;
+            stream
+        })
+    })
+    .await
+    .unwrap();
+    assert!(matches!(refilled, Ok(Some(_))), "{refilled:?}");
+    assert_eq!(runtime.sessions().len(), 1);
+    shutdown.send_replace(true);
+    runtime.stop().await.unwrap();
+    let _ = fs::remove_file(path);
 }
 
 #[tokio::test(flavor = "current_thread")]

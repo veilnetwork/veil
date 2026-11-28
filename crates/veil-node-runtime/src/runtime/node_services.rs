@@ -971,17 +971,26 @@ impl NodeServices {
     }
 
     pub async fn connect_peer(&self, peer_id: PeerId) -> Result<AttachedDebugSession> {
-        self.connect_peer_with_state(peer_id, SessionState::DebugAttached)
+        self.connect_peer_with_state(peer_id, SessionState::DebugAttached, None)
             .await
     }
 
     pub async fn connect_peer_active(&self, peer_id: PeerId) -> Result<AttachedDebugSession> {
-        self.connect_peer_with_state(peer_id, SessionState::Active)
+        self.connect_discovered_peer(peer_id, None).await
+    }
+
+    pub(crate) async fn connect_discovered_peer(
+        &self,
+        peer_id: PeerId,
+        discovery_peer_target: Option<usize>,
+    ) -> Result<AttachedDebugSession> {
+        self.connect_peer_with_state(peer_id, SessionState::Active, discovery_peer_target)
             .await
     }
 
     pub(crate) fn make_session_context(&self) -> SessionRuntimeContext {
         SessionRuntimeContext {
+            discovery_peer_target: None,
             identity: Arc::clone(&self.identity),
             state: Arc::clone(&self.state),
             live_sessions: Arc::clone(&self.live_sessions),
@@ -1085,6 +1094,7 @@ impl NodeServices {
         &self,
         peer_id: PeerId,
         session_state: SessionState,
+        discovery_peer_target: Option<usize>,
     ) -> Result<AttachedDebugSession> {
         let peer = lock_state(&self.state)
             .peers
@@ -1099,7 +1109,8 @@ impl NodeServices {
                 veil_util::redact_addr_for_log(&peer.transport),
             ),
         );
-        let session_ctx = self.make_session_context();
+        let mut session_ctx = self.make_session_context();
+        session_ctx.discovery_peer_target = discovery_peer_target;
         if let Some(metrics) = &session_ctx.metrics {
             metrics.inc_outbound_connect_attempts();
         }

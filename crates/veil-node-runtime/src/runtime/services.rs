@@ -1077,6 +1077,7 @@ impl NodeRuntime {
                             };
                             let ctx = InboundSessionContext {
                                 runtime: SessionRuntimeContext {
+                                    discovery_peer_target: None,
                                     identity: Arc::clone(&identity),
                                     state: Arc::clone(&state),
                                     live_sessions: Arc::clone(&live_sessions),
@@ -1501,6 +1502,7 @@ impl NodeRuntime {
         // Build the SessionRuntimeContext template once; cheap to
         // clone per-accept (all Arc fields inside).
         let session_ctx_template = SessionRuntimeContext {
+            discovery_peer_target: None,
             identity: Arc::clone(&self.identity),
             state: Arc::clone(&self.state),
             live_sessions: Arc::clone(&self.live_sessions),

@@ -304,6 +304,8 @@ pub struct NodeServices {
 
 #[derive(Clone)]
 pub struct SessionRuntimeContext {
+    // Set for optional discovery dials, never for their later reconnects.
+    discovery_peer_target: Option<usize>,
     /// cleanup: identity-domain bundle cloned (Arc) from
     /// NodeServices at context build. Pre-cleanup SessionRuntimeContext
     /// held 7 separate identity fields + sovereign_identity = 8 sibling

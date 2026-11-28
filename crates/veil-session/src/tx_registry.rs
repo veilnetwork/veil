@@ -644,6 +644,16 @@ impl SessionTxRegistry {
             .collect()
     }
 
+    pub fn has_at_least_live_peers(&self, count: usize) -> bool {
+        count == 0
+            || self
+                .senders
+                .values()
+                .filter(|entry| !entry.tx.is_closed())
+                .nth(count - 1)
+                .is_some()
+    }
+
     /// Cheap O(1) presence check for a single peer. Called by the
     /// outbound reconnect loop to avoid initiating a duplicate session
     /// race when an inbound session already exists. Skips closed-channel

@@ -2204,7 +2204,13 @@ pub(crate) async fn dial_and_learn(
     state: &Arc<std::sync::Mutex<crate::state::NodeState>>,
     transport: &str,
     shutdown_tx: &tokio::sync::watch::Sender<bool>,
-) -> std::result::Result<String, String> {
+    peer_target: Option<usize>,
+) -> std::result::Result<Option<String>, String> {
+    if peer_target
+        .is_some_and(|target| rlock!(access.session_tx_registry).has_at_least_live_peers(target))
+    {
+        return Ok(None);
+    }
     // CHOSEN AND CLAIMED UNDER ONE LOCK. Reading the table to pick a free slot
     // and then inserting into it under a second lock is a gap two tasks fit
     // through: the Mainline and Nostr passes run concurrently, both saw the
@@ -2261,7 +2267,7 @@ pub(crate) async fn dial_and_learn(
         }
     };
 
-    let session = match access.connect_peer_active(peer_id).await {
+    let session = match access.connect_discovered_peer(peer_id, peer_target).await {
         Ok(session) => session,
         Err(e) => {
             let refusal = format!("{e}");
@@ -2293,7 +2299,11 @@ pub(crate) async fn dial_and_learn(
                     st.peers.remove(&peer_id);
                 }
             }
-            return Err(refusal);
+            return if matches!(e, crate::NodeError::DiscoveryPeerTargetMet) {
+                Ok(None)
+            } else {
+                Err(refusal)
+            };
         }
     };
 
@@ -2343,7 +2353,7 @@ pub(crate) async fn dial_and_learn(
         },
         now,
     );
-    Ok(named[..16.min(named.len())].to_owned())
+    Ok(Some(named[..16.min(named.len())].to_owned()))
 }
 
 /// How many peers one LAN may contribute before this node stops listening to it.
