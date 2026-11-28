@@ -1384,7 +1384,8 @@ pub async fn register_connection_session(
                 .unwrap_or_else(|p| p.into_inner());
             // Independent discovery sources may have dialled before any of
             // them registered. Check the target under the same lock that
-            // publishes the next sender. A reconnect uses no discovery target.
+            // publishes the next sender. Learned fallback reconnects keep
+            // this target, while explicit connections do not set one.
             if runtime
                 .discovery_peer_target
                 .is_some_and(|count| reg.has_at_least_live_peers(count))
