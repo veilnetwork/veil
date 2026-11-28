@@ -371,6 +371,7 @@ fn process_anonymous_deliver(
 /// backstop that catches any session-close event missed via a broadcast
 /// `Lagged`; event-driven wakes do the bulk of the work.
 const RENDEZVOUS_RECIPIENT_CHECK_INTERVAL: std::time::Duration = std::time::Duration::from_secs(15);
+pub(crate) const MIN_MOBILE_RECIPIENT_RELAYS: usize = 3;
 /// Min-interval debounce gate for event-driven re-checks: coalesces a burst of
 /// `SESSIONS_CHANGED` events into at most one re-check per window.
 const RENDEZVOUS_SESSION_EVENT_DEBOUNCE: std::time::Duration =
@@ -962,9 +963,9 @@ fn rendezvous_registration_targets(
         && targets
             .iter()
             .filter(|(relay, id)| previous.get(relay) == Some(id))
-            .take(3)
+            .take(MIN_MOBILE_RECIPIENT_RELAYS)
             .count()
-            == 3
+            == MIN_MOBILE_RECIPIENT_RELAYS
     {
         targets.retain(|(relay, _)| previous.contains_key(relay));
     }
@@ -1550,6 +1551,26 @@ impl NodeRuntime {
                         keep_working,
                         refresh,
                     );
+                    if keep_working {
+                        anonymity
+                            .recipient_registrations
+                            .send_if_modified(|published| {
+                                if *published == registrations {
+                                    return false;
+                                }
+                                published.clone_from(&registrations);
+                                true
+                            });
+                    }
+                }
+                if keep_working {
+                    anonymity
+                        .recipient_registrations
+                        .send_if_modified(|published| {
+                            let changed = !published.is_empty();
+                            published.clear();
+                            changed
+                        });
                 }
             },
         );

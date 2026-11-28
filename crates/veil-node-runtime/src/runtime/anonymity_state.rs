@@ -23,6 +23,7 @@
 //! which matches existing semantics (the old direct fields were also
 //! read-once per loop iteration).
 
+use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 
 use veil_anonymity::relay_reputation::RelayReputation;
@@ -723,6 +724,9 @@ pub struct AnonymityState {
     /// rendezvous-routed inbound delivery touch this.
     pub rendezvous_publisher_entries: Arc<Mutex<Vec<RendezvousPublisherEntry>>>,
 
+    /// The automatic receiver's published relays and their outbox registrations.
+    pub(crate) recipient_registrations: Arc<tokio::sync::watch::Sender<HashMap<[u8; 32], u64>>>,
+
     /// App-registered offline deposit targets. Live-route reselection never
     /// touches these slots, even when the same relay and cookie appear in both.
     pub mailbox_publisher_entries: Arc<Mutex<Vec<RendezvousPublisherEntry>>>,
@@ -897,6 +901,7 @@ impl AnonymityState {
             advertised_bps,
             x25519_sk,
             rendezvous_publisher_entries: Arc::new(Mutex::new(Vec::new())),
+            recipient_registrations: Arc::new(tokio::sync::watch::Sender::new(HashMap::new())),
             mailbox_publisher_entries: Arc::new(Mutex::new(Vec::new())),
             rendezvous_resolve_cache: Arc::new(RendezvousResolveCache::new()),
             onion_resolve_cache: Arc::new(RendezvousResolveCache::new()),
@@ -933,6 +938,7 @@ impl AnonymityState {
             advertised_bps: self.advertised_bps,
             x25519_sk,
             rendezvous_publisher_entries: Arc::clone(&self.rendezvous_publisher_entries),
+            recipient_registrations: Arc::clone(&self.recipient_registrations),
             mailbox_publisher_entries: Arc::clone(&self.mailbox_publisher_entries),
             rendezvous_resolve_cache: Arc::clone(&self.rendezvous_resolve_cache),
             onion_resolve_cache: Arc::clone(&self.onion_resolve_cache),

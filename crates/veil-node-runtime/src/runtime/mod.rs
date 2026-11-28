@@ -53,6 +53,7 @@ mod routing_state;
 mod sender_cert_refresh;
 mod sending;
 mod service_tasks;
+pub(crate) use service_tasks::MIN_MOBILE_RECIPIENT_RELAYS;
 pub mod services;
 mod session_defaults;
 pub(crate) mod session_guard;
