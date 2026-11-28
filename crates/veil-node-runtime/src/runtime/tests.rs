@@ -7083,3 +7083,57 @@ async fn new_session_gets_the_bundle_inside_full_republish_debounce() {
         "the second peer was held behind the full-bundle debounce"
     );
 }
+
+#[tokio::test(flavor = "current_thread")]
+async fn topology_repair_keeps_the_signed_bundle_after_the_old_republish_deadline() {
+    let (mut rt, _dir) = isolated_identity_republisher().await;
+    for peer in 1..=16 {
+        rt.dht.add_contact_trusted(veil_dht::routing::Contact::new(
+            [peer; 32],
+            format!("tcp://10.{peer}.0.1:9000"),
+        ));
+    }
+    assert!(rt.dht.routing_table_contacts().len() >= 16);
+    tokio::time::pause();
+    let mut first = rt.session_tx_registry.write().unwrap().register([0x52; 32]);
+    rt.spawn_sovereign_identity_republish_task();
+    async fn bundle(
+        rx: &mut veil_session::frame_outbox::FrameOutbox,
+    ) -> Vec<veil_proto::routing::RecursiveQueryPayload> {
+        let mut records = Vec::new();
+        while let Ok(Some((_, bytes))) =
+            tokio::time::timeout(Duration::from_secs(1), rx.recv()).await
+        {
+            records.push(
+                veil_proto::routing::RecursiveQueryPayload::decode(
+                    &bytes[veil_proto::HEADER_SIZE..],
+                )
+                .unwrap(),
+            );
+        }
+        records.sort_unstable_by_key(|record| record.target_key);
+        records
+    }
+    let initial = bundle(&mut first).await;
+    assert!(initial.len() >= 3, "first session must get the full bundle");
+    tokio::time::advance(std::time::Duration::from_secs(65)).await;
+    let mut second = rt.session_tx_registry.write().unwrap().register([0x53; 32]);
+    rt.event_bus.publish(veil_proto::EventPayload {
+        kind: veil_proto::event_kind::SESSIONS_CHANGED,
+        payload: 2u16.to_be_bytes().to_vec(),
+    });
+    let copy = bundle(&mut second).await;
+    let replay = bundle(&mut first).await;
+    tokio::time::resume();
+    rt.stop().await.unwrap();
+    assert_eq!(copy.len(), initial.len());
+    for (original, received) in initial.iter().zip(copy) {
+        assert_eq!(received.target_key, original.target_key);
+        assert_eq!(received.payload, original.payload);
+        assert_ne!(received.query_id, original.query_id);
+    }
+    assert!(
+        replay.is_empty(),
+        "already-served session got duplicate records"
+    );
+}

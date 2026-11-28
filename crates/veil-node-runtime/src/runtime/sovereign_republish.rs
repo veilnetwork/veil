@@ -354,11 +354,8 @@ impl NodeRuntime {
                 // map within a tick.
                 let mut registry = super::identity_publish::full_registry(&sov);
 
-                // Bound complete-bundle republishes under real topology churn.
-                // Lookup responses also wake route_updated; the topology witness
-                // below rejects those without changing waiter notifications.
-                // A changed topology inside the debounce is retried at its end,
-                // even if the new peer sends no further routing frames.
+                // Repair placement from the current signed bundle when possible.
+                // Bound full republishes when that bundle can no longer be replayed.
                 #[cfg(any(test, feature = "test-low-difficulty"))]
                 const TOPOLOGY_REPUBLISH_DEBOUNCE: std::time::Duration =
                     std::time::Duration::from_secs(2);
@@ -366,7 +363,6 @@ impl NodeRuntime {
                 const TOPOLOGY_REPUBLISH_DEBOUNCE: std::time::Duration =
                     std::time::Duration::from_secs(60);
                 let mut last_topology_publish_at: Option<tokio::time::Instant> = None;
-                let mut published_topology: Option<ReplicationTopology> = None;
                 let mut reconciled_topology: Option<ReplicationTopology> = None;
                 let mut pending_topology_at: Option<tokio::time::Instant> = None;
                 let mut pending_placement_at: Option<tokio::time::Instant> = None;
@@ -410,12 +406,9 @@ impl NodeRuntime {
                                 interval.reset_immediately();
                             }
                         }
-                        // topology-driven republish. When a new
-                        // peer joins / leaves, the K-closest set for our
-                        // identity dht_key may have shifted — re-fan the
-                        // identity document to the current K-closest so the
-                        // freshly-joined peer picks up a replica without
-                        // waiting for the next 6 h tick.
+                        // Repair placement when the connected or eligible peers
+                        // change. A lookup response also wakes route_updated;
+                        // it only needs repair if the topology actually changed.
                         changed = async {
                             loop {
                                 tokio::select! {
@@ -434,7 +427,7 @@ impl NodeRuntime {
                             let topology = ReplicationTopology::snapshot(
                                 &dht_for_density, &sessions_for_first_publish,
                             );
-                            if !topology.needs_publish(reconciled_topology.as_ref().or(published_topology.as_ref())) {
+                            if !topology.needs_publish(reconciled_topology.as_ref()) {
                                 continue;
                             }
                             if first_network_publish_pending {
@@ -442,47 +435,11 @@ impl NodeRuntime {
                                     continue;
                                 }
                                 first_network_publish_pending = false;
-                            } else if last_topology_publish_at.is_some_and(|last|
-                                now.duration_since(last) < TOPOLOGY_REPUBLISH_DEBOUNCE
-                            ) {
-                                pending_topology_at = last_topology_publish_at
-                                    .map(|last| last + TOPOLOGY_REPUBLISH_DEBOUNCE);
+                                next_publish_reason = "first_session";
+                                interval.reset_immediately();
+                            } else {
                                 pending_placement_at.get_or_insert(now + PLACEMENT_COALESCE);
-                                continue;
                             }
-                            last_topology_publish_at = Some(now);
-                            next_publish_reason = "topology";
-                            // THE WHOLE BUNDLE, not the document alone.
-                            //
-                            // This arm used to re-fan the `IdentityDocument`
-                            // and nothing else, which left the
-                            // `InstanceRegistry` and the `MlKemKeyCert` in this
-                            // node's own shard until the 6-hour tick. The
-                            // boot-time publish is local-only BY DESIGN — it
-                            // runs before the first peer is dialled, so its
-                            // fan-out is zero — and the first topology change
-                            // is the moment that gap can be closed.
-                            //
-                            // Measured on a stand, from the node's own log: a
-                            // fresh identity published document, registry and
-                            // cert at t+0.346s, said `bootstrap.none … node
-                            // stays offline` at t+0.352s, and registered its
-                            // first peer at t+0.421s. Six minutes later a peer
-                            // resolving it got the DOCUMENT (re-fanned here)
-                            // and then `1 device(s) of the recipient were asked
-                            // about and none has a certificate on the network`
-                            // — so nothing could be sealed for it and the
-                            // device-link ceremony could not finish. An earlier
-                            // run showed the same asymmetry one step out:
-                            // document resolved, registry did not.
-                            //
-                            // Pulling the interval arm forward rather than
-                            // duplicating its ~100 lines is the idiom this loop
-                            // already uses for the ML-KEM rotation arm above,
-                            // and it keeps the one publish path that is known
-                            // to cover every record. The debounce above still
-                            // bounds the cost under churn.
-                            interval.reset_immediately();
                         }
                         _ = async {
                             if let Some(at) = pending_placement_at {
@@ -494,6 +451,14 @@ impl NodeRuntime {
                                 &dht_for_density, &sessions_for_first_publish,
                             );
                             let report = publisher.reconcile_topology();
+                            if report.needs_bundle && !topology.sessions.is_empty() {
+                                let now = tokio::time::Instant::now();
+                                pending_topology_at.get_or_insert_with(|| {
+                                    last_topology_publish_at.map_or(now, |last| {
+                                        now.max(last + TOPOLOGY_REPUBLISH_DEBOUNCE)
+                                    })
+                                });
+                            }
                             reconciled_topology = Some(topology);
                             if report.retry {
                                 pending_placement_at = Some(tokio::time::Instant::now() + PLACEMENT_RETRY);
@@ -513,9 +478,8 @@ impl NodeRuntime {
                             let topology = ReplicationTopology::snapshot(
                                 &dht_for_density, &sessions_for_first_publish,
                             );
-                            if topology.needs_publish(published_topology.as_ref()) {
+                            if !topology.sessions.is_empty() {
                                 next_publish_reason = "topology";
-                                last_topology_publish_at = Some(tokio::time::Instant::now());
                                 interval.reset_immediately();
                             }
                         }
@@ -616,16 +580,13 @@ impl NodeRuntime {
                             }
                         }
                         _ = interval.tick() => {
-                            // Capture BEFORE enqueueing records: a session that
-                            // appears during publication still needs another
-                            // complete bundle. Do not consume a changed witness
-                            // when its notification was merely debounced.
+                            // Capture before enqueueing so a session that appears
+                            // during publication still gets a placement repair.
                             pending_topology_at = None;
                             publisher.begin_bundle();
-                            published_topology = Some(ReplicationTopology::snapshot(
+                            reconciled_topology = Some(ReplicationTopology::snapshot(
                                 &dht_for_density, &sessions_for_first_publish,
                             ));
-                            reconciled_topology = published_topology.clone();
                             // Also retry local queue admission failures after a
                             // full publish, even if no further event arrives.
                             pending_placement_at = Some(tokio::time::Instant::now() + PLACEMENT_COALESCE);

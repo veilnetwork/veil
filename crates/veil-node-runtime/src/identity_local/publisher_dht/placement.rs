@@ -9,7 +9,7 @@ use veil_session::tx_registry::SessionTxRegistry;
 
 const MAX_RECORDS: usize = 64;
 const MAX_BYTES: usize = 512 * 1024;
-const LEASE: Duration = Duration::from_secs(60);
+const LEASE: Duration = Duration::from_secs(15 * 60);
 
 struct Record {
     value: Vec<u8>,
@@ -21,18 +21,21 @@ struct Record {
 pub(super) struct PlacementTracker {
     records: BTreeMap<[u8; 32], Record>,
     bytes: usize,
+    incomplete: bool,
 }
 
 #[derive(Default)]
 pub(crate) struct PlacementReport {
     pub(crate) enqueued: usize,
     pub(crate) retry: bool,
+    pub(crate) needs_bundle: bool,
 }
 
 impl PlacementTracker {
     pub(super) fn clear(&mut self) {
         self.records.clear();
         self.bytes = 0;
+        self.incomplete = false;
     }
 
     fn expire(&mut self) {
@@ -40,6 +43,7 @@ impl PlacementTracker {
         self.records.retain(|_, record| {
             if now >= record.until {
                 self.bytes -= record.value.len();
+                self.incomplete = true;
                 false
             } else {
                 true
@@ -61,6 +65,7 @@ impl PlacementTracker {
             self.bytes -= old.value.len();
         }
         if self.records.len() >= MAX_RECORDS || value.len() > MAX_BYTES.saturating_sub(self.bytes) {
+            self.incomplete = true;
             return false;
         }
         self.bytes += value.len();
@@ -90,12 +95,16 @@ impl PlacementTracker {
                 .is_some_and(|current| current != record.value)
             {
                 self.bytes -= record.value.len();
+                self.incomplete = true;
                 false
             } else {
                 true
             }
         });
-        let mut report = PlacementReport::default();
+        let mut report = PlacementReport {
+            needs_bundle: self.incomplete,
+            ..PlacementReport::default()
+        };
         for (key, record) in &mut self.records {
             let update = Self::reconcile_record(*key, record, dht, registry, local);
             report.enqueued += update.enqueued;
