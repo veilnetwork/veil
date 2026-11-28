@@ -806,11 +806,21 @@ impl FrameDispatcher {
                 ) {
                     return DispatchResult::NoResponse;
                 }
-                wlock!(reg).send_to_all_except_with_priority(
-                    peer_id.as_bytes(),
-                    veil_proto::header::priority::BACKGROUND,
-                    veil_bufpool::pooled_shared_from_vec(frame),
-                );
+                let registry = rlock!(reg);
+                let priority = veil_proto::header::priority::BACKGROUND;
+                if fwd.ttl == 0 {
+                    // At the final hop only the exact target can answer. Other
+                    // neighbors would receive the request and discard it.
+                    if &fwd.target_node_id != peer_id.as_bytes() {
+                        registry.send_to(&fwd.target_node_id, priority, frame);
+                    }
+                } else {
+                    registry.send_to_all_except_with_priority(
+                        peer_id.as_bytes(),
+                        priority,
+                        veil_bufpool::pooled_shared_from_vec(frame),
+                    );
+                }
             }
         }
         DispatchResult::NoResponse
@@ -1319,22 +1329,20 @@ impl FrameDispatcher {
             if &c.node_id == target || c.node_id == self.local_node_id || c.transport.is_empty() {
                 continue;
             }
-            let body = veil_proto::control::NeighborOfferPayload {
-                node_id: c.node_id,
-                addr: c.transport.clone().into_bytes(),
-                flags: 0,
-            }
-            .encode();
-            let mut hdr = veil_proto::header::FrameHeader::new(
-                veil_proto::family::FrameFamily::Control as u8,
-                veil_proto::family::ControlMsg::NeighborOffer as u16,
-            );
-            hdr.body_len = body.len() as u32;
-            if guard.send_to(
-                target,
-                veil_proto::header::priority::INTERACTIVE,
-                veil_proto::codec::encode_frame(&hdr, &body),
-            ) {
+            if guard.send_neighbor_offer(target, c.node_id, &c.transport, || {
+                let body = veil_proto::control::NeighborOfferPayload {
+                    node_id: c.node_id,
+                    addr: c.transport.as_bytes().to_vec(),
+                    flags: 0,
+                }
+                .encode();
+                let mut hdr = veil_proto::header::FrameHeader::new(
+                    veil_proto::family::FrameFamily::Control as u8,
+                    veil_proto::family::ControlMsg::NeighborOffer as u16,
+                );
+                hdr.body_len = body.len() as u32;
+                veil_proto::codec::encode_frame(&hdr, &body)
+            }) {
                 sent += 1;
             }
         }

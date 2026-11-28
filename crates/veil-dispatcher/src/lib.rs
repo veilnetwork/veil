@@ -3958,6 +3958,50 @@ mod tests {
         );
     }
 
+    #[test]
+    fn route_request_final_hop_only_reaches_the_target() {
+        use ed25519_dalek::SigningKey;
+        use veil_proto::routing::RouteRequestPayload;
+
+        let relay = [0x11; 32];
+        let target = [0x22; 32];
+        let requester = [0xBB; 32];
+        let other = [0xDD; 32];
+        let registry = Arc::new(RwLock::new(veil_session::SessionTxRegistry::new()));
+        let mut target_rx = registry.write().unwrap().register(target);
+        let mut other_rx = registry.write().unwrap().register(other);
+        let dispatcher = make_gossip_dispatcher(
+            relay,
+            Arc::new(SigningKey::from_bytes(&relay)),
+            Arc::clone(&registry),
+            vec![],
+        );
+        let header = FrameHeader::new(FrameFamily::Routing as u8, RoutingMsg::RouteRequest as u16);
+        let request = RouteRequestPayload {
+            target_node_id: target,
+            requester_node_id: requester,
+            request_id: 1,
+            ttl: 1,
+            signature: [0; 64],
+        };
+        dispatcher.dispatch(&header, &request.encode(), requester);
+        let (_, frame) = target_rx
+            .try_recv()
+            .expect("connected target gets the request");
+        let sent = RouteRequestPayload::decode(&frame[veil_proto::HEADER_SIZE..]).unwrap();
+        assert_eq!(sent.ttl, 0);
+        assert_eq!(sent.target_node_id, target);
+        assert!(other_rx.try_recv().is_err());
+
+        drop(target_rx);
+        let request = RouteRequestPayload {
+            request_id: 2,
+            ..request
+        };
+        dispatcher.dispatch(&header, &request.encode(), requester);
+        assert!(other_rx.try_recv().is_err());
+    }
+
     /// report6 V-H1: the requester signature is checked at the TARGET, and only
     /// there.
     ///

@@ -38,12 +38,13 @@
 
 use std::collections::HashMap;
 use std::sync::{
-    Arc,
+    Arc, Mutex,
     atomic::{AtomicU64, Ordering},
 };
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use tokio::sync::mpsc;
+use tokio::time::Instant;
 
 use veil_cfg::NodeId;
 use veil_types::NodeIdBytes;
@@ -77,6 +78,16 @@ pub const DEFAULT_TX_QUEUE_DEPTH: usize = 4096;
 /// late teardown prove it is stale instead of deleting the replacement.
 pub type SessionTxOwner = [u8; 32];
 
+const NEIGHBOR_OFFER_REPEAT_INTERVAL: Duration = Duration::from_secs(30);
+const MAX_RECENT_NEIGHBOR_OFFERS: usize = 32;
+
+#[derive(Debug)]
+struct NeighborOfferStamp {
+    node: NodeIdBytes,
+    transport: blake3::Hash,
+    sent_at: Instant,
+}
+
 #[derive(Debug)]
 struct SessionTxEntry {
     // Explicit retirement is independent of a producer retaining its sender.
@@ -86,6 +97,7 @@ struct SessionTxEntry {
     direct_app_chunks: bool,
     /// Local registration witness, including replacements under the same peer.
     registration: u64,
+    recent_neighbor_offers: Mutex<Vec<NeighborOfferStamp>>,
 }
 
 /// Registry of outbound send channels, one per active session.
@@ -279,6 +291,7 @@ impl SessionTxRegistry {
                 owner: None,
                 direct_app_chunks: false,
                 registration: self.latest_registration,
+                recent_neighbor_offers: Mutex::default(),
             },
         );
         self.last_active.insert(peer_id, AtomicU64::new(now_ms()));
@@ -305,6 +318,7 @@ impl SessionTxRegistry {
                 owner: Some(owner),
                 direct_app_chunks: false,
                 registration: self.latest_registration,
+                recent_neighbor_offers: Mutex::default(),
             },
         );
         self.last_active.insert(peer_id, AtomicU64::new(now_ms()));
@@ -338,6 +352,7 @@ impl SessionTxRegistry {
                 owner: None,
                 direct_app_chunks: false,
                 registration: self.latest_registration,
+                recent_neighbor_offers: Mutex::default(),
             },
         );
         self.last_active.insert(peer_id, AtomicU64::new(now_ms()));
@@ -442,6 +457,7 @@ impl SessionTxRegistry {
                 owner: Some(owner),
                 direct_app_chunks: false,
                 registration: self.latest_registration,
+                recent_neighbor_offers: Mutex::default(),
             },
         );
         self.last_active.insert(peer_id, AtomicU64::new(now_ms()));
@@ -598,6 +614,47 @@ impl SessionTxRegistry {
         // copy but bypasses pool reuse on drop. Prefer `send_to_arc`
         // when the caller already holds a `PooledShared`.
         self.send_to_result(peer_id, priority, bytes).is_ok()
+    }
+
+    /// Queue a peer-discovery hint once per session in a short churn burst.
+    /// A previously queued hint counts toward the same sample size. New
+    /// addresses and fresh sessions can always get their first copy immediately.
+    pub fn send_neighbor_offer(
+        &self,
+        peer: &NodeIdBytes,
+        offered_node: NodeIdBytes,
+        offered_transport: &str,
+        frame: impl FnOnce() -> Vec<u8>,
+    ) -> bool {
+        let Some(entry) = self.senders.get(peer).filter(|entry| !entry.tx.is_closed()) else {
+            return false;
+        };
+        let transport = blake3::hash(offered_transport.as_bytes());
+        let mut recent = entry
+            .recent_neighbor_offers
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
+        let now = Instant::now();
+        recent.retain(|stamp| now.duration_since(stamp.sent_at) < NEIGHBOR_OFFER_REPEAT_INTERVAL);
+        if recent
+            .iter()
+            .any(|stamp| stamp.node == offered_node && stamp.transport == transport)
+        {
+            return true;
+        }
+        if !self.send_to(peer, INTERACTIVE, frame()) {
+            return false;
+        }
+        recent.retain(|stamp| stamp.node != offered_node);
+        if recent.len() >= MAX_RECENT_NEIGHBOR_OFFERS {
+            recent.remove(0);
+        }
+        recent.push(NeighborOfferStamp {
+            node: offered_node,
+            transport,
+            sent_at: now,
+        });
+        true
     }
 
     /// Queue this node's OWN best-effort background publication. Uniformly
@@ -1089,6 +1146,33 @@ mod admission_trace_tests;
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test(start_paused = true)]
+    async fn neighbor_offer_churn_deduplicates_only_admitted_hints_on_the_same_session() {
+        let peer = [2; 32];
+        let offered = [3; 32];
+        let mut registry = SessionTxRegistry::with_capacity(1);
+        let mut receiver = registry.register(peer);
+        let original = "tcp://10.0.0.1:9000";
+        let changed = "tcp://10.0.0.2:9000";
+        assert!(registry.send_to(&peer, INTERACTIVE, vec![0]));
+        assert!(!registry.send_neighbor_offer(&peer, offered, original, || vec![1]));
+        receiver.try_recv().unwrap();
+        assert!(registry.send_neighbor_offer(&peer, offered, original, || vec![1]));
+        assert_eq!(&receiver.try_recv().unwrap().1[..], &[1]);
+
+        assert!(registry.send_neighbor_offer(&peer, offered, original, || unreachable!()));
+        assert!(receiver.try_recv().is_err());
+        assert!(registry.send_neighbor_offer(&peer, offered, changed, || vec![2]));
+        assert_eq!(&receiver.try_recv().unwrap().1[..], &[2]);
+
+        let mut replacement = registry.register(peer);
+        assert!(registry.send_neighbor_offer(&peer, offered, changed, || vec![2]));
+        assert_eq!(&replacement.try_recv().unwrap().1[..], &[2]);
+        tokio::time::advance(NEIGHBOR_OFFER_REPEAT_INTERVAL).await;
+        assert!(registry.send_neighbor_offer(&peer, offered, changed, || vec![2]));
+        assert_eq!(&replacement.try_recv().unwrap().1[..], &[2]);
+    }
 
     #[test]
     fn replacing_a_session_retires_cloned_producers() {
