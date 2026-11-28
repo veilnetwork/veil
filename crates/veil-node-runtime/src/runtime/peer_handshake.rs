@@ -1272,8 +1272,10 @@ pub async fn register_connection_session(
         });
     }
 
-    let peer_requests_reduced_gossip = runtime.dispatcher.role == NodeRole::Core
-        && pending_peer_state.entry.remote_role == RemoteRole::Leaf
+    // The receiving leaf chooses which unsolicited updates it wants. A
+    // desktop leaf can generate the same gossip as a core, so honor this
+    // preference on both without changing how either node answers a query.
+    let peer_requests_reduced_gossip = pending_peer_state.entry.remote_role == RemoteRole::Leaf
         && remote_identity.remote_caps_stated
         && pending_peer_state
             .entry

@@ -418,7 +418,7 @@ pub mod cap_extra_flags2 {
     /// All auxiliary record types are available without a mixed reliable
     /// child. Allows each endpoint to spend that connection slot locally.
     pub const SUPPORTS_AUXILIARY_ONLY: u8 = 1 << 4;
-    /// A leaf asks its core neighbor to omit unsolicited routes and
+    /// A leaf asks its neighbor to omit unsolicited routes and
     /// churn-triggered peer samples about other nodes. Directed discovery
     /// and the neighbor's own reachability announcements remain available.
     pub const REDUCE_ROUTE_GOSSIP: u8 = 1 << 5;
