@@ -2323,19 +2323,10 @@ pub(crate) async fn dial_and_learn(
     let named = veil_util::hex_str(session.peer_id.as_bytes());
     lock_state(state).peers.insert(peer_id, proven.clone());
 
-    // A LASTING connection, which this dial is not. `connect_peer_active`
-    // hands back an `AttachedDebugSession`: it completes the handshake, and
-    // closing it is what dropping it means. That is the right shape for
-    // proving who is at an address and the wrong one for joining a network --
-    // the log said `session.open` and `session.close` eight milliseconds
-    // apart, three times, and the node sat at zero sessions having just met
-    // every peer it was looking for.
-    //
-    // The row is a full peer now: the handshake proved the key and the nonce,
-    // so the ordinary reconnect loop can own it from here. It claims one slot
-    // per node_id, so a peer met at two meeting points -- or met again on the
-    // next pass -- still gets exactly one.
-    access.spawn_owned_outbound_peers(vec![proven.clone()], shutdown_tx);
+    // Start the reconnect loop with the authenticated transport we just
+    // opened. It can run this session immediately and retry from the proven
+    // row if the connection ends.
+    access.adopt_outbound_session(proven.clone(), session, shutdown_tx);
 
     let now = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)

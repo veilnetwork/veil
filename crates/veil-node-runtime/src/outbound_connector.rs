@@ -24,7 +24,7 @@ use veil_proto::{
 };
 use veil_session::manager::RemoteRole;
 
-use crate::runtime::NodeServices;
+use crate::runtime::{AttachedDebugSession, NodeServices};
 use crate::types::PeerConfigEntry;
 
 // Subscriptions belong to the whole connector pass, not the eventual sleep.
@@ -276,8 +276,20 @@ pub fn spawn_outbound_peers(
     access: &NodeServices,
     shutdown_tx: &watch::Sender<bool>,
 ) -> Vec<JoinHandle<()>> {
+    spawn_outbound_peers_with_sessions(
+        peers.into_iter().map(|peer| (peer, None)),
+        access,
+        shutdown_tx,
+    )
+}
+
+pub(crate) fn spawn_outbound_peers_with_sessions(
+    peers: impl ExactSizeIterator<Item = (PeerConfigEntry, Option<AttachedDebugSession>)>,
+    access: &NodeServices,
+    shutdown_tx: &watch::Sender<bool>,
+) -> Vec<JoinHandle<()>> {
     let mut handles = Vec::with_capacity(peers.len());
-    for peer in peers {
+    for (peer, mut initial_session) in peers {
         // Per-node-id slot claim. Each connector task owns its `node_id`
         // until it exits. A duplicate with the same node_id does not spawn a
         // second reconnect loop; it wakes the existing one instead. This is
@@ -423,6 +435,14 @@ pub fn spawn_outbound_peers(
                 {
                     break;
                 }
+                // Discovery has already authenticated this transport and
+                // registered its outbox. Adopt it only while those dial
+                // parameters and its exact session registration still hold.
+                let established = initial_session.take().filter(|session| {
+                    *attempt == peer
+                        && rlock!(access.session_tx_registry)
+                            .owns_live_session(&peer_node_id, &session.session_keys.session_id)
+                });
                 // Check if this peer was banned.  Audit batch 2026-05-25
                 // phase J: previously `break` exited the entire
                 // outbound_connector task, dropping the slot_guard and
@@ -440,6 +460,7 @@ pub fn spawn_outbound_peers(
                 // connector on operator-initiated unban; a network-change
                 // broadcast remains a separate wake source.
                 if lock!(access.dispatcher.abuse.ban_list).is_banned(&peer_node_id) {
+                    drop(established);
                     tokio::select! {
                         _ = shutdown_rx.changed() => break,
                         _ = tokio::time::sleep(std::time::Duration::from_secs(30)) => {}
@@ -461,7 +482,9 @@ pub fn spawn_outbound_peers(
                 // lets us poll cheaply: if the inbound is still up, we just
                 // sleep and re-poll; if it dies, the next iteration sees
                 // `has_session=false` and connects normally.
-                if rlock!(access.session_tx_registry).has_session(&peer_node_id) {
+                if established.is_none()
+                    && rlock!(access.session_tx_registry).has_session(&peer_node_id)
+                {
                     // also wake on `force_reconnect_notify` so a
                     // network-change event short-circuits the 30-s pre-check
                     // sleep. Pair this with `force_reconnect_all_peers` —
@@ -491,6 +514,7 @@ pub fn spawn_outbound_peers(
                 // No glare: once our outbound lands the bootstrap sees it as
                 // inbound and dedups any later dial via the has_session check.
                 if !crate::runtime::peer_handshake::outbound_dial_is_ours(we_keep_outbound, &peer) {
+                    drop(established);
                     // Phase E20 policy violation guard: skip dial and
                     // wait for peer-initiated inbound.  Same wake set
                     // as the `has_session` branch — `force_reconnect_
@@ -534,7 +558,12 @@ pub fn spawn_outbound_peers(
                         first_failure_at = None;
                         continue;
                     }
-                    result = access.connect_peer_active(dial_peer_id) => {
+                    result = async {
+                        match established {
+                            Some(session) => Ok(session),
+                            None => access.connect_peer_active(dial_peer_id).await,
+                        }
+                    } => {
                         match result {
                             Ok(session) => {
                                 // Reset backoff on a successful connection.

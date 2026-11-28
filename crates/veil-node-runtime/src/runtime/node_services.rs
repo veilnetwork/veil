@@ -1022,6 +1022,31 @@ impl NodeServices {
         peers: Vec<crate::types::PeerConfigEntry>,
         shutdown: &tokio::sync::watch::Sender<bool>,
     ) -> Vec<tokio::task::AbortHandle> {
+        self.spawn_owned_outbound_tasks(shutdown, || {
+            crate::outbound_connector::spawn_outbound_peers(peers, self, shutdown)
+        })
+    }
+
+    pub(crate) fn adopt_outbound_session(
+        &self,
+        peer: crate::types::PeerConfigEntry,
+        session: AttachedDebugSession,
+        shutdown: &tokio::sync::watch::Sender<bool>,
+    ) {
+        self.spawn_owned_outbound_tasks(shutdown, || {
+            crate::outbound_connector::spawn_outbound_peers_with_sessions(
+                std::iter::once((peer, Some(session))),
+                self,
+                shutdown,
+            )
+        });
+    }
+
+    fn spawn_owned_outbound_tasks(
+        &self,
+        shutdown: &tokio::sync::watch::Sender<bool>,
+        spawn: impl FnOnce() -> Vec<tokio::task::JoinHandle<()>>,
+    ) -> Vec<tokio::task::AbortHandle> {
         // Serialize admission with do_stop_tasks' snapshot. Once it has signalled
         // shutdown no stale producer can add a new connector behind that snapshot;
         // one admitted before the signal is registered before teardown takes it.
@@ -1029,7 +1054,7 @@ impl NodeServices {
         if *shutdown.borrow() {
             return Vec::new();
         }
-        let handles = crate::outbound_connector::spawn_outbound_peers(peers, self, shutdown);
+        let handles = spawn();
         let aborts = handles.iter().map(|handle| handle.abort_handle()).collect();
         if tasks.peers.len() + handles.len() >= 256 {
             tasks.peers.retain(|handle| !handle.is_finished());

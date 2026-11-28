@@ -1959,6 +1959,77 @@ async fn node_refusing_builtin_seeds_boots_offline_and_stays_alive() {
 }
 
 #[tokio::test(flavor = "current_thread")]
+async fn rendezvous_runs_the_first_authenticated_connection() {
+    use veil_crypto::session_cipher::SessionCipher;
+    use veil_proto::{codec, family::ControlMsg, family::FrameFamily, header::HEADER_SIZE};
+
+    let mut config = runtime_config_with_listen();
+    config.peers.clear();
+    config.bootstrap_peers.clear();
+    config.listen.clear();
+    config.global.meeting_points = veil_cfg::MeetingPoints::Only(Vec::new());
+    config.pex.enabled = false;
+    config.identity.as_mut().unwrap().lazy_mining = false;
+    let path = save_test_config("rendezvous-first-connection", config).unwrap();
+    let mut runtime = NodeRuntime::start(&path, true).await.unwrap();
+    let access = runtime.access();
+    let identity = resumption_leaf_identity();
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let transport = format!("tcp://{}", listener.local_addr().unwrap());
+    let (shutdown, _) = tokio::sync::watch::channel(false);
+    let remote = async {
+        let (mut stream, _) = listener.accept().await?;
+        let handshake = perform_ovl1_handshake(
+            &mut stream,
+            identity,
+            veil_cfg::NodeRole::Core,
+            veil_cfg::DiscoveryMode::Public,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            &[],
+            false,
+            true,
+            None,
+            None,
+            None,
+        )
+        .await?;
+        let mut receive = SessionCipher::new(&handshake.session_keys.rx_key, true);
+        loop {
+            let mut header = [0; HEADER_SIZE];
+            stream.read_exact(&mut header).await?;
+            let header = codec::decode_header_with_limit(&header, 65536)?;
+            let mut body = vec![0; header.body_len as usize];
+            stream.read_exact(&mut body).await?;
+            receive.open(&body, &codec::frame_aad(&header))?;
+            if header.family == FrameFamily::Control as u8
+                && header.msg_type == ControlMsg::RouteProbe as u16
+            {
+                break Ok::<_, Box<dyn std::error::Error>>(());
+            }
+        }
+    };
+    let result = timeout(Duration::from_secs(5), async {
+        tokio::join!(
+            service_tasks::dial_and_learn(&access, &access.state, &transport, &shutdown),
+            remote,
+        )
+    })
+    .await;
+    shutdown.send_replace(true);
+    runtime.stop().await.unwrap();
+    let _ = fs::remove_file(path);
+    let (learned, remote) = result.expect("the initial connection receives a route probe");
+    assert!(learned.is_ok(), "{learned:?}");
+    remote.expect("the initial connection receives an encrypted route probe");
+}
+
+#[tokio::test(flavor = "current_thread")]
 async fn inbound_listen_creates_session() {
     let path =
         save_test_config("node-runtime-session-create", runtime_config_with_listen()).unwrap();
