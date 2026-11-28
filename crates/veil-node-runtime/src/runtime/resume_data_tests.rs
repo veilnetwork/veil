@@ -398,3 +398,62 @@ async fn resumed_tcp_carries_canonical_data_across_late_predecessor_teardown() {
 async fn resumed_obfs4_tcp_carries_canonical_data_across_late_predecessor_teardown() {
     resumed_data_fixture("obfs4-tcp").await;
 }
+
+#[cfg(unix)]
+#[tokio::test]
+async fn direct_mailbox_wake_carries_the_authenticated_peer_to_ipc() {
+    let _ = resumption_leaf_identity();
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("node.toml");
+    let mut config = runtime_config_with_listen();
+    config.peers.clear();
+    config.listen.clear();
+    config.global.meeting_points = veil_cfg::MeetingPoints::Only(Vec::new());
+    config.global.builtin_seed_policy = veil_cfg::BuiltinSeedPolicy::Never;
+    config.pex.enabled = false;
+    config.identity.as_mut().unwrap().lazy_mining = false;
+    config.ipc.enabled = true;
+    config.ipc.socket_uri = Some(format!("unix://{}", dir.path().join("app.sock").display()));
+    veil_cfg::save_config(&path, &config).unwrap();
+    let mut runtime = NodeRuntime::start(&path, true).await.unwrap();
+    let mut runners = Vec::new();
+    let result = tokio::time::timeout(
+        Duration::from_secs(7),
+        std::panic::AssertUnwindSafe(async {
+            let mut events = runtime.event_bus.subscribe();
+            let mut peer = connect(&runtime, "tcp", None, None, &mut runners).await;
+            let body = veil_proto::AppSendPayload {
+                app_id: veil_mailbox::MAILBOX_APP_ID,
+                src_app_id: veil_mailbox::MAILBOX_APP_ID,
+                endpoint_id: veil_mailbox::MAILBOX_WAKE_ENDPOINT_ID,
+                data: veil_bufpool::pooled_shared_from_vec(Vec::new()),
+            }
+            .encode();
+            let mut header = FrameHeader::new(FrameFamily::App as u8, AppMsg::AppSend as u16);
+            header.body_len = body.len() as u32;
+            let frame = codec::encode_frame(&header, &body);
+            let encrypted = veil_session::runner::apply_tx_cipher(&frame, &mut peer.tx).unwrap();
+            peer.stream.write_all(&encrypted).await.unwrap();
+            peer.stream.flush().await.unwrap();
+            loop {
+                let event = events.recv().await.unwrap();
+                if event.kind == veil_proto::event_kind::MAILBOX_WAKE {
+                    assert_eq!(event.payload, resumption_leaf_identity().node_id.as_bytes());
+                    break;
+                }
+            }
+        })
+        .catch_unwind(),
+    )
+    .await;
+    for runner in runners.into_iter().flatten() {
+        runner.abort();
+        let _ = runner.await;
+    }
+    runtime.stop().await.unwrap();
+    match result {
+        Ok(Ok(())) => {}
+        Ok(Err(panic)) => std::panic::resume_unwind(panic),
+        Err(_) => panic!("direct mailbox wake did not reach the receiving runtime"),
+    }
+}

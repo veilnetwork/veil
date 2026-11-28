@@ -6222,7 +6222,8 @@ pub mod event_kind {
     /// STORED a deposit for us (in-network wake, no third-party push). The
     /// client should drain its mailbox promptly instead of waiting out its
     /// poll back-off. Best-effort hint — a missed wake only delays the next
-    /// scheduled drain, never loses the deposit. Payload: empty.
+    /// scheduled drain, never loses the deposit. Payload: the authenticated
+    /// 32-byte relay device ID. Older local daemons emit an empty payload.
     pub const MAILBOX_WAKE: u8 = 5;
     /// Host-owned peer authorization changed. Local IPC wake hint only;
     /// empty payload, no peer identifiers or authority. The host still must

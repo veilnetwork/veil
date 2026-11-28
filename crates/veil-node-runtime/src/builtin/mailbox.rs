@@ -448,33 +448,39 @@ pub fn handle_wake_message(
     now: Instant,
     event_bus: &veil_ipc::EventBus,
 ) -> bool {
-    let AppMessage::Deliver { src_node_id, .. } = msg else {
+    let AppMessage::Deliver {
+        provenance: veil_app::registry::SenderProvenance::SessionPeer,
+        origin_device: Some(relay),
+        src_app_id: MAILBOX_APP_ID,
+        data,
+        ..
+    } = msg
+    else {
         return false;
     };
-    if !debounce.admit(&src_node_id, now) {
+    if !data.is_empty() || !debounce.admit(&relay, now) {
         log::trace!(
             "veil-mailbox: deposit wake from {} debounced",
-            hex_short(&src_node_id),
+            hex_short(&relay),
         );
         return false;
     }
     log::debug!(
         "veil-mailbox: deposit wake from relay {} — publishing event",
-        hex_short(&src_node_id),
+        hex_short(&relay),
     );
     event_bus.publish(veil_proto::EventPayload {
         kind: veil_proto::event_kind::MAILBOX_WAKE,
-        payload: Vec::new(),
+        payload: relay.to_vec(),
     });
     true
 }
 
 /// Spawn the receiver-side WAKE listener: binds
 /// `(MAILBOX_APP_ID, MAILBOX_WAKE_ENDPOINT_ID)` and, for every datagram that
-/// lands there, publishes a `MAILBOX_WAKE` event on the daemon event bus so
-/// the client app drains its mailbox promptly (the payload is ignored — the
-/// wake is a pure hint). Runs on EVERY node (not just mailbox relays): any
-/// node may be a mailbox RECEIVER.
+/// arrives over a direct session, publishes its authenticated relay device ID
+/// in a local `MAILBOX_WAKE` event. The app can fetch from that relay promptly.
+/// Any node may be a mailbox receiver.
 ///
 /// Because it is bound unconditionally, the sender is any directly-connected
 /// session peer — not necessarily a relay holding a deposit for us. Wakes are
@@ -1257,14 +1263,14 @@ mod tests {
     fn wake_deliver(src_node_id: [u8; 32]) -> AppMessage {
         AppMessage::Deliver {
             src_node_id,
-            provenance: SenderProvenance::Signed,
+            provenance: SenderProvenance::SessionPeer,
             sender_device_id: None,
-            src_app_id: [0u8; 32],
+            src_app_id: MAILBOX_APP_ID,
             app_id: MAILBOX_APP_ID,
             endpoint_id: veil_mailbox::MAILBOX_WAKE_ENDPOINT_ID,
             data: veil_bufpool::pooled_shared_from_vec(Vec::new()),
             reply_id: 0,
-            origin_device: None,
+            origin_device: Some(src_node_id),
         }
     }
 
@@ -1349,6 +1355,37 @@ mod tests {
             deb.last.is_empty(),
             "a non-Deliver must not occupy a debounce slot",
         );
+    }
+
+    #[test]
+    fn wake_event_names_the_authenticated_session_device() {
+        let bus = veil_ipc::EventBus::new();
+        let mut events = bus.subscribe();
+        let mut debounce = WakeDebounce::new();
+        let mut message = wake_deliver([1; 32]);
+        let AppMessage::Deliver {
+            origin_device,
+            provenance,
+            ..
+        } = &mut message
+        else {
+            unreachable!();
+        };
+        *origin_device = Some([2; 32]);
+        *provenance = SenderProvenance::Claimed;
+        let now = Instant::now();
+        assert!(!handle_wake_message(message, &mut debounce, now, &bus));
+        assert!(events.try_recv().is_err());
+
+        let mut message = wake_deliver([1; 32]);
+        let AppMessage::Deliver { origin_device, .. } = &mut message else {
+            unreachable!();
+        };
+        *origin_device = Some([2; 32]);
+        assert!(handle_wake_message(message, &mut debounce, now, &bus));
+        let event = events.try_recv().unwrap();
+        assert_eq!(event.kind, veil_proto::event_kind::MAILBOX_WAKE);
+        assert_eq!(event.payload, [2; 32]);
     }
 
     /// The tracking map is bounded even when every tracked sender is fresh —
@@ -1646,25 +1683,13 @@ mod tests {
         let sender = registry
             .get_sender(MAILBOX_APP_ID, veil_mailbox::MAILBOX_WAKE_ENDPOINT_ID)
             .expect("wake endpoint registered");
-        sender
-            .try_send(AppMessage::Deliver {
-                src_node_id: [44u8; 32],
-                provenance: SenderProvenance::Claimed,
-                sender_device_id: None,
-                src_app_id: [0u8; 32],
-                app_id: MAILBOX_APP_ID,
-                endpoint_id: veil_mailbox::MAILBOX_WAKE_ENDPOINT_ID,
-                data: veil_bufpool::pooled_shared_from_vec(Vec::new()),
-                reply_id: 0,
-                origin_device: None,
-            })
-            .unwrap();
+        sender.try_send(wake_deliver([44; 32])).unwrap();
         let ev = tokio::time::timeout(std::time::Duration::from_secs(1), events.recv())
             .await
             .expect("event timeout")
             .expect("event");
         assert_eq!(ev.kind, veil_proto::event_kind::MAILBOX_WAKE);
-        assert!(ev.payload.is_empty());
+        assert_eq!(ev.payload, [44; 32]);
         host.shutdown().await;
     }
 
