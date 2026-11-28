@@ -377,6 +377,7 @@ impl NodeRuntime {
                     // peers from the channel and initiates outbound connections.
                     if let Some(mut pex_connect_rx) = self.pex.connect_rx.take() {
                         let access = self.access();
+                        let peer_target = super::discovery::mobile_fallback_peer_target(config);
                         let shutdown_tx_clone = shutdown_tx.clone();
                         let logger = Arc::clone(&self.logger);
                         let state = Arc::clone(&self.state);
@@ -502,8 +503,8 @@ impl NodeRuntime {
                                                     veil_util::redact_addr_for_log(&p.transport),
                                                 ),
                                             );
-                                            access.spawn_owned_outbound_peers(
-                                                vec![entry], &shutdown_tx_clone,
+                                            access.spawn_owned_discovery_peer(
+                                                entry, None, &shutdown_tx_clone, peer_target,
                                             );
                                         }
                                         // Persist all exchanged peers to disk.

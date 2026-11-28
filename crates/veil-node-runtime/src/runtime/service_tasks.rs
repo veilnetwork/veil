@@ -2245,7 +2245,7 @@ pub(crate) async fn dial_and_learn(
     // Start the reconnect loop with the authenticated transport we just
     // opened. It can run this session immediately and retry from the proven
     // row if the connection ends.
-    access.adopt_outbound_session(proven.clone(), session, shutdown_tx, peer_target);
+    access.spawn_owned_discovery_peer(proven.clone(), Some(session), shutdown_tx, peer_target);
 
     let now = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)

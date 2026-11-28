@@ -2144,6 +2144,59 @@ async fn fallback_dial_rechecks_target_at_admission_and_can_refill_it() {
 }
 
 #[tokio::test(flavor = "current_thread")]
+async fn exchanged_peer_waits_for_a_fallback_slot_before_connecting() {
+    let mut config = runtime_config_with_listen();
+    config.peers.clear();
+    config.listen.clear();
+    config.global.builtin_seed_policy = veil_cfg::BuiltinSeedPolicy::Never;
+    config.global.meeting_points = veil_cfg::MeetingPoints::Only(Vec::new());
+    config.pex.enabled = false;
+    let path = save_test_config("pex-fallback-target", config).unwrap();
+    let mut runtime = NodeRuntime::start(&path, true).await.unwrap();
+    let access = runtime.access();
+    let occupied = wlock!(access.session_tx_registry).register([8; 32]);
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let peer_id = PeerId::new(crate::types::synthetic_peer_id::PEX_BASE);
+    let entry = PeerConfigEntry {
+        peer_id,
+        // PEX uses the authenticated direction rule. Select the side that dials.
+        node_id: NodeId::from([u8::MAX; 32]),
+        transport: format!("tcp://{}", listener.local_addr().unwrap()),
+        public_key: String::new(),
+        nonce: String::new(),
+        algo: SignatureAlgorithm::Ed25519,
+        tls_cert: None,
+        tls_key: None,
+        tls_ca_cert: None,
+        bootstrap_only: false,
+        source: crate::types::PeerSource::Exchanged,
+    };
+    lock_state(&access.state)
+        .peers
+        .insert(peer_id, entry.clone());
+    let (shutdown, _) = tokio::sync::watch::channel(false);
+    access.spawn_owned_discovery_peer(entry, None, &shutdown, Some(1));
+
+    assert!(
+        timeout(Duration::from_millis(250), listener.accept())
+            .await
+            .is_err()
+    );
+    drop(occupied);
+    access.event_bus.publish(veil_proto::EventPayload {
+        kind: veil_proto::event_kind::SESSIONS_CHANGED,
+        payload: vec![],
+    });
+    let _connection = timeout(Duration::from_secs(1), listener.accept())
+        .await
+        .expect("PEX fills its slot after a session closes")
+        .unwrap();
+    shutdown.send_replace(true);
+    runtime.stop().await.unwrap();
+    let _ = fs::remove_file(path);
+}
+
+#[tokio::test(flavor = "current_thread")]
 async fn inbound_listen_creates_session() {
     let path =
         save_test_config("node-runtime-session-create", runtime_config_with_listen()).unwrap();

@@ -548,8 +548,12 @@ pub(crate) fn spawn_outbound_peers_with_sessions(
                     }
                     continue;
                 }
-                let peer_target =
-                    discovery_peer_target.filter(|_| attempt.source == PeerSource::Rendezvous);
+                let peer_target = discovery_peer_target.filter(|_| {
+                    matches!(
+                        attempt.source,
+                        PeerSource::Rendezvous | PeerSource::Exchanged
+                    )
+                });
                 if established.is_none()
                     && let Some(target) = peer_target
                 {

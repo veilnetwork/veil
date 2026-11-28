@@ -61,7 +61,7 @@ const REMEMBERED_RETRY_FLOOR: std::time::Duration = std::time::Duration::from_se
 
 /// Restrict optional fallback dials on a mobile consumer to the already
 /// configured target. Pinned peers and dialling a known peer are separate.
-fn mobile_fallback_peer_target(config: &veil_cfg::Config) -> Option<usize> {
+pub(super) fn mobile_fallback_peer_target(config: &veil_cfg::Config) -> Option<usize> {
     (cfg!(any(target_os = "android", target_os = "ios"))
         && config
             .identity
