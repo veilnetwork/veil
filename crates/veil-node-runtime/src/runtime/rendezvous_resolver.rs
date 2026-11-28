@@ -610,6 +610,8 @@ pub(super) async fn resolve_fresh_rendezvous_ads(
         } else {
             resolve_cache.put(receiver_id, ads.clone());
         }
+    } else if force_refresh {
+        resolve_cache.defer_empty_background_refresh(&receiver_id);
     }
     ads
 }
