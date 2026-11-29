@@ -5378,6 +5378,7 @@ dependencies = [
  "tokio",
  "veil-abuse",
  "veil-anonymity",
+ "veil-bloom",
  "veil-bufpool",
  "veil-cfg",
  "veil-crypto",

@@ -94,32 +94,62 @@ pub enum RouteUpdateKind {
 const NEIGHBOR_OFFER_REPEAT_INTERVAL: Duration = Duration::from_secs(30);
 const MAX_RECENT_NEIGHBOR_OFFERS: usize = 32;
 const MAX_REQUESTED_ROUTES: usize = 256;
+const ROUTE_HISTORY_CAPACITY: usize = 8192;
 const ROUTE_REQUEST_INTEREST_TTL: Duration =
     Duration::from_secs(veil_proto::budget::POW_CHALLENGE_TTL_SECS);
 
 #[derive(Debug)]
-struct RouteInterests {
-    // None selects the complete feed only after confirmed routes fill the set.
-    delivered: Option<HashSet<NodeIdBytes>>,
-    pending: HashMap<NodeIdBytes, Instant>,
+enum DeliveredRoutes {
+    Exact(HashSet<NodeIdBytes>),
+    History(veil_bloom::BloomFilter),
 }
 
-impl Default for RouteInterests {
+impl Default for DeliveredRoutes {
     fn default() -> Self {
-        Self {
-            delivered: Some(HashSet::new()),
-            pending: HashMap::new(),
+        Self::Exact(HashSet::new())
+    }
+}
+
+impl DeliveredRoutes {
+    fn contains(&self, target: &NodeIdBytes) -> bool {
+        match self {
+            Self::Exact(routes) => routes.contains(target),
+            Self::History(routes) => routes.contains(target),
+        }
+    }
+
+    fn insert(&mut self, target: NodeIdBytes) {
+        match self {
+            Self::History(routes) => routes.insert(&target),
+            Self::Exact(routes) => {
+                if routes.len() < MAX_REQUESTED_ROUTES || routes.contains(&target) {
+                    routes.insert(target);
+                    return;
+                }
+                // Keep withdrawals for every route sent on this session.
+                // A local Bloom filter can admit extra gossip on a collision,
+                // while a known route always retains its updates.
+                let mut history =
+                    veil_bloom::BloomFilter::for_capacity(ROUTE_HISTORY_CAPACITY, 0.01);
+                for route in routes.iter() {
+                    history.insert(route);
+                }
+                history.insert(&target);
+                *self = Self::History(history);
+            }
         }
     }
 }
 
+#[derive(Debug, Default)]
+struct RouteInterests {
+    delivered: DeliveredRoutes,
+    pending: HashMap<NodeIdBytes, Instant>,
+}
+
 impl RouteInterests {
     fn note_request(&mut self, target: NodeIdBytes, now: Instant) {
-        if self
-            .delivered
-            .as_ref()
-            .is_none_or(|known| known.contains(&target))
-        {
+        if self.delivered.contains(&target) {
             return;
         }
         self.pending.retain(|_, expires| *expires > now);
@@ -130,9 +160,7 @@ impl RouteInterests {
     }
 
     fn tracks(&self, target: &NodeIdBytes, now: Instant) -> bool {
-        self.delivered
-            .as_ref()
-            .is_none_or(|known| known.contains(target))
+        self.delivered.contains(target)
             || self
                 .pending
                 .get(target)
@@ -141,15 +169,7 @@ impl RouteInterests {
 
     fn note_delivery(&mut self, target: NodeIdBytes) {
         self.pending.remove(&target);
-        if let Some(known) = self.delivered.as_mut() {
-            if known.len() >= MAX_REQUESTED_ROUTES && !known.contains(&target) {
-                // Never lose a withdrawal for a route the peer already received.
-                self.delivered = None;
-                self.pending.clear();
-            } else {
-                known.insert(target);
-            }
-        }
+        self.delivered.insert(target);
     }
 }
 
@@ -655,9 +675,9 @@ impl SessionTxRegistry {
 
     /// A peer can cache the route delivered in an on-demand response. Remember
     /// that destination until this session ends so future updates reach it.
-    /// If the bounded set fills, resume full gossip rather than forget a
-    /// route for which the peer may still need a withdrawal. A non-serving
-    /// leaf also tracks requests from peers that normally receive gossip.
+    /// The local history remains bounded and preserves withdrawals for
+    /// admitted routes. A non-serving leaf also tracks requests from peers
+    /// that normally receive gossip.
     pub fn send_route_response_to(
         &self,
         peer: &NodeIdBytes,
@@ -1449,6 +1469,55 @@ mod tests {
         }
         send_update(unrelated, RouteUpdateKind::Withdrawal);
         assert!(receiver.try_recv().is_err());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn long_route_history_preserves_withdrawals_without_enabling_the_full_feed() {
+        let peer = [0xb1; 32];
+        let owner = [0xb2; 32];
+        let mut registry = SessionTxRegistry::with_capacity(1);
+        let mut receiver = registry.register_owned(peer, owner);
+        assert!(registry.set_reduced_route_gossip_owned(&peer, &owner, true));
+
+        let target = |index: usize| {
+            let mut target = [0xa1; 32];
+            target[..8].copy_from_slice(&(index as u64).to_be_bytes());
+            target
+        };
+        let send_update = |origin, kind| {
+            registry.send_route_gossip_except(
+                &origin,
+                &[],
+                RouteUpdateAudience::FullFeedAndRequesters,
+                kind,
+                INTERACTIVE,
+                veil_bufpool::pooled_shared_from_vec(vec![9]),
+            );
+        };
+
+        let pending = target(ROUTE_HISTORY_CAPACITY + 2048);
+        registry.note_route_request(&peer, pending, false);
+        for i in 0..ROUTE_HISTORY_CAPACITY {
+            assert!(registry.send_route_response_to(&peer, target(i), vec![1], false));
+            assert_eq!(&receiver.try_recv().unwrap().1[..], &[1]);
+        }
+        send_update(pending, RouteUpdateKind::Announcement);
+        assert_eq!(&receiver.try_recv().unwrap().1[..], &[9]);
+
+        for i in 0..ROUTE_HISTORY_CAPACITY {
+            send_update(target(i), RouteUpdateKind::Withdrawal);
+            assert_eq!(&receiver.try_recv().unwrap().1[..], &[9]);
+        }
+        let unrelated = (ROUTE_HISTORY_CAPACITY..ROUTE_HISTORY_CAPACITY + 1024)
+            .filter(|&i| {
+                send_update(target(i), RouteUpdateKind::Announcement);
+                receiver.try_recv().is_ok()
+            })
+            .count();
+        assert!(
+            unrelated < 30,
+            "unexpected gossip for {unrelated} unrelated routes"
+        );
     }
 
     #[tokio::test(start_paused = true)]
