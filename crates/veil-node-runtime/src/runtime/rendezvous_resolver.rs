@@ -313,6 +313,7 @@ pub(super) async fn resolve_fresh_rendezvous_ads(
         .map(|d| d.as_secs())
         .unwrap_or(0);
     let force_refresh = matches!(mode, ResolveMode::RefreshAhead);
+    let feeds_refresh_ahead = !matches!(mode, ResolveMode::Prefetch | ResolveMode::Mailbox);
     if !force_refresh {
         // Feed the refresh-ahead task: this receiver is being actively sent
         // to, keep its route warm for the activity window.
@@ -330,7 +331,7 @@ pub(super) async fn resolve_fresh_rendezvous_ads(
         // Resolving self still WORKS — the walk below runs as asked, and the
         // mailbox drain's cold path depends on it. It just does not buy a
         // standing subscription to re-walk forever.
-        if !matches!(mode, ResolveMode::Prefetch | ResolveMode::Mailbox) {
+        if feeds_refresh_ahead {
             note_send_target(resolve_cache, receiver_id, local_node_id);
         }
         if let Some(ads) = mode.cached_ads(resolve_cache, &receiver_id, now, dht, authorization) {
@@ -338,6 +339,11 @@ pub(super) async fn resolve_fresh_rendezvous_ads(
         }
     }
     let _refresh_guard = resolve_cache.lock_refresh(receiver_id).await;
+    // A live lookup may have completed without a route while a speculative
+    // refresh was queued behind it.
+    if force_refresh && resolve_cache.background_refresh_deferred(&receiver_id) {
+        return Vec::new();
+    }
     // Another send may have completed the refresh while this one waited for
     // the per-recipient single-flight lock.
     if let Some(ads) = mode.cached_ads(resolve_cache, &receiver_id, now, dht, authorization) {
@@ -610,7 +616,7 @@ pub(super) async fn resolve_fresh_rendezvous_ads(
         } else {
             resolve_cache.put(receiver_id, ads.clone());
         }
-    } else if force_refresh {
+    } else if feeds_refresh_ahead {
         resolve_cache.defer_empty_background_refresh(&receiver_id);
     }
     ads

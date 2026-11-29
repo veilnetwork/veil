@@ -8,7 +8,16 @@ use veil_anonymity::rendezvous::{
 use veil_proto::{identity_document::IdentityDocument, routing::RecursiveQueryPayload};
 
 #[tokio::test]
+async fn empty_live_lookup_defers_only_speculative_refreshes() {
+    check_empty_lookup_defers_only_speculative_refreshes(ResolveMode::Any).await;
+}
+
+#[tokio::test]
 async fn empty_background_lookup_defers_only_speculative_refreshes() {
+    check_empty_lookup_defers_only_speculative_refreshes(ResolveMode::RefreshAhead).await;
+}
+
+async fn check_empty_lookup_defers_only_speculative_refreshes(initial_mode: ResolveMode) {
     let me = [0x11; 32];
     let key = veil_crypto::generate_keypair(veil_types::SignatureAlgorithm::Ed25519);
     let public = base64::engine::general_purpose::STANDARD
@@ -39,7 +48,7 @@ async fn empty_background_lookup_defers_only_speculative_refreshes() {
     let margin = Duration::from_secs(6);
     cache.note_send_use(receiver);
     assert_eq!(cache.refresh_candidates(active, margin), vec![receiver]);
-    assert!(lookup(ResolveMode::RefreshAhead).await.is_empty());
+    assert!(lookup(initial_mode).await.is_empty());
     assert!(cache.refresh_candidates(active, margin).is_empty());
 
     let now = veil_util::unix_secs_now_u64();
@@ -64,6 +73,17 @@ async fn empty_background_lookup_defers_only_speculative_refreshes() {
         )
         .unwrap(),
     );
+    {
+        let guard = cache.lock_refresh(receiver).await;
+        let queued = lookup(ResolveMode::RefreshAhead);
+        tokio::pin!(queued);
+        assert!(futures::poll!(&mut queued).is_pending());
+        drop(guard);
+        assert!(
+            queued.await.is_empty(),
+            "a queued speculative refresh must check the cooldown after taking the lock"
+        );
+    }
     let ads = lookup(ResolveMode::Any).await;
     assert_eq!(ads.len(), 1, "live sends must resolve during the cooldown");
     assert_eq!(ads[0].rendezvous_node_id, relay);

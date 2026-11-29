@@ -82,6 +82,13 @@ struct RendezvousSendUse {
     background_retry_at: Option<std::time::Instant>,
 }
 
+impl RendezvousSendUse {
+    fn background_refresh_deferred(&self, now: std::time::Instant) -> bool {
+        self.background_retry_at
+            .is_some_and(|deadline| now < deadline)
+    }
+}
+
 /// Short-lived cache of ads that were compared across independent DHT
 /// replicas.  The ordinary Kademlia local store cannot serve this purpose: it
 /// keeps one still-valid value per key and therefore used to pin a sender to an
@@ -135,15 +142,22 @@ impl RendezvousResolveCache {
             });
     }
 
-    /// A cold background lookup can return nothing without inserting an ad.
-    /// Space such retries so one offline peer does not consume a DHT fan-out
-    /// every scheduler tick. Live sends still resolve on demand.
+    /// Space speculative retries when a live route lookup found no ads.
+    /// A send can still resolve the route immediately on demand.
     pub(super) fn defer_empty_background_refresh(&self, receiver: &[u8; 32]) {
         let mut uses = self.last_send_use.lock().unwrap_or_else(|p| p.into_inner());
         if let Some(usage) = uses.get_mut(receiver) {
             usage.background_retry_at =
                 Some(std::time::Instant::now() + EMPTY_BACKGROUND_REFRESH_RETRY);
         }
+    }
+
+    pub(super) fn background_refresh_deferred(&self, receiver: &[u8; 32]) -> bool {
+        self.last_send_use
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .get(receiver)
+            .is_some_and(|usage| usage.background_refresh_deferred(std::time::Instant::now()))
     }
 
     /// Receivers that (a) were send-resolved within `active_window` and
@@ -163,11 +177,7 @@ impl RendezvousResolveCache {
             let now = std::time::Instant::now();
             uses.retain(|_, usage| now.duration_since(usage.last_used) < active_window);
             uses.iter()
-                .filter(|(_, usage)| {
-                    usage
-                        .background_retry_at
-                        .is_none_or(|deadline| now >= deadline)
-                })
+                .filter(|(_, usage)| !usage.background_refresh_deferred(now))
                 .map(|(receiver, _)| *receiver)
                 .collect()
         };
