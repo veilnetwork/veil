@@ -946,9 +946,9 @@ fn retain_recipient_publishers_for_relays(
     });
 }
 
-/// Snapshot only usable outboxes. For automatic mobile selection a working
-/// set of three or more advertised relays can keep serving introductions
-/// without publishing another set whenever an extra candidate joins.
+/// Snapshot usable outboxes, preserving advertised relay identities ahead of
+/// spare candidates on mobile. Reopening a session to the same relay then
+/// renews its registration without changing the advertised relay set.
 fn rendezvous_registration_targets(
     candidates: Vec<NodeIdBytes>,
     registry: &veil_session::SessionTxRegistry,
@@ -959,15 +959,8 @@ fn rendezvous_registration_targets(
         .into_iter()
         .filter_map(|relay| registry.live_registration(&relay).map(|id| (relay, id)))
         .collect();
-    if keep_working
-        && targets
-            .iter()
-            .filter(|(relay, id)| previous.get(relay) == Some(id))
-            .take(MIN_MOBILE_RECIPIENT_RELAYS)
-            .count()
-            == MIN_MOBILE_RECIPIENT_RELAYS
-    {
-        targets.retain(|(relay, _)| previous.contains_key(relay));
+    if keep_working {
+        targets.sort_by_key(|(relay, _)| !previous.contains_key(relay));
     }
     targets
 }
@@ -999,9 +992,19 @@ fn rendezvous_recipient_recheck(
         registrations,
         keep_working,
     );
+    // Keep the same three live recipient routes whether the other sessions
+    // appeared at startup or later. Advertise a spare only when it fills a
+    // missing registration. Changing this set signs and replicates a fresh
+    // generation of all the receiver's live ads.
+    let maximum = if keep_working {
+        MIN_MOBILE_RECIPIENT_RELAYS
+    } else {
+        targets.len()
+    };
+    let expected = &targets[..targets.len().min(maximum)];
     if !refresh
-        && targets.len() == registrations.len()
-        && targets
+        && expected.len() == registrations.len()
+        && expected
             .iter()
             .all(|(relay, id)| registrations.get(relay) == Some(id))
     {
@@ -1016,6 +1019,9 @@ fn rendezvous_recipient_recheck(
 
     let mut registered = HashMap::new();
     for (relay, session_id) in targets {
+        if registered.len() == maximum {
+            break;
+        }
         let already_registered = registrations.get(&relay) == Some(&session_id);
         if already_registered && !refresh {
             registered.insert(relay, session_id);

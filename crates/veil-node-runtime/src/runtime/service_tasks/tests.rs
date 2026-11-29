@@ -3228,15 +3228,23 @@ fn mobile_recipient_keeps_working_relays_and_repairs_changed_sessions() {
         );
     };
 
-    let mut first = connect(1);
-    let mut second = connect(2);
-    let mut third = connect(3);
+    let mut candidates = [1, 2, 3, 4];
+    candidates.sort_by(|a, b| xor_distance_cmp(&local, &[*a; 32], &[*b; 32]));
+    let [first_relay, second_relay, third_relay, spare_relay] = candidates;
+    let mut first = connect(first_relay);
+    let mut second = connect(second_relay);
+    let mut third = connect(third_relay);
+    let mut spare = connect(spare_relay);
     recheck(&mut registrations);
     for outbox in [&mut first, &mut second, &mut third] {
         received_registration(outbox);
     }
+    assert_eq!(registrations.len(), 3);
+    assert!(spare.try_recv().is_err());
     let initial = ads();
-    let mut spare = connect(4);
+    // A spare that reconnects must not start a new advertised generation.
+    drop(spare);
+    let mut spare = connect(spare_relay);
     recheck(&mut registrations);
     assert_eq!(ads(), initial);
     assert!(spare.try_recv().is_err());
@@ -3244,7 +3252,7 @@ fn mobile_recipient_keeps_working_relays_and_repairs_changed_sessions() {
     assert!(second.try_recv().is_err());
     assert!(third.try_recv().is_err());
 
-    let mut resumed = connect(2);
+    let mut resumed = connect(second_relay);
     recheck(&mut registrations);
     received_registration(&mut resumed);
     assert!(first.try_recv().is_err());
@@ -3253,7 +3261,7 @@ fn mobile_recipient_keeps_working_relays_and_repairs_changed_sessions() {
 
     // Losing one advertised relay opens a slot for the already connected spare.
     drop(first);
-    lock!(live).remove(&LinkId::new(1));
+    lock!(live).remove(&LinkId::new(u64::from(first_relay)));
     recheck(&mut registrations);
     received_registration(&mut spare);
     assert!(third.try_recv().is_err());
@@ -3263,7 +3271,9 @@ fn mobile_recipient_keeps_working_relays_and_repairs_changed_sessions() {
         .map(|bytes| decode_rendezvous_ad(bytes).unwrap().rendezvous_node_id)
         .collect();
     relays.sort_unstable();
-    assert_eq!(relays, [[2; 32], [3; 32], [4; 32]]);
+    let mut expected = [[second_relay; 32], [third_relay; 32], [spare_relay; 32]];
+    expected.sort_unstable();
+    assert_eq!(relays, expected);
 
     // A queued control frame alone is insufficient. With every publisher
     // slot taken by unrelated services, none of these relays can be advertised.
