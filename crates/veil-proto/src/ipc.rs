@@ -1623,6 +1623,8 @@ pub const IPC_SEND_FLAG_LOCAL_SHORT_CONTROL: u32 = 0x0000_0200;
 /// first-hop admission. The caller retains its own retry and delivery state.
 /// This flag is never copied into a network frame.
 pub const IPC_SEND_FLAG_LOCAL_BOUNDED_RELIABLE: u32 = 0x0000_0400;
+/// A bounded application retry may try another relay before a direct session.
+pub const IPC_SEND_FLAG_LOCAL_RETRY_VIA_RELAY: u32 = 0x0000_0800;
 pub const LOCAL_BOUNDED_RELIABLE_MAX_AGE: std::time::Duration = std::time::Duration::from_secs(5);
 pub const LOCAL_BOUNDED_RELIABLE_MAX_BYTES: usize = 4096;
 

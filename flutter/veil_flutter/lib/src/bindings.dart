@@ -396,7 +396,7 @@ final int Function(
             )>>('veil_send')
     .asFunction();
 
-final int Function(
+typedef _ReliableSend = int Function(
   Pointer<VeilApp>,
   Pointer<Uint8>,
   Pointer<Uint8>,
@@ -404,7 +404,9 @@ final int Function(
   Pointer<Uint8>,
   int,
   Pointer<Pointer<Utf8>>,
-) veilSendBoundedReliable = nativeLib
+);
+
+_ReliableSend _lookupReliableSend(String symbol) => nativeLib
     .lookup<
         NativeFunction<
             Int32 Function(
@@ -415,8 +417,21 @@ final int Function(
               Pointer<Uint8>,
               IntPtr,
               Pointer<Pointer<Utf8>>,
-            )>>('veil_send_bounded_reliable')
+            )>>(symbol)
     .asFunction();
+
+final veilSendBoundedReliable =
+    _lookupReliableSend('veil_send_bounded_reliable');
+
+final veilSendRetryViaRelay = _lookupRetryViaRelay();
+
+_ReliableSend? _lookupRetryViaRelay() {
+  try {
+    return _lookupReliableSend('veil_send_retry_via_relay');
+  } on ArgumentError {
+    return null;
+  }
+}
 
 /// Process-local source lane; it is stripped at the daemon boundary.
 final int Function(

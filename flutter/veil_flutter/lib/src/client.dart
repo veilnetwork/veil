@@ -1012,7 +1012,7 @@ void _sendToMyDevicesWorker(int appAddr, Uint8List myNodeId, Uint8List dstAppId,
 }
 
 void _sendWorker(int appAddr, Uint8List dstNodeId, Uint8List dstAppId,
-    int dstEndpointId, Uint8List data, bool boundedReliable) {
+    int dstEndpointId, Uint8List data, bool boundedReliable, bool retryViaRelay) {
   final app = Pointer<ffi.VeilApp>.fromAddress(appAddr);
   final dstNode = calloc<Uint8>(32);
   final dstApp = calloc<Uint8>(32);
@@ -1024,7 +1024,11 @@ void _sendWorker(int appAddr, Uint8List dstNodeId, Uint8List dstAppId,
     if (data.isNotEmpty) {
       dataPtr.asTypedList(data.length).setAll(0, data);
     }
-    final send = boundedReliable ? ffi.veilSendBoundedReliable : ffi.veilSend;
+    final send = retryViaRelay
+        ? ffi.veilSendRetryViaRelay ?? ffi.veilSend
+        : boundedReliable
+            ? ffi.veilSendBoundedReliable
+            : ffi.veilSend;
     final rc = send(
       app,
       dstNode,
@@ -2742,20 +2746,23 @@ class AppHandle implements Finalizable {
   /// With [boundedReliable], the caller retains its own delivery receipt and
   /// retries. Payloads up to 4096 bytes use a bounded local pipeline with the
   /// ordinary reliable transport and sealing.
+  /// [retryViaRelay] also uses this bound and prefers a different first hop
+  /// from an existing direct session to the recipient.
   Future<void> send({
     required Uint8List dstNodeId,
     required Uint8List dstAppId,
     required int dstEndpointId,
     required Uint8List data,
     bool boundedReliable = false,
+    bool retryViaRelay = false,
   }) async {
     _ensureOpen();
     if (dstNodeId.length != 32 || dstAppId.length != 32) {
       throw ArgumentError('dst_node_id and dst_app_id must be 32 bytes');
     }
     final appAddr = _app.address;
-    return Isolate.run(
-        () => _sendWorker(appAddr, dstNodeId, dstAppId, dstEndpointId, data, boundedReliable));
+    return Isolate.run(() => _sendWorker(appAddr, dstNodeId, dstAppId,
+        dstEndpointId, data, boundedReliable, retryViaRelay));
   }
 
   /// Choose this endpoint's queue (0..3), without a relay priority or role.

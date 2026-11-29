@@ -1595,6 +1595,9 @@ async fn handle_ipc_send_inner(
         .unwrap_or(0);
     let relay_wire_realtime = raw_flags & veil_proto::ipc::IPC_SEND_FLAG_RELAY_REALTIME != 0;
     let relay_control_compat = raw_flags & veil_proto::ipc::IPC_SEND_FLAG_RELAY_CONTROL_COMPAT != 0;
+    let retry_via_relay = raw_flags
+        == (veil_proto::ipc::IPC_SEND_FLAG_LOCAL_BOUNDED_RELIABLE
+            | veil_proto::ipc::IPC_SEND_FLAG_LOCAL_RETRY_VIA_RELAY);
     let request_host_epoch = ctx
         .ratchet
         .as_ref()
@@ -1992,6 +1995,8 @@ async fn handle_ipc_send_inner(
         }
         use futures::{StreamExt, stream};
         let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(30);
+        let retry_deadline = tokio::time::Instant::from_std(ctx.source_received_at)
+            + veil_proto::ipc::LOCAL_BOUNDED_RELIABLE_MAX_AGE;
         timing.plan_ms.set(plan_started.elapsed().as_millis());
         let mut any_sent = false;
         let mut admission_failed = false;
@@ -2037,7 +2042,49 @@ async fn handle_ipc_send_inner(
                     );
                     return (*device, false, 0, seal_ms);
                 }
-                let mut outcome = if let Some((payload, _, _)) = &sealed
+                // Keep the exact device seal when a retry takes an independent
+                // first hop. An open session can survive a peer's network change
+                // long enough to keep accepting sends without delivering them.
+                let sealed_copy = &sealed;
+                let relay_copy = |independent: bool, deadline| async move {
+                    if relay_control_compat
+                        || request.my_other_devices
+                        || request.require_ack
+                        || delegated_device
+                    {
+                        return DirectAdmission::Missing;
+                    }
+                    let (Some((payload, _, sender)), Some(instance)) = (sealed_copy, copy_for) else {
+                        return DirectAdmission::Missing;
+                    };
+                    let mut hops =
+                        ordinary_relay_hops(None, &request.dst_node_id, route_cache, reg, true);
+                    hops.retain(|hop| {
+                        hop != device && (!independent || !direct_family.devices.contains(hop))
+                    });
+                    hops.sort_by_key(|hop| direct_family.devices.contains(hop));
+                    forward_ordinary_family_copy(
+                        reg,
+                        request,
+                        *sender,
+                        *device,
+                        instance,
+                        payload.clone(),
+                        hops,
+                        deadline,
+                    )
+                    .await
+                };
+                let preferred = if retry_via_relay {
+                    let relay_deadline = retry_deadline
+                        .min(tokio::time::Instant::now() + std::time::Duration::from_secs(1));
+                    relay_copy(true, relay_deadline).await
+                } else {
+                    DirectAdmission::Missing
+                };
+                let mut outcome = if preferred == DirectAdmission::Accepted {
+                    DirectAdmission::Accepted
+                } else if let Some((payload, _, _)) = &sealed
                     && payload.len() > veil_proto::budget::LOCAL_ENVELOPE_SEGMENT_DATA_BYTES
                 {
                     admit_direct_sealed(ctx, request, *device, payload, deadline).await
@@ -2058,34 +2105,12 @@ async fn handle_ipc_send_inner(
                 } else {
                     DirectAdmission::Missing
                 };
-                if outcome == DirectAdmission::Missing
-                    && !relay_control_compat
-                    && !request.my_other_devices
-                    && !request.require_ack
-                    && !delegated_device
-                    && let Some((payload, _, sender)) = &sealed
-                    && let Some(instance) = copy_for
-                {
-                    // A closed path is distinct from source backpressure.
-                    // Reuse this device's seal, never a singular sibling's row.
-                    let mut hops =
-                        ordinary_relay_hops(None, &request.dst_node_id, route_cache, reg, true);
-                    hops.retain(|hop| hop != device);
-                    hops.sort_by_key(|hop| direct_family.devices.contains(hop));
-                    let forwarded = forward_ordinary_family_copy(
-                        reg,
-                        request,
-                        *sender,
-                        *device,
-                        instance,
-                        payload.clone(),
-                        hops,
-                        deadline,
-                    )
-                    .await;
-                    if forwarded != DirectAdmission::Missing {
-                        outcome = forwarded;
-                    }
+                if outcome == DirectAdmission::Missing {
+                    outcome = if retry_via_relay {
+                        preferred
+                    } else {
+                        relay_copy(false, deadline).await
+                    };
                 }
                 let accepted = outcome == DirectAdmission::Accepted;
                 if accepted && sealed.is_some() {
@@ -5816,6 +5841,71 @@ mod ratchet_send_tests {
             let wire =
                 relayed.expect("a direct sibling must not suppress the relayed sibling's copy");
             let opened = sibling.open_payload(&ME, &wire, now).unwrap();
+            assert!(opened.authenticated);
+            assert_eq!(opened.plaintext, plaintext);
+        }
+    }
+
+    #[tokio::test]
+    async fn pending_message_retry_takes_independent_relay_for_direct_instance() {
+        for (retry, relay_available) in [(false, true), (true, true), (true, false)] {
+            let (mut fx, _, device, _, mut ctx) = mixed_family_fixture(false);
+            if !relay_available {
+                fx.outbox = Arc::new(Outbox {
+                    live: vec![device],
+                    datagram: vec![],
+                    sent: Mutex::new(vec![]),
+                    family: vec![device],
+                });
+                ctx.session_tx_registry = Some(fx.outbox.clone());
+            }
+            let plaintext = b"retry for a reconnected device";
+            let mut body = payload(false, plaintext);
+            if retry {
+                let flags = veil_proto::ipc::IPC_SEND_FLAG_LOCAL_BOUNDED_RELIABLE
+                    | veil_proto::ipc::IPC_SEND_FLAG_LOCAL_RETRY_VIA_RELAY;
+                body[AppIpcSendPayload::FLAGS_RANGE].copy_from_slice(&flags.to_be_bytes());
+            }
+            let mut wh = sink().await;
+            handle_ipc_send(&mut SendReply::Inline(&mut wh), &body, &ctx)
+                .await
+                .unwrap();
+
+            let mut copies = Vec::new();
+            for (hop, frame) in fx.taken() {
+                let header = codec::decode_header(&frame).unwrap();
+                let body = &frame[veil_proto::HEADER_SIZE..];
+                if header.family == FrameFamily::App as u8 {
+                    assert_eq!(hop, device);
+                    assert_eq!(
+                        header.msg_type,
+                        veil_proto::family::AppMsg::AppSendSealed as u16
+                    );
+                    let app_send = veil_proto::app::AppSendPayload::decode(body).unwrap();
+                    copies.push((false, app_send.data.to_vec()));
+                } else {
+                    assert_eq!(header.family, FrameFamily::Delivery as u8);
+                    let forward = veil_proto::delivery::ForwardPayload::decode(body).unwrap();
+                    let recipient =
+                        veil_proto::recipient::Recipient::specific(device, PEER_INSTANCE);
+                    if forward.envelope.recipient == recipient {
+                        assert_eq!(hop, RELAY);
+                        assert!(
+                            !veil_proto::delivery::ForwardPayload::is_realtime_datagram_eligible(
+                                body
+                            )
+                        );
+                        copies.push((true, forward.envelope.payload));
+                    }
+                }
+            }
+            assert_eq!(copies.len(), 1, "only one copy for the direct device");
+            let (relayed, sealed) = copies.pop().unwrap();
+            assert_eq!(relayed, retry && relay_available);
+            let opened = fx
+                .peer
+                .open_payload(&ME, &sealed, veil_util::unix_secs_now_u64())
+                .unwrap();
             assert!(opened.authenticated);
             assert_eq!(opened.plaintext, plaintext);
         }
