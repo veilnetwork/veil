@@ -36,7 +36,9 @@ use veilclient::{AppSender, IncomingMessage};
 
 use crate::media::{LocalMediaPlane, SealedMediaCell};
 
+mod inbound_lease;
 mod producer_circuits;
+use inbound_lease::InboundLease;
 use producer_circuits::{ProducerCircuit, ProducerCircuitOwner};
 
 /// Emit a one-line diagnostic that NEVER panics. `eprintln!` PANICS if the
@@ -335,17 +337,13 @@ const _: () = assert!(
     "the smallest negotiable cell must still leave room for a payload"
 );
 const CIRCUIT_HOPS: usize = 2;
-// How long a pinned INBOUND circuit may sit idle (no received data) before it is
-// rebuilt on a fresh path. The jittered forward heartbeat keeps the circuit's
-// idle clock and its receive subscription live without rebuilding it. The plain
-// rendezvous-recipient recheck owns a DIFFERENT mailbox cookie; it does not
-// renew the stream registration. Each rebuild opens a brief
-// window where an introduce forwarded down the retiring generation stalls until
-// the sender's retry hits the new one — device-observed as ~10-20s inbound
-// stalls (desktop receiver, 234 generations/session). Fewer rebuilds = fewer
-// such windows. Still bounded well under the 600s cookie TTL so a genuinely
-// dead path (heartbeat failing) still rotates for path freshness.
+// After this much idleness validate the receive binding or rebuild on a fresh
+// path. Each rebuild can stall an introduce forwarded down the retiring circuit
+// until the sender's retry reaches the new one.
 const CIRCUIT_IDLE_REFRESH_AFTER: Duration = Duration::from_secs(300);
+// Allow one jittered heartbeat plus one poll and the echo timeout before the
+// idle decision. The challenge replaces that heartbeat's outgoing cell.
+const CIRCUIT_IDLE_PROBE_AFTER: Duration = Duration::from_secs(195);
 // A long-lived outbound circuit can black-hole after a bulk stream RTOs. The
 // content layer then opens a fresh stream and sends SYNs, but idle-based refresh
 // alone keeps reusing the same stale circuit because every retry updates
@@ -395,6 +393,13 @@ const CIRCUIT_HEARTBEAT_INTERVAL: Duration = Duration::from_secs(CIRCUIT_HEARTBE
 /// Longest wait a jittered draw can produce.
 const CIRCUIT_HEARTBEAT_MAX_SECS: u64 = CIRCUIT_HEARTBEAT_INTERVAL_SECS
     + CIRCUIT_HEARTBEAT_INTERVAL_SECS * CIRCUIT_HEARTBEAT_JITTER_PCT / 100;
+const _: () = assert!(
+    CIRCUIT_IDLE_PROBE_AFTER.as_secs()
+        + CIRCUIT_HEARTBEAT_MAX_SECS
+        + CIRCUIT_REFRESH_POLL.as_secs()
+        + CIRCUIT_CONFIRM_TIMEOUT.as_secs()
+        <= CIRCUIT_IDLE_REFRESH_AFTER.as_secs()
+);
 // Two consecutive misses must still leave the relay-side circuit alive.
 const _: () = assert!(
     3 * CIRCUIT_HEARTBEAT_MAX_SECS < veil_anonymity::circuit_table::DEFAULT_CIRCUIT_TTL_SECS,
@@ -830,7 +835,7 @@ struct CircuitCells {
     /// Filled by the background open task once this node's receiving circuit(s)
     /// are up. Published mode keeps one registration per advertised rendezvous
     /// relay; validation mode keeps a single circuit and also uses it for sends.
-    inbound_circuits: Arc<tokio::sync::Mutex<Vec<Arc<veil_node_runtime::DataCircuit>>>>,
+    inbound_circuits: Arc<tokio::sync::Mutex<Vec<InboundCircuit>>>,
     /// Published-ad mode opens a small outbound circuit pool per peer, normally
     /// one route per receiver rendezvous R. Each circuit also registers our
     /// stream cookie at that R so ACKs can splice back. Stream ids are then
@@ -2597,9 +2602,8 @@ impl CircuitCells {
                 .lock()
                 .await
                 .first()
-                .cloned()
-                .map(|circuit| CircuitRoute {
-                    circuit,
+                .map(|inbound| CircuitRoute {
+                    circuit: Arc::clone(&inbound.circuit),
                     _lifetime: None,
                     rendezvous_node: None,
                     first_hop_close_generation: 0,
@@ -4463,8 +4467,7 @@ fn try_open_circuit(
     // from `reg_pk` and refuses any other pairing, so this must not be derived
     // from the node id (see `onion_stream_local_cookie`).
     let cookie = services.onion_stream_local_cookie();
-    let inbound_circuits: Arc<tokio::sync::Mutex<Vec<Arc<veil_node_runtime::DataCircuit>>>> =
-        Arc::new(tokio::sync::Mutex::new(Vec::new()));
+    let inbound_circuits = Arc::new(tokio::sync::Mutex::new(Vec::<InboundCircuit>::new()));
     let outbound_circuits = Arc::new(tokio::sync::Mutex::new(HashMap::new()));
     let stream_routes = Arc::new(tokio::sync::Mutex::new(HashMap::new()));
     let stream_receivers = Arc::new(Mutex::new(HashMap::new()));
@@ -4547,6 +4550,8 @@ fn try_open_circuit(
     let activity_bg = Arc::clone(&activity);
     let inbound_activity_bg = Arc::clone(&inbound_activity);
     let peer_tags_bg = Arc::clone(&peer_tags);
+    let check_idle_lease = cfg!(any(target_os = "android", target_os = "ios"))
+        && mode == CircuitMode::PublishedRendezvous;
     tokio::spawn(async move {
         // The proactive open fires at hub creation — which, on the RECEIVER, is the
         // accept loop starting right after node-arm, BEFORE any relay session is up
@@ -4569,6 +4574,7 @@ fn try_open_circuit(
         let mut session_repair_relays: Option<HashSet<[u8; 32]>> = None;
         let mut session_repair_backoff = InboundSessionRepairBackoff::default();
         let mut generation_opened_at = Instant::now();
+        let mut last_idle_review = generation_opened_at;
         let mut last_registration_attempt_at;
         let mut last_heartbeat = generation_opened_at;
         let mut heartbeat_wait = circuit_heartbeat_wait();
@@ -4621,15 +4627,21 @@ fn try_open_circuit(
                 attempts.opened,
                 |(relay, candidate, recv_rx)| {
                     // Start the receiver before probing its registration.
+                    let lease = check_idle_lease
+                        .then(|| Arc::new(Mutex::new(InboundLease::new(Instant::now()))));
+                    let feed_mode = lease.as_ref().map_or(CircuitFeedMode::Streams, |lease| {
+                        CircuitFeedMode::InboundStream(Arc::clone(lease))
+                    });
                     spawn_circuit_feed(
                         services_bg.clone(), recv_rx, in_tx_bg.clone(),
                         Some(Arc::clone(&activity_bg)),
                         Some(Arc::clone(&inbound_activity_bg)),
                         Arc::clone(&peer_tags_bg), Some(candidate.confirmed_flag()),
+                        feed_mode,
                     );
-                    (relay, candidate)
+                    (relay, candidate, lease)
                 },
-                |(relay, candidate)| {
+                |(relay, candidate, lease)| {
                     let services = services_bg.clone();
                     async move {
                         // Neither a probe nor a late ACK can authorize a handle
@@ -4649,7 +4661,7 @@ fn try_open_circuit(
                         if let Some(relay) = relay {
                             services.publish_stream_rendezvous_ad(relay, cookie);
                         }
-                        (relay, Some(Arc::new(candidate)))
+                        (relay, Some(InboundCircuit { circuit: Arc::new(candidate), lease }))
                     }
                 },
             ).await;
@@ -4701,18 +4713,19 @@ fn try_open_circuit(
                 // the next refresh cycle retries the missing relays anyway).
                 let confirmed_termini: std::collections::HashSet<[u8; 32]> = confirmed
                     .iter()
-                    .filter_map(|c| c.relay_path().last().copied())
+                    .filter_map(|c| c.circuit.relay_path().last().copied())
                     .collect();
                 let mut slot = circuit_slot.lock().await;
                 let mut retired: Vec<Arc<veil_node_runtime::DataCircuit>> = Vec::new();
-                let mut next: Vec<Arc<veil_node_runtime::DataCircuit>> = Vec::new();
+                let mut next = Vec::new();
                 for old in slot.drain(..) {
                     if old
+                        .circuit
                         .relay_path()
                         .last()
                         .is_some_and(|r| confirmed_termini.contains(r))
                     {
-                        retired.push(old);
+                        retired.push(old.circuit);
                     } else {
                         next.push(old);
                     }
@@ -4720,7 +4733,7 @@ fn try_open_circuit(
                 next.extend(confirmed);
                 let live_relays: HashSet<_> = next
                     .iter()
-                    .filter_map(|circuit| circuit.relay_path().last().copied())
+                    .filter_map(|inbound| inbound.circuit.relay_path().last().copied())
                     .collect();
                 *slot = next;
                 (retired, live_relays)
@@ -4729,6 +4742,7 @@ fn try_open_circuit(
             last_registration_attempt_at = Instant::now();
             if missing.is_none() {
                 generation_opened_at = last_registration_attempt_at;
+                last_idle_review = generation_opened_at;
                 last_heartbeat = generation_opened_at;
                 heartbeat_wait = circuit_heartbeat_wait();
                 generation += 1;
@@ -4782,15 +4796,16 @@ fn try_open_circuit(
             loop {
                 tokio::time::sleep(CIRCUIT_REFRESH_POLL).await;
                 let now = Instant::now();
+                let snapshot = circuit_slot.lock().await.clone();
                 if mode == CircuitMode::PublishedRendezvous {
-                    let snapshot = circuit_slot.lock().await.clone();
                     let sessions = services_bg
                         .session_tx_registry
                         .read()
                         .unwrap_or_else(|p| p.into_inner())
                         .live_registration_snapshot();
                     let stale = inbound_session_repair_relays(
-                        snapshot.iter().filter_map(|c| {
+                        snapshot.iter().filter_map(|inbound| {
+                            let c = &inbound.circuit;
                             c.relay_path()
                                 .last()
                                 .copied()
@@ -4810,6 +4825,10 @@ fn try_open_circuit(
                         break;
                     }
                 }
+                let generation_age = now.saturating_duration_since(generation_opened_at);
+                let idle_for = circuit_idle_for(&activity_bg);
+                let review_age = idle_for.min(now.saturating_duration_since(last_idle_review));
+                let proof_since = now - review_age.saturating_sub(CIRCUIT_IDLE_PROBE_AFTER);
                 // Keepalive: send a forward heartbeat UP each confirmed inbound
                 // circuit so its first-hop TCP session (and every hop's socket
                 // along the path) stays warm. Without it an idle receiver's
@@ -4822,17 +4841,29 @@ fn try_open_circuit(
                 if now.saturating_duration_since(last_heartbeat) >= heartbeat_wait {
                     last_heartbeat = now;
                     heartbeat_wait = circuit_heartbeat_wait();
-                    let circs: Vec<Arc<veil_node_runtime::DataCircuit>> =
-                        circuit_slot.lock().await.iter().cloned().collect();
-                    for circ in &circs {
+                    for inbound in &snapshot {
+                        let probe = if (CIRCUIT_IDLE_PROBE_AFTER..CIRCUIT_IDLE_REFRESH_AFTER)
+                            .contains(&review_age)
+                        {
+                            inbound.lease.as_ref().and_then(|lease| {
+                                lease.lock().unwrap_or_else(|p| p.into_inner()).probe(
+                                    &cookie,
+                                    now,
+                                    proof_since,
+                                )
+                            })
+                        } else {
+                            None
+                        };
                         let _ = services_bg.send_circuit_cell(
-                            circ,
-                            veil_anonymity::circuit_data::CIRCUIT_HEARTBEAT_MAGIC,
+                            &inbound.circuit,
+                            probe.as_ref().map_or(
+                                veil_anonymity::circuit_data::CIRCUIT_HEARTBEAT_MAGIC,
+                                |bytes| bytes.as_slice(),
+                            ),
                         );
                     }
                 }
-                let generation_age = now.saturating_duration_since(generation_opened_at);
-                let idle_for = circuit_idle_for(&activity_bg);
                 if mode == CircuitMode::PublishedRendezvous
                     && generation_age >= CIRCUIT_PUBLISHED_RELAY_EXPAND_AFTER
                     && idle_for >= CIRCUIT_PUBLISHED_RELAY_EXPAND_AFTER
@@ -4907,9 +4938,21 @@ fn try_open_circuit(
                     );
                     break;
                 }
-                if generation_age >= CIRCUIT_IDLE_REFRESH_AFTER
-                    && idle_for >= CIRCUIT_IDLE_REFRESH_AFTER
-                {
+                if review_age >= CIRCUIT_IDLE_REFRESH_AFTER {
+                    if !snapshot.is_empty()
+                        && snapshot.iter().all(|inbound| {
+                            inbound.lease.as_ref().is_some_and(|lease| {
+                                lease
+                                    .lock()
+                                    .unwrap_or_else(|p| p.into_inner())
+                                    .can_keep(now, proof_since)
+                            }) && services_bg.data_circuit_session_current(&inbound.circuit)
+                        })
+                    {
+                        last_idle_review = now;
+                        diag_node(&me, "inbound idle review kept confirmed registrations");
+                        continue;
+                    }
                     diag_node(
                         &me,
                         &format!(
@@ -5019,6 +5062,12 @@ type OpenedInboundCircuit = (
 struct InboundCircuitAttempts {
     relays: Vec<[u8; 32]>,
     opened: Vec<OpenedInboundCircuit>,
+}
+
+#[derive(Clone)]
+struct InboundCircuit {
+    circuit: Arc<veil_node_runtime::DataCircuit>,
+    lease: Option<Arc<Mutex<InboundLease>>>,
 }
 
 fn untried_inbound_relays(
@@ -5659,6 +5708,7 @@ async fn open_outbound_circuit(
                 Some(Arc::clone(&inbound_activity)),
                 Arc::clone(&peer_tags),
                 Some(candidate.confirmed_flag()),
+                CircuitFeedMode::Streams,
             );
             let lifetime = match &producer_owner {
                 Some(owner) => Some(
@@ -5985,6 +6035,7 @@ async fn confirm_circuit_with_probe(
     circuit.is_confirmed()
 }
 
+#[allow(clippy::too_many_arguments)]
 fn spawn_circuit_feed(
     services: veil_node_runtime::NodeServices,
     recv_rx: mpsc::Receiver<Vec<u8>>,
@@ -5993,6 +6044,7 @@ fn spawn_circuit_feed(
     inbound_activity: Option<Arc<Mutex<Instant>>>,
     peer_tags: SharedPeerTags,
     confirmed: Option<Arc<std::sync::atomic::AtomicBool>>,
+    mode: CircuitFeedMode,
 ) -> tokio::task::AbortHandle {
     tokio::spawn(run_circuit_feed(
         services,
@@ -6002,13 +6054,14 @@ fn spawn_circuit_feed(
         inbound_activity,
         peer_tags,
         confirmed,
-        CircuitFeedMode::Streams,
+        mode,
     ))
     .abort_handle()
 }
 
 enum CircuitFeedMode {
     Streams,
+    InboundStream(Arc<Mutex<InboundLease>>),
     Media {
         peer: [u8; 32],
         channel: u64,
@@ -6062,6 +6115,22 @@ async fn run_circuit_feed(
         batch.clear();
         if recv_rx.recv_many(&mut batch, 256).await == 0 {
             break;
+        }
+        if let CircuitFeedMode::InboundStream(lease) = &mode {
+            batch.retain(|payload| {
+                if !InboundLease::is_echo(payload) {
+                    return true;
+                }
+                lease
+                    .lock()
+                    .unwrap_or_else(|p| p.into_inner())
+                    .observe_echo(payload, Instant::now());
+                false
+            });
+            // A lease echo confirms reachability, but is not application data.
+            if batch.is_empty() {
+                continue;
+            }
         }
         if let Some(activity) = activity.as_ref() {
             mark_circuit_activity(activity);
@@ -6718,6 +6787,42 @@ mod tests {
         let mut framed = tag.to_vec();
         framed.extend_from_slice(cell);
         framed
+    }
+
+    #[tokio::test]
+    async fn idle_lease_echo_does_not_count_as_stream_activity() {
+        use std::sync::{Arc, Mutex};
+        use std::time::Instant;
+
+        let (_dir, mut runtime, services) = offline_feed_fixture().await;
+        let before = Instant::now();
+        let mut state = super::InboundLease::new(before);
+        let probe = state.probe(&[5; COOKIE_LEN], before, before).unwrap();
+        let lease = Arc::new(Mutex::new(state));
+        let activity = Arc::new(Mutex::new(before));
+        let inbound_activity = Arc::new(Mutex::new(before));
+        let (tx, rx) = tokio::sync::mpsc::channel(4);
+        tx.try_send(probe[COOKIE_LEN..].to_vec()).unwrap();
+        drop(tx);
+        let (stream_tx, mut stream_rx) = tokio::sync::mpsc::channel(4);
+
+        super::run_circuit_feed(
+            services,
+            rx,
+            stream_tx,
+            Some(Arc::clone(&activity)),
+            Some(Arc::clone(&inbound_activity)),
+            Arc::default(),
+            None,
+            super::CircuitFeedMode::InboundStream(Arc::clone(&lease)),
+        )
+        .await;
+
+        assert!(lease.lock().unwrap().can_keep(Instant::now(), before));
+        assert_eq!(*activity.lock().unwrap(), before);
+        assert_eq!(*inbound_activity.lock().unwrap(), before);
+        assert!(stream_rx.try_recv().is_err());
+        runtime.stop().await.unwrap();
     }
 
     #[tokio::test]

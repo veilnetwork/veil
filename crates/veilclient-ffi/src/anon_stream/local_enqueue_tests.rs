@@ -1265,11 +1265,10 @@ async fn reject_without_handoff(stale_guard: bool) {
         // This mode skips the preflight stale guard. The real runtime enqueue
         // reports NoRelays, also covering a session closing after preflight.
         f.cells.mode = CircuitMode::ValidationMinRouting;
-        f.cells
-            .inbound_circuits
-            .lock()
-            .await
-            .push(Arc::clone(&f.circuit));
+        f.cells.inbound_circuits.lock().await.push(InboundCircuit {
+            circuit: Arc::clone(&f.circuit),
+            lease: None,
+        });
     }
     f.cells
         .services
@@ -1340,11 +1339,10 @@ async fn rejected_stream_enqueue_retains_controls_and_data_runs() {
 async fn healthy_stream_enqueue_accepts_each_cell_once() {
     let mut f = fixture().await;
     f.cells.mode = CircuitMode::ValidationMinRouting;
-    f.cells
-        .inbound_circuits
-        .lock()
-        .await
-        .push(Arc::clone(&f.circuit));
+    f.cells.inbound_circuits.lock().await.push(InboundCircuit {
+        circuit: Arc::clone(&f.circuit),
+        lease: None,
+    });
     while f._outbox.try_recv().is_ok() {}
     let mut pending: std::collections::VecDeque<_> = frames(71).into();
     let result = f
