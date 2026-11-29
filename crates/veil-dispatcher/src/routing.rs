@@ -66,7 +66,7 @@ pub struct ForwardedRoute {
 }
 
 impl FrameDispatcher {
-    fn serves_route_discovery(&self) -> bool {
+    pub(crate) fn serves_route_discovery(&self) -> bool {
         self.role != NodeRole::Leaf || self.dht_service
     }
 

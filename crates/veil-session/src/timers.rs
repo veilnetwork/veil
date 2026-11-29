@@ -116,6 +116,8 @@ pub struct SessionTimers {
     last_realtime: Option<Instant>,
     next_keepalive: Instant,
     next_cover: Instant,
+    cover_interval: Duration,
+    last_cover_write: Option<Instant>,
     keepalive_interval: Duration,
     idle_timeout: Duration,
     keepalive_enabled: bool,
@@ -132,12 +134,15 @@ impl SessionTimers {
         // anti-DPI cover.
         let cover_enabled = keepalive_enabled;
         let now = Instant::now();
+        let cover_interval = jitter_cover_interval(COVER_TRAFFIC_INTERVAL);
         Self {
             last_rx: now,
             last_genuine_rx: now,
             last_realtime: None,
             next_keepalive: now + jitter_keepalive_interval(keepalive_interval),
-            next_cover: now + jitter_cover_interval(COVER_TRAFFIC_INTERVAL),
+            next_cover: now + cover_interval,
+            cover_interval,
+            last_cover_write: None,
             keepalive_interval,
             idle_timeout,
             keepalive_enabled,
@@ -334,8 +339,22 @@ impl SessionTimers {
         if !self.cover_enabled || now < self.next_cover {
             return false;
         }
-        self.next_cover = now + jitter_cover_interval(COVER_TRAFFIC_INTERVAL);
+        if let Some(write) = self.last_cover_write.take() {
+            let deadline = write + self.cover_interval;
+            if deadline > now {
+                self.next_cover = deadline;
+                return false;
+            }
+        }
+        self.cover_interval = jitter_cover_interval(COVER_TRAFFIC_INTERVAL);
+        self.next_cover = now + self.cover_interval;
         true
+    }
+
+    /// An encrypted batch already provides wire traffic for this interval.
+    /// Only accepted writes count, and they do not affect peer liveness.
+    pub fn note_cover_write(&mut self, now: Instant) {
+        self.last_cover_write = Some(now);
     }
 
     /// Update the keepalive interval (e.g. called by
@@ -374,6 +393,32 @@ mod tests {
         );
         // Even with `now` far in the future, keepalive-due returns false.
         assert!(!timers.keepalive_due_and_reschedule(Instant::now() + Duration::from_secs(3600)));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn recent_encrypted_writes_defer_cover_without_refreshing_peer_liveness() {
+        let keepalive = Duration::from_secs(10);
+        let mut timers = SessionTimers::new(keepalive, Duration::from_secs(60));
+        let last_rx = timers.last_rx();
+        let scheduled_keepalive = timers.next_keepalive();
+        let first_cover = timers.next_cover();
+        let interval = timers.cover_interval;
+
+        let first_write = first_cover - Duration::from_secs(1);
+        timers.note_cover_write(first_write);
+        assert!(!timers.cover_due_and_reschedule(first_cover));
+        assert_eq!(timers.next_cover(), first_write + interval);
+
+        let second_cover = timers.next_cover();
+        let second_write = second_cover - Duration::from_secs(1);
+        timers.note_cover_write(second_write);
+        assert!(!timers.cover_due_and_reschedule(second_cover));
+        assert_eq!(timers.next_cover(), second_write + interval);
+
+        assert!(timers.cover_due_and_reschedule(second_write + interval));
+        assert!(!timers.cover_due_and_reschedule(second_write + interval));
+        assert_eq!(timers.last_rx(), last_rx);
+        assert_eq!(timers.next_keepalive(), scheduled_keepalive);
     }
 
     #[tokio::test]

@@ -157,6 +157,11 @@ pub trait DispatcherSink: Send + Sync {
     /// stand up a dispatcher without cross-session routing infrastructure.
     fn session_tx_registry(&self) -> Option<Arc<RwLock<SessionTxRegistry>>>;
 
+    /// Whether an encrypted write can satisfy the cover interval on this link.
+    fn cover_only_during_silence(&self, _peer: &NodeIdBytes) -> bool {
+        false
+    }
+
     /// DHT service handle.  Used by session for transport-cache
     /// lookups during handoff.
     fn dht(&self) -> &Arc<veil_dht::KademliaService>;

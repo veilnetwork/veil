@@ -625,6 +625,13 @@ impl SessionTxRegistry {
             .is_some_and(|entry| !entry.reduced_route_gossip && !entry.tx.is_closed())
     }
 
+    /// Whether the live authenticated peer requested the reduced feed.
+    pub fn requests_reduced_route_gossip(&self, peer: &NodeIdBytes) -> bool {
+        self.senders
+            .get(peer)
+            .is_some_and(|entry| entry.reduced_route_gossip && !entry.tx.is_closed())
+    }
+
     /// Allow updates for an in-flight query without recording it as a route
     /// until a positive answer or announcement is actually sent to the peer.
     pub fn note_route_request(

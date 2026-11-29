@@ -4679,6 +4679,7 @@ impl SessionRunner {
         // gate-Test-5 invariant: only `note_frame_received` /
         // `note_swap` can advance the ticker. See `timers.rs` doc.
         let mut timers = crate::timers::SessionTimers::new(keepalive_interval, idle_timeout);
+        let cover_only_during_silence = self.dispatcher.cover_only_during_silence(&self.peer_id);
 
         // ── + 483.1: battery + background-factor adjusted keepalive ──
         const BATTERY_CHECK_INTERVAL: std::time::Duration = std::time::Duration::from_secs(60);
@@ -6356,6 +6357,9 @@ impl SessionRunner {
                             frame,
                             "writer_admitted",
                         );
+                    }
+                    if cover_only_during_silence {
+                        timers.note_cover_write(tokio::time::Instant::now());
                     }
                     if let Some(m) = &self.metrics {
                         m.add_transport_bytes_tx(tx_len);
