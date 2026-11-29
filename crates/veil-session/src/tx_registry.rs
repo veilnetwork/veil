@@ -85,16 +85,70 @@ pub enum RouteUpdateAudience {
     Requesters,
 }
 
+#[derive(Clone, Copy)]
+pub enum RouteUpdateKind {
+    Announcement,
+    Withdrawal,
+}
+
 const NEIGHBOR_OFFER_REPEAT_INTERVAL: Duration = Duration::from_secs(30);
 const MAX_RECENT_NEIGHBOR_OFFERS: usize = 32;
 const MAX_REQUESTED_ROUTES: usize = 256;
+const ROUTE_REQUEST_INTEREST_TTL: Duration =
+    Duration::from_secs(veil_proto::budget::POW_CHALLENGE_TTL_SECS);
 
-fn record_route_interest(requested: &mut Option<HashSet<NodeIdBytes>>, target: NodeIdBytes) {
-    if let Some(targets) = requested.as_mut() {
-        if targets.len() >= MAX_REQUESTED_ROUTES && !targets.contains(&target) {
-            *requested = None;
-        } else {
-            targets.insert(target);
+#[derive(Debug)]
+struct RouteInterests {
+    // None selects the complete feed only after confirmed routes fill the set.
+    delivered: Option<HashSet<NodeIdBytes>>,
+    pending: HashMap<NodeIdBytes, Instant>,
+}
+
+impl Default for RouteInterests {
+    fn default() -> Self {
+        Self {
+            delivered: Some(HashSet::new()),
+            pending: HashMap::new(),
+        }
+    }
+}
+
+impl RouteInterests {
+    fn note_request(&mut self, target: NodeIdBytes, now: Instant) {
+        if self
+            .delivered
+            .as_ref()
+            .is_none_or(|known| known.contains(&target))
+        {
+            return;
+        }
+        self.pending.retain(|_, expires| *expires > now);
+        if self.pending.len() < MAX_REQUESTED_ROUTES || self.pending.contains_key(&target) {
+            self.pending
+                .insert(target, now + ROUTE_REQUEST_INTEREST_TTL);
+        }
+    }
+
+    fn tracks(&self, target: &NodeIdBytes, now: Instant) -> bool {
+        self.delivered
+            .as_ref()
+            .is_none_or(|known| known.contains(target))
+            || self
+                .pending
+                .get(target)
+                .is_some_and(|expires| *expires > now)
+    }
+
+    fn note_delivery(&mut self, target: NodeIdBytes) {
+        self.pending.remove(&target);
+        if let Some(known) = self.delivered.as_mut() {
+            if known.len() >= MAX_REQUESTED_ROUTES && !known.contains(&target) {
+                // Never lose a withdrawal for a route the peer already received.
+                self.delivered = None;
+                self.pending.clear();
+            } else {
+                known.insert(target);
+            }
         }
     }
 }
@@ -114,7 +168,7 @@ struct SessionTxEntry {
     owner: Option<SessionTxOwner>,
     direct_app_chunks: bool,
     reduced_route_gossip: bool,
-    requested_routes: Mutex<Option<HashSet<NodeIdBytes>>>,
+    requested_routes: Mutex<RouteInterests>,
     /// Local registration witness, including replacements under the same peer.
     registration: u64,
     recent_neighbor_offers: Mutex<Vec<NeighborOfferStamp>>,
@@ -311,7 +365,7 @@ impl SessionTxRegistry {
                 owner: None,
                 direct_app_chunks: false,
                 reduced_route_gossip: false,
-                requested_routes: Mutex::new(Some(HashSet::new())),
+                requested_routes: Mutex::default(),
                 registration: self.latest_registration,
                 recent_neighbor_offers: Mutex::default(),
             },
@@ -340,7 +394,7 @@ impl SessionTxRegistry {
                 owner: Some(owner),
                 direct_app_chunks: false,
                 reduced_route_gossip: false,
-                requested_routes: Mutex::new(Some(HashSet::new())),
+                requested_routes: Mutex::default(),
                 registration: self.latest_registration,
                 recent_neighbor_offers: Mutex::default(),
             },
@@ -376,7 +430,7 @@ impl SessionTxRegistry {
                 owner: None,
                 direct_app_chunks: false,
                 reduced_route_gossip: false,
-                requested_routes: Mutex::new(Some(HashSet::new())),
+                requested_routes: Mutex::default(),
                 registration: self.latest_registration,
                 recent_neighbor_offers: Mutex::default(),
             },
@@ -483,7 +537,7 @@ impl SessionTxRegistry {
                 owner: Some(owner),
                 direct_app_chunks: false,
                 reduced_route_gossip: false,
-                requested_routes: Mutex::new(Some(HashSet::new())),
+                requested_routes: Mutex::default(),
                 registration: self.latest_registration,
                 recent_neighbor_offers: Mutex::default(),
             },
@@ -571,7 +625,8 @@ impl SessionTxRegistry {
             .is_some_and(|entry| !entry.reduced_route_gossip && !entry.tx.is_closed())
     }
 
-    /// Keep withdrawals flowing while the peer's query is still in flight.
+    /// Allow updates for an in-flight query without recording it as a route
+    /// until a positive answer or announcement is actually sent to the peer.
     pub fn note_route_request(
         &self,
         peer: &NodeIdBytes,
@@ -583,13 +638,11 @@ impl SessionTxRegistry {
             .get(peer)
             .filter(|entry| track_full_feed_peer || entry.reduced_route_gossip)
         {
-            record_route_interest(
-                &mut entry
-                    .requested_routes
-                    .lock()
-                    .unwrap_or_else(|p| p.into_inner()),
-                target,
-            );
+            entry
+                .requested_routes
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .note_request(target, Instant::now());
         }
     }
 
@@ -618,7 +671,7 @@ impl SessionTxRegistry {
         if !self.send_to(peer, INTERACTIVE, bytes) {
             return false;
         }
-        record_route_interest(&mut requested, target);
+        requested.note_delivery(target);
         true
     }
 
@@ -1152,20 +1205,32 @@ impl SessionTxRegistry {
         origin: &NodeIdBytes,
         excluded: &[NodeIdBytes],
         audience: RouteUpdateAudience,
+        kind: RouteUpdateKind,
         priority: u8,
         bytes: veil_bufpool::PooledShared,
     ) {
-        self.send_to_matching(priority, bytes, |peer, entry| {
-            !excluded.contains(peer)
-                && ((matches!(audience, RouteUpdateAudience::FullFeedAndRequesters)
-                    && !entry.reduced_route_gossip)
-                    || entry
-                        .requested_routes
-                        .lock()
-                        .unwrap_or_else(|poisoned| poisoned.into_inner())
-                        .as_ref()
-                        .is_none_or(|targets| targets.contains(origin)))
-        });
+        let now = Instant::now();
+        for (peer, entry) in &self.senders {
+            if excluded.contains(peer) {
+                continue;
+            }
+            if matches!(audience, RouteUpdateAudience::FullFeedAndRequesters)
+                && !entry.reduced_route_gossip
+            {
+                self.enqueue_broadcast(entry, priority, &bytes);
+                continue;
+            }
+            let mut requested = entry
+                .requested_routes
+                .lock()
+                .unwrap_or_else(|p| p.into_inner());
+            if requested.tracks(origin, now)
+                && self.enqueue_broadcast(entry, priority, &bytes)
+                && matches!(kind, RouteUpdateKind::Announcement)
+            {
+                requested.note_delivery(*origin);
+            }
+        }
     }
 
     fn send_to_matching(
@@ -1178,15 +1243,23 @@ impl SessionTxRegistry {
             if !eligible(peer_id, entry) {
                 continue;
             }
-            match entry.tx.try_send((priority, bytes.clone())) {
-                Ok(_) => {}
-                Err(mpsc::error::TrySendError::Full(_)) => {
-                    self.drops_total.fetch_add(1, Ordering::Relaxed);
-                }
-                Err(mpsc::error::TrySendError::Closed(_)) => {
-                    // Lazy cleanup — next write-lock op prunes.
-                }
+            self.enqueue_broadcast(entry, priority, &bytes);
+        }
+    }
+
+    fn enqueue_broadcast(
+        &self,
+        entry: &SessionTxEntry,
+        priority: u8,
+        bytes: &veil_bufpool::PooledShared,
+    ) -> bool {
+        match entry.tx.try_send((priority, bytes.clone())) {
+            Ok(_) => true,
+            Err(mpsc::error::TrySendError::Full(_)) => {
+                self.drops_total.fetch_add(1, Ordering::Relaxed);
+                false
             }
+            Err(mpsc::error::TrySendError::Closed(_)) => false,
         }
     }
 
@@ -1318,6 +1391,58 @@ mod admission_trace_tests;
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test(start_paused = true)]
+    async fn unanswered_route_requests_cannot_enable_full_gossip() {
+        let peer = [1; 32];
+        let owner = [2; 32];
+        let delivered = [3; 32];
+        let requesting = [4; 32];
+        let dropped = [5; 32];
+        let unrelated = [6; 32];
+        let mut registry = SessionTxRegistry::with_capacity(1);
+        let mut receiver = registry.register_owned(peer, owner);
+        assert!(registry.set_reduced_route_gossip_owned(&peer, &owner, true));
+        let send_update = |target, kind| {
+            registry.send_route_gossip_except(
+                &target,
+                &[],
+                RouteUpdateAudience::FullFeedAndRequesters,
+                kind,
+                INTERACTIVE,
+                veil_bufpool::pooled_shared_from_vec(vec![9]),
+            );
+        };
+
+        assert!(registry.send_route_response_to(&peer, delivered, vec![1], false));
+        registry.note_route_request(&peer, dropped, false);
+        send_update(dropped, RouteUpdateKind::Announcement);
+        assert_eq!(&receiver.try_recv().unwrap().1[..], &[1]);
+        assert!(receiver.try_recv().is_err());
+
+        for i in 0..=MAX_REQUESTED_ROUTES as u32 {
+            let mut target = [0; 32];
+            target[..4].copy_from_slice(&i.to_be_bytes());
+            registry.note_route_request(&peer, target, false);
+        }
+        send_update(unrelated, RouteUpdateKind::Announcement);
+        assert!(receiver.try_recv().is_err());
+
+        tokio::time::advance(ROUTE_REQUEST_INTEREST_TTL).await;
+        send_update(dropped, RouteUpdateKind::Withdrawal);
+        assert!(receiver.try_recv().is_err());
+        registry.note_route_request(&peer, requesting, false);
+        send_update(requesting, RouteUpdateKind::Announcement);
+        receiver.try_recv().unwrap();
+
+        tokio::time::advance(ROUTE_REQUEST_INTEREST_TTL).await;
+        for origin in [delivered, requesting] {
+            send_update(origin, RouteUpdateKind::Withdrawal);
+            receiver.try_recv().unwrap();
+        }
+        send_update(unrelated, RouteUpdateKind::Withdrawal);
+        assert!(receiver.try_recv().is_err());
+    }
 
     #[tokio::test(start_paused = true)]
     async fn neighbor_offer_churn_deduplicates_only_admitted_hints_on_the_same_session() {

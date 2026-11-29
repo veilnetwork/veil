@@ -19,7 +19,7 @@ use veil_proto::{
     },
 };
 use veil_routing::discovery_paths::{ChallengeKey, ReplyTo, RequestKey};
-use veil_session::RouteUpdateAudience;
+use veil_session::{RouteUpdateAudience, RouteUpdateKind};
 
 // ── Route-score constants ────────────────────────────────────────────────────
 //
@@ -429,6 +429,7 @@ impl FrameDispatcher {
                 &p.origin_node_id,
                 &[*peer_id.as_bytes(), p.origin_node_id],
                 RouteUpdateAudience::FullFeedAndRequesters,
+                RouteUpdateKind::Announcement,
                 veil_proto::header::priority::BACKGROUND,
                 veil_bufpool::pooled_shared_from_vec(frame),
             );
@@ -532,6 +533,7 @@ impl FrameDispatcher {
                     &p.origin_node_id,
                     &[*peer_id.as_bytes(), p.origin_node_id],
                     audience,
+                    RouteUpdateKind::Withdrawal,
                     veil_proto::header::priority::BACKGROUND,
                     veil_bufpool::pooled_shared_from_vec(frame),
                 );
@@ -1508,6 +1510,7 @@ impl FrameDispatcher {
                 &new_peer,
                 &[new_peer],
                 RouteUpdateAudience::FullFeedAndRequesters,
+                RouteUpdateKind::Announcement,
                 veil_proto::header::priority::BACKGROUND,
                 veil_bufpool::pooled_shared_from_vec(frame),
             );
@@ -1849,6 +1852,7 @@ impl FrameDispatcher {
             &closed_peer,
             &[closed_peer],
             RouteUpdateAudience::FullFeedAndRequesters,
+            RouteUpdateKind::Withdrawal,
             veil_proto::header::priority::BACKGROUND,
             veil_bufpool::pooled_shared_from_vec(frame),
         );
@@ -1929,6 +1933,7 @@ impl FrameDispatcher {
                 peer,
                 &[*peer],
                 RouteUpdateAudience::FullFeedAndRequesters,
+                RouteUpdateKind::Announcement,
                 veil_proto::header::priority::BACKGROUND,
                 veil_bufpool::pooled_shared_from_vec(frame),
             );
