@@ -425,6 +425,8 @@ pub mod cap_extra_flags2 {
     /// This peer can honor an authenticated leaf's `REDUCE_ROUTE_GOSSIP`
     /// preference. This advertises support, independent of its own preference.
     pub const SUPPORTS_REDUCED_ROUTE_GOSSIP: u8 = 1 << 6;
+    /// Receive compact keepalives for an authenticated direct receive circuit.
+    pub const SUPPORTS_COMPACT_CIRCUIT_KEEPALIVE: u8 = 1 << 7;
 }
 
 #[cfg(test)]
@@ -675,6 +677,10 @@ impl CapabilitiesPayload {
 
     pub fn supports_reduced_route_gossip(&self) -> bool {
         self.extra_flags2 & cap_extra_flags2::SUPPORTS_REDUCED_ROUTE_GOSSIP != 0
+    }
+
+    pub fn supports_compact_circuit_keepalive(&self) -> bool {
+        self.extra_flags2 & cap_extra_flags2::SUPPORTS_COMPACT_CIRCUIT_KEEPALIVE != 0
     }
 
     /// Realtime DATAGRAM negotiation succeeds only when both peers advertise

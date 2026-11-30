@@ -1442,6 +1442,14 @@ pub async fn register_connection_session(
                     remote_identity.remote_caps_stated
                         && entry.remote_capabilities.supports_reduced_route_gossip(),
                 );
+                reg.set_compact_circuit_keepalive_owned(
+                    &remote_nid,
+                    &session_owner,
+                    remote_identity.remote_caps_stated
+                        && entry
+                            .remote_capabilities
+                            .supports_compact_circuit_keepalive(),
+                );
             }
             if evicted_open && rx.is_some() {
                 let (event, reason) = if resumed_predecessor {

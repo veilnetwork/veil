@@ -4825,10 +4825,14 @@ fn try_open_circuit(
                     let circs: Vec<Arc<veil_node_runtime::DataCircuit>> =
                         circuit_slot.lock().await.iter().cloned().collect();
                     for circ in &circs {
-                        let _ = services_bg.send_circuit_cell(
-                            circ,
-                            veil_anonymity::circuit_data::CIRCUIT_HEARTBEAT_MAGIC,
-                        );
+                        if mode == CircuitMode::PublishedRendezvous {
+                            services_bg.keep_published_receive_circuit_alive(circ);
+                        } else {
+                            let _ = services_bg.send_circuit_cell(
+                                circ,
+                                veil_anonymity::circuit_data::CIRCUIT_HEARTBEAT_MAGIC,
+                            );
+                        }
                     }
                 }
                 let generation_age = now.saturating_duration_since(generation_opened_at);

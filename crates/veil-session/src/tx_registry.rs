@@ -189,6 +189,7 @@ struct SessionTxEntry {
     direct_app_chunks: bool,
     reduced_route_gossip: bool,
     supports_reduced_route_gossip: bool,
+    compact_circuit_keepalive: bool,
     requested_routes: Mutex<RouteInterests>,
     /// Local registration witness, including replacements under the same peer.
     registration: u64,
@@ -387,6 +388,7 @@ impl SessionTxRegistry {
                 direct_app_chunks: false,
                 reduced_route_gossip: false,
                 supports_reduced_route_gossip: false,
+                compact_circuit_keepalive: false,
                 requested_routes: Mutex::default(),
                 registration: self.latest_registration,
                 recent_neighbor_offers: Mutex::default(),
@@ -417,6 +419,7 @@ impl SessionTxRegistry {
                 direct_app_chunks: false,
                 reduced_route_gossip: false,
                 supports_reduced_route_gossip: false,
+                compact_circuit_keepalive: false,
                 requested_routes: Mutex::default(),
                 registration: self.latest_registration,
                 recent_neighbor_offers: Mutex::default(),
@@ -454,6 +457,7 @@ impl SessionTxRegistry {
                 direct_app_chunks: false,
                 reduced_route_gossip: false,
                 supports_reduced_route_gossip: false,
+                compact_circuit_keepalive: false,
                 requested_routes: Mutex::default(),
                 registration: self.latest_registration,
                 recent_neighbor_offers: Mutex::default(),
@@ -562,6 +566,7 @@ impl SessionTxRegistry {
                 direct_app_chunks: false,
                 reduced_route_gossip: false,
                 supports_reduced_route_gossip: false,
+                compact_circuit_keepalive: false,
                 requested_routes: Mutex::default(),
                 registration: self.latest_registration,
                 recent_neighbor_offers: Mutex::default(),
@@ -643,6 +648,30 @@ impl SessionTxRegistry {
         entry.reduced_route_gossip = reduced;
         entry.supports_reduced_route_gossip = supported;
         true
+    }
+
+    /// Bind compact circuit keepalive support to the authenticated TX entry.
+    pub fn set_compact_circuit_keepalive_owned(
+        &mut self,
+        peer: &NodeIdBytes,
+        owner: &SessionTxOwner,
+        supported: bool,
+    ) -> bool {
+        let Some(entry) = self.senders.get_mut(peer) else {
+            return false;
+        };
+        if entry.owner.as_ref() != Some(owner) {
+            return false;
+        }
+        entry.compact_circuit_keepalive = supported;
+        true
+    }
+
+    /// Whether this live connection supports compact circuit keepalives.
+    pub fn supports_compact_circuit_keepalive(&self, peer: &NodeIdBytes) -> bool {
+        self.senders
+            .get(peer)
+            .is_some_and(|entry| entry.compact_circuit_keepalive && !entry.tx.is_closed())
     }
 
     /// Whether this live session's authenticated peer can honor a reduced feed.

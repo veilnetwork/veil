@@ -2450,10 +2450,41 @@ impl NodeServices {
         self.open_stream_circuit(&[r], reg_kp, last_epoch)
     }
 
-    /// Send one FORWARD data cell over a pinned [`DataCircuit`]: `wrap_payload`
-    /// (fixed 384 B) → XOR every hop layer → `CircuitData` to the first hop. No
-    /// per-cell ECDH, no per-cell signature. `payload` ≤ `MAX_CIRCUIT_INNER`
-    /// (382 B). ADDITIVE helper.
+    /// Renew a published receive circuit. Only the direct terminus may accept
+    /// a compact proof. Multihop paths and older peers use the existing cell.
+    pub fn keep_published_receive_circuit_alive(&self, circ: &DataCircuit) {
+        use veil_anonymity::circuit_data::CIRCUIT_HEARTBEAT_MAGIC;
+        use veil_anonymity::circuit_wire::CircuitKeepalivePayload;
+        use veil_proto::family::RelayChainMsg;
+
+        if let [key] = circ.keys.as_slice() {
+            let registry = rlock!(self.session_tx_registry);
+            if registry.live_registration(&circ.first_hop) != Some(circ.first_hop_registration) {
+                return;
+            }
+            if registry.supports_compact_circuit_keepalive(&circ.first_hop) {
+                let Some(seq) = circ.alloc_seq() else {
+                    return;
+                };
+                let body = CircuitKeepalivePayload::encode(circ.origin_circuit_id, seq, key);
+                if super::sending::enqueue_relay_chain_frame(
+                    &registry,
+                    &circ.first_hop,
+                    RelayChainMsg::CircuitKeepalive,
+                    &body,
+                    veil_proto::priority::INTERACTIVE,
+                )
+                .is_ok()
+                {
+                    circ.note_local_handoff();
+                }
+                return;
+            }
+        }
+        let _ = self.send_circuit_cell(circ, CIRCUIT_HEARTBEAT_MAGIC);
+    }
+
+    /// Send an ordinary fixed-size forward circuit cell.
     pub fn send_circuit_cell(
         &self,
         circ: &DataCircuit,

@@ -232,6 +232,9 @@ impl FrameDispatcher {
             RelayChainMsg::CircuitData | RelayChainMsg::CircuitDatagram => {
                 return self.handle_circuit_data(body, node_id, msg, carrier);
             }
+            RelayChainMsg::CircuitKeepalive => {
+                return self.handle_circuit_keepalive(body, node_id);
+            }
             RelayChainMsg::CircuitTeardown => return self.handle_circuit_teardown(body, node_id),
             RelayChainMsg::CircuitBuilt => return self.handle_circuit_built(body, node_id),
         }
@@ -1669,6 +1672,25 @@ impl FrameDispatcher {
         DispatchResult::NoResponse
     }
 
+    fn handle_circuit_keepalive(&self, body: &[u8], node_id: NodeId) -> DispatchResult {
+        use veil_anonymity::circuit_wire::CircuitKeepalivePayload;
+        if let (Some(table), Some(keepalive)) =
+            (&self.circuit_table, CircuitKeepalivePayload::decode(body))
+            && let Some(state) = table.lookup_forward(node_id.as_bytes(), keepalive.circuit_id)
+            && state.next_link.is_none()
+            && state.registered_cookie().is_some()
+            && keepalive.verify(&state.circuit_key)
+            && state
+                .replay_fwd
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .accept(keepalive.seq)
+        {
+            state.touch(circuit_now_unix());
+        }
+        DispatchResult::NoResponse
+    }
+
     /// `RelayChainMsg::CircuitTeardown`: drop the matched circuit state and
     /// propagate the teardown to the OTHER neighbour so the whole path is freed.
     fn handle_circuit_teardown(&self, body: &[u8], node_id: NodeId) -> DispatchResult {
@@ -3070,6 +3092,15 @@ mod tests {
 
     #[test]
     fn receiver_heartbeat_keeps_its_registered_circuit_reachable_past_ttl() {
+        assert_receiver_heartbeat_keeps_circuit(false);
+    }
+
+    #[test]
+    fn compact_receiver_heartbeat_renews_only_the_owners_circuit_and_rejects_replay() {
+        assert_receiver_heartbeat_keeps_circuit(true);
+    }
+
+    fn assert_receiver_heartbeat_keeps_circuit(compact: bool) {
         use base64::{Engine as _, engine::general_purpose::STANDARD};
         use veil_anonymity::circuit_data::{
             CIRCUIT_HEARTBEAT_MAGIC, CircuitCellBytes, Direction, apply_layer, wrap_payload,
@@ -3124,22 +3155,33 @@ mod tests {
             .register(&registration, state.clone(), old)
             .unwrap();
 
-        // The endpoint's existing forward heartbeat reaches the real handler.
-        // It renews circuit activity without rebuilding or re-registering.
-        let mut ciphertext = wrap_payload(CIRCUIT_HEARTBEAT_MAGIC, state.cell_bytes).unwrap();
-        apply_layer(&state.circuit_key, Direction::Forward, 1, &mut ciphertext);
-        let body = CircuitDataPayload {
-            circuit_id: 77,
-            seq: 1,
-            ciphertext,
-        }
-        .encode(state.cell_bytes)
-        .unwrap();
-        let mut header = FrameHeader::new(
-            FrameFamily::RelayChain as u8,
-            RelayChainMsg::CircuitData as u16,
-        );
+        let (kind, body) = if compact {
+            use veil_anonymity::circuit_wire::CircuitKeepalivePayload;
+            (
+                RelayChainMsg::CircuitKeepalive,
+                CircuitKeepalivePayload::encode(77, 1, &state.circuit_key).to_vec(),
+            )
+        } else {
+            let mut ciphertext = wrap_payload(CIRCUIT_HEARTBEAT_MAGIC, state.cell_bytes).unwrap();
+            apply_layer(&state.circuit_key, Direction::Forward, 1, &mut ciphertext);
+            let body = CircuitDataPayload {
+                circuit_id: 77,
+                seq: 1,
+                ciphertext,
+            }
+            .encode(state.cell_bytes)
+            .unwrap();
+            (RelayChainMsg::CircuitData, body)
+        };
+        let mut header = FrameHeader::new(FrameFamily::RelayChain as u8, kind as u16);
         header.body_len = body.len() as u32;
+        if compact {
+            let mut forged = body.clone();
+            forged[8] ^= 1;
+            d.dispatch_relay_chain(&header, &forged, NodeId::from(prev));
+            d.dispatch_relay_chain(&header, &body, NodeId::from([0x33; 32]));
+            assert_eq!(*state.last_seen_unix.lock().unwrap(), old);
+        }
         d.dispatch_relay_chain(&header, &body, NodeId::from(prev));
         assert_eq!(table.gc(now), 0, "the owning circuit is still live");
         assert_eq!(registry.gc(now), 0, "its receive binding must also survive");
