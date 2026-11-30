@@ -70,6 +70,14 @@ impl FrameDispatcher {
         self.role != NodeRole::Leaf || self.dht_service
     }
 
+    fn route_gossip_audience(&self) -> RouteUpdateAudience {
+        if self.serves_route_discovery() {
+            RouteUpdateAudience::FullFeedAndRequesters
+        } else {
+            RouteUpdateAudience::Requesters
+        }
+    }
+
     pub fn dispatch_routing(
         &self,
         _header: &FrameHeader,
@@ -409,8 +417,8 @@ impl FrameDispatcher {
             p.hop_count,
             Vec::new(),
         );
-        // Consumer leaves keep learned routes locally. They still advertise
-        // changes in the reachability of their own neighbors.
+        // Consumer leaves keep learned routes locally. Requesters can still
+        // receive changes in the reachability of a directly attached peer.
         if (self.serves_route_discovery() || p.origin_node_id == p.via_node_id)
             && p.ttl > 0
             && p.hop_count < self.max_gossip_hops
@@ -428,7 +436,7 @@ impl FrameDispatcher {
             rlock!(reg).send_route_gossip_except(
                 &p.origin_node_id,
                 &[*peer_id.as_bytes(), p.origin_node_id],
-                RouteUpdateAudience::FullFeedAndRequesters,
+                self.route_gossip_audience(),
                 RouteUpdateKind::Announcement,
                 veil_proto::header::priority::BACKGROUND,
                 veil_bufpool::pooled_shared_from_vec(frame),
@@ -521,18 +529,10 @@ impl FrameDispatcher {
             let still_direct =
                 p.origin_node_id != p.via_node_id && targets.has_session(&p.origin_node_id);
             if !still_direct && let Some(frame) = self.build_withdraw_forward(&p) {
-                let audience = if self.serves_route_discovery()
-                    || p.origin_node_id == p.via_node_id
-                    || withdrew_announcement
-                {
-                    RouteUpdateAudience::FullFeedAndRequesters
-                } else {
-                    RouteUpdateAudience::Requesters
-                };
                 targets.send_route_gossip_except(
                     &p.origin_node_id,
                     &[*peer_id.as_bytes(), p.origin_node_id],
-                    audience,
+                    self.route_gossip_audience(),
                     RouteUpdateKind::Withdrawal,
                     veil_proto::header::priority::BACKGROUND,
                     veil_bufpool::pooled_shared_from_vec(frame),
@@ -1492,7 +1492,7 @@ impl FrameDispatcher {
 
         let now_ts = veil_util::unix_secs_now_u32();
 
-        // 1. Tell all OTHER peers about new_peer.
+        // 1. Announce the new route to its interested neighbors.
         {
             let seq = self.announce_seq.fetch_add(1, Ordering::Relaxed);
             let mut p = RouteAnnouncePayload {
@@ -1510,7 +1510,7 @@ impl FrameDispatcher {
             rlock!(reg_arc).send_route_gossip_except(
                 &new_peer,
                 &[new_peer],
-                RouteUpdateAudience::FullFeedAndRequesters,
+                self.route_gossip_audience(),
                 RouteUpdateKind::Announcement,
                 veil_proto::header::priority::BACKGROUND,
                 veil_bufpool::pooled_shared_from_vec(frame),
@@ -1573,6 +1573,12 @@ impl FrameDispatcher {
         key: &ed25519_dalek::SigningKey,
         timestamp: u32,
     ) {
+        // A non-serving leaf can still answer a directed lookup. Advertising
+        // unsolicited paths through it also attracts traffic between relays
+        // that could route independently.
+        if !self.serves_route_discovery() {
+            return;
+        }
         let existing_peers = {
             let registry = rlock!(registry);
             if !registry.receives_route_gossip(&target) {
@@ -1582,13 +1588,8 @@ impl FrameDispatcher {
         };
         // A path learned through the recipient would make the recipient
         // consider us as a backup route through itself.
-        let indirect = if self.serves_route_discovery() {
-            rlock!(self.route_cache).routes_for_gossip(|next_hop| {
-                *next_hop != target && existing_peers.contains(next_hop)
-            })
-        } else {
-            Vec::new()
-        };
+        let indirect = rlock!(self.route_cache)
+            .routes_for_gossip(|next_hop| *next_hop != target && existing_peers.contains(next_hop));
         let routes = existing_peers.iter().copied().map(|peer| (peer, 1)).chain(
             indirect
                 .into_iter()
@@ -1774,7 +1775,7 @@ impl FrameDispatcher {
         }
     }
 
-    /// Broadcast `ROUTE_WITHDRAW(origin=closed_peer, via=self)` to all remaining peers.
+    /// Withdraw `closed_peer` from the audience that learns routes through us.
     ///
     /// Called immediately before a session is unregistered from `SessionTxRegistry`.
     ///
@@ -1852,7 +1853,7 @@ impl FrameDispatcher {
         rlock!(reg_arc).send_route_gossip_except(
             &closed_peer,
             &[closed_peer],
-            RouteUpdateAudience::FullFeedAndRequesters,
+            self.route_gossip_audience(),
             RouteUpdateKind::Withdrawal,
             veil_proto::header::priority::BACKGROUND,
             veil_bufpool::pooled_shared_from_vec(frame),
@@ -1900,7 +1901,7 @@ impl FrameDispatcher {
         }
     }
 
-    /// Re-announce every currently-connected peer to all other peers.
+    /// Re-announce each currently connected peer to its route audience.
     ///
     /// Called periodically (~30 s) so that `RouteCache` entries on remote nodes
     /// are refreshed before they expire (TTL = 120 s). Each connected peer is
@@ -1933,7 +1934,7 @@ impl FrameDispatcher {
             rlock!(reg_arc).send_route_gossip_except(
                 peer,
                 &[*peer],
-                RouteUpdateAudience::FullFeedAndRequesters,
+                self.route_gossip_audience(),
                 RouteUpdateKind::Announcement,
                 veil_proto::header::priority::BACKGROUND,
                 veil_bufpool::pooled_shared_from_vec(frame),
@@ -3601,11 +3602,62 @@ mod route_snapshot_tests {
         };
         assert_eq!(snapshot(&dispatcher), [(alternate, 1), (has_alternate, 5)]);
         dispatcher.dht_service = false;
-        assert_eq!(snapshot(&dispatcher), [(alternate, 1)]);
+        assert!(snapshot(&dispatcher).is_empty());
         assert_eq!(
             rlock!(dispatcher.route_cache).lookup(&has_alternate),
             Some(recipient)
         );
+    }
+
+    #[test]
+    fn non_serving_leaf_updates_only_peers_using_a_neighbor_route() {
+        let mut leaf = make_test_dispatcher(NodeRole::Leaf);
+        leaf.dht_service = false;
+        Arc::get_mut(&mut leaf.crypto).unwrap().local_signing_key =
+            Some(Arc::new(SigningKey::from_bytes(&[0x57; 32])));
+        let requester = [0x61; 32];
+        let other = [0x62; 32];
+        let target = [0x63; 32];
+        let mut registry = veil_session::SessionTxRegistry::new();
+        let mut requested_frames = registry.register(requester);
+        let mut unrelated_frames = registry.register(other);
+        let mut target_frames = registry.register(target);
+        registry.note_route_request(&requester, target, true);
+        leaf.session_tx_registry = Some(Arc::new(std::sync::RwLock::new(registry)));
+
+        leaf.on_session_opened(target, None, None, &[]);
+        leaf.refresh_all_routes();
+        leaf.on_session_closed(target.into(), true);
+
+        let (mut announcements, mut withdrawals) = (0, 0);
+        while let Ok((_, frame)) = requested_frames.try_recv() {
+            let header = decode_header(&frame[..HEADER_SIZE]).unwrap();
+            if header.family != FrameFamily::Routing as u8 {
+                continue;
+            }
+            match RoutingMsg::try_from(header.msg_type).unwrap() {
+                RoutingMsg::RouteAnnounce => {
+                    let announce = RouteAnnouncePayload::decode(&frame[HEADER_SIZE..]).unwrap();
+                    assert_eq!(announce.origin_node_id, target);
+                    announcements += 1;
+                }
+                RoutingMsg::RouteWithdraw => {
+                    let withdraw = RouteWithdrawPayload::decode(&frame[HEADER_SIZE..]).unwrap();
+                    assert_eq!(withdraw.origin_node_id, target);
+                    withdrawals += 1;
+                }
+                unexpected => panic!("unexpected route frame: {unexpected:?}"),
+            }
+        }
+        assert_eq!((announcements, withdrawals), (2, 1));
+        for frames in [&mut unrelated_frames, &mut target_frames] {
+            while let Ok((_, frame)) = frames.try_recv() {
+                assert_ne!(
+                    decode_header(&frame[..HEADER_SIZE]).unwrap().family,
+                    FrameFamily::Routing as u8,
+                );
+            }
+        }
     }
 
     #[test]
@@ -3996,6 +4048,9 @@ mod route_withdrawal_tests {
         leaf.session_tx_registry = Some(Arc::clone(&registry));
 
         for (origin, hop_count) in [(destination, 1), (neighbor, 0)] {
+            if origin == neighbor {
+                rlock!(registry).note_route_request(&requester, origin, true);
+            }
             let mut announce = RouteAnnouncePayload {
                 origin_node_id: origin,
                 via_node_id: neighbor,
@@ -4011,7 +4066,7 @@ mod route_withdrawal_tests {
                 DispatchResult::NoResponse
             ));
             assert_eq!(rlock!(leaf.route_cache).lookup(&origin), Some(neighbor));
-            assert_eq!(other_frames.try_recv().is_ok(), origin == neighbor);
+            assert!(other_frames.try_recv().is_err());
             assert_eq!(requester_frames.try_recv().is_ok(), origin == neighbor);
 
             if origin == destination {
@@ -4039,7 +4094,7 @@ mod route_withdrawal_tests {
                 DispatchResult::NoResponse
             ));
             assert_eq!(rlock!(leaf.route_cache).lookup(&origin), None);
-            assert_eq!(other_frames.try_recv().is_ok(), origin == neighbor);
+            assert!(other_frames.try_recv().is_err());
             let (_, frame) = requester_frames.try_recv().expect("known route withdrawn");
             assert_eq!(
                 RouteWithdrawPayload::decode(&frame[veil_proto::header::HEADER_SIZE..])
