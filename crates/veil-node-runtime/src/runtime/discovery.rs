@@ -25,7 +25,7 @@
 
 use futures::{StreamExt, stream::FuturesUnordered};
 use std::sync::Arc;
-use veil_util::lock;
+use veil_util::{lock, rlock};
 
 use crate::types::{PeerConfigEntry, PeerId};
 
@@ -71,6 +71,39 @@ pub(super) fn mobile_fallback_peer_target(config: &veil_cfg::Config) -> Option<u
         && !config.global.bootstrap
         && config.global.meeting_policy == veil_cfg::MeetingPolicy::Fallback)
         .then_some(config.global.meeting_min_peers as usize)
+}
+
+/// Three relays with authenticated support for a reduced feed and current
+/// receive registrations suffice for automatic discovery at its default
+/// target. A legacy peer or a replaced registration cannot fill these slots.
+pub(crate) fn mobile_fallback_target_met(
+    registry: &veil_session::SessionTxRegistry,
+    registered: &std::collections::HashMap<[u8; 32], u64>,
+    target: usize,
+) -> bool {
+    registry.has_at_least_live_peers(target)
+        || target == veil_cfg::GlobalConfig::default_meeting_min_peers() as usize
+            && registered
+                .iter()
+                .filter(|(relay, registration)| {
+                    registry.live_registration(relay) == Some(**registration)
+                        && registry.supports_reduced_route_gossip(relay)
+                })
+                .take(super::service_tasks::MIN_MOBILE_RECIPIENT_RELAYS)
+                .count()
+                == super::service_tasks::MIN_MOBILE_RECIPIENT_RELAYS
+}
+
+impl super::NodeServices {
+    pub(super) fn mobile_fallback_is_satisfied(&self, target: Option<usize>) -> bool {
+        target.is_some_and(|target| {
+            mobile_fallback_target_met(
+                &rlock!(self.session_tx_registry),
+                &self.anonymity.recipient_registrations.borrow(),
+                target,
+            )
+        })
+    }
 }
 
 /// How long until the next remembered-peers pass.
@@ -243,7 +276,9 @@ impl NodeRuntime {
                 // check would always read "nobody" and `fallback` would mean
                 // nothing at all.
                 let live_peers = lock!(live_sessions).len();
-                if !policy.permits_looking(live_peers, want_peers, announce_self) {
+                if !policy.permits_looking(live_peers, want_peers, announce_self)
+                    || access.mobile_fallback_is_satisfied(peer_target)
+                {
                     // NEXT pass, not never. A node that has peers now may have
                     // none in fifteen minutes, and that is exactly the case
                     // `fallback` exists for.
@@ -491,7 +526,9 @@ impl NodeRuntime {
                 // Per pass, not at spawn: at spawn there are no sessions yet,
                 // so `fallback` would read "nobody" every time and mean nothing.
                 let live_peers = lock!(live_sessions).len();
-                if !policy.permits_looking(live_peers, want_peers, announce_self) {
+                if !policy.permits_looking(live_peers, want_peers, announce_self)
+                    || access.mobile_fallback_is_satisfied(peer_target)
+                {
                     logger.debug(
                         "nostr.not_needed",
                         format!(
@@ -821,7 +858,9 @@ impl NodeRuntime {
                 // `announce_self: false` — remembering costs nothing to anyone
                 // else and offers nothing, so the fallback policy asks only
                 // whether this node still needs peers.
-                if !policy.permits_looking(live_peers, want_peers, false) {
+                if !policy.permits_looking(live_peers, want_peers, false)
+                    || access.mobile_fallback_is_satisfied(peer_target)
+                {
                     failing_passes = 0;
                     continue;
                 }
@@ -1147,8 +1186,49 @@ impl NodeRuntime {
 mod tests {
     use super::{
         MAX_RENDEZVOUS_ATTEMPTS, MAX_RENDEZVOUS_PEERS, RENDEZVOUS_INTERVAL,
-        dial_remembered_concurrently, next_failing_passes, remembered_retry_after,
+        dial_remembered_concurrently, mobile_fallback_target_met, next_failing_passes,
+        remembered_retry_after,
     };
+
+    #[test]
+    fn default_fallback_stops_after_three_current_reduced_feed_receive_registrations() {
+        let mut registry = veil_session::SessionTxRegistry::new();
+        let relays = [[1; 32], [2; 32], [3; 32]];
+        let owner = [4; 32];
+        let _first = registry.register_owned(relays[0], owner);
+        let _second = registry.register_owned(relays[1], owner);
+        let third = registry.register_owned(relays[2], owner);
+        let _extra = registry.register([5; 32]);
+        let target = veil_cfg::GlobalConfig::default_meeting_min_peers() as usize;
+        let mut published: std::collections::HashMap<_, _> = relays
+            .into_iter()
+            .map(|relay| (relay, registry.live_registration(&relay).unwrap()))
+            .collect();
+
+        for relay in &relays[..2] {
+            assert!(registry.set_route_gossip_owned(relay, &owner, false, true));
+        }
+        // Asking for a reduced feed does not advertise the ability to offer one.
+        assert!(registry.set_route_gossip_owned(&relays[2], &owner, true, false));
+        assert!(!mobile_fallback_target_met(&registry, &published, target));
+        assert!(registry.set_route_gossip_owned(&relays[2], &owner, false, true));
+        assert!(mobile_fallback_target_met(&registry, &published, target));
+        assert!(!mobile_fallback_target_met(
+            &registry,
+            &published,
+            target + 1
+        ));
+
+        drop(third);
+        assert!(!mobile_fallback_target_met(&registry, &published, target));
+        let new_owner = [6; 32];
+        let _replacement = registry.register_owned(relays[2], new_owner);
+        assert!(!registry.set_route_gossip_owned(&relays[2], &owner, false, true));
+        assert!(registry.set_route_gossip_owned(&relays[2], &new_owner, false, true));
+        assert!(!mobile_fallback_target_met(&registry, &published, target));
+        published.insert(relays[2], registry.live_registration(&relays[2]).unwrap());
+        assert!(mobile_fallback_target_met(&registry, &published, target));
+    }
 
     #[tokio::test]
     async fn a_reachable_remembered_relay_does_not_wait_for_stale_udp_addresses() {

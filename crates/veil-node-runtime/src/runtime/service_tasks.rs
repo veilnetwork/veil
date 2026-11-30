@@ -960,7 +960,12 @@ fn rendezvous_registration_targets(
         .filter_map(|relay| registry.live_registration(&relay).map(|id| (relay, id)))
         .collect();
     if keep_working {
-        targets.sort_by_key(|(relay, _)| !previous.contains_key(relay));
+        targets.sort_by_key(|(relay, _)| {
+            (
+                !previous.contains_key(relay),
+                !registry.supports_reduced_route_gossip(relay),
+            )
+        });
     }
     targets
 }
@@ -2142,9 +2147,7 @@ pub(crate) async fn dial_and_learn(
     shutdown_tx: &tokio::sync::watch::Sender<bool>,
     peer_target: Option<usize>,
 ) -> std::result::Result<Option<String>, String> {
-    if peer_target
-        .is_some_and(|target| rlock!(access.session_tx_registry).has_at_least_live_peers(target))
-    {
+    if access.mobile_fallback_is_satisfied(peer_target) {
         return Ok(None);
     }
     // CHOSEN AND CLAIMED UNDER ONE LOCK. Reading the table to pick a free slot

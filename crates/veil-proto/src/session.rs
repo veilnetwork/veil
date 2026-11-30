@@ -422,6 +422,9 @@ pub mod cap_extra_flags2 {
     /// churn-triggered peer samples about other nodes. Directed discovery
     /// and the neighbor's own reachability announcements remain available.
     pub const REDUCE_ROUTE_GOSSIP: u8 = 1 << 5;
+    /// This peer can honor an authenticated leaf's `REDUCE_ROUTE_GOSSIP`
+    /// preference. This advertises support, independent of its own preference.
+    pub const SUPPORTS_REDUCED_ROUTE_GOSSIP: u8 = 1 << 6;
 }
 
 #[cfg(test)]
@@ -668,6 +671,10 @@ impl CapabilitiesPayload {
     /// Whether the authenticated peer asks to receive less routing gossip.
     pub fn requests_reduced_route_gossip(&self) -> bool {
         self.extra_flags2 & cap_extra_flags2::REDUCE_ROUTE_GOSSIP != 0
+    }
+
+    pub fn supports_reduced_route_gossip(&self) -> bool {
+        self.extra_flags2 & cap_extra_flags2::SUPPORTS_REDUCED_ROUTE_GOSSIP != 0
     }
 
     /// Realtime DATAGRAM negotiation succeeds only when both peers advertise
@@ -2448,6 +2455,22 @@ mod tests {
             !CapabilitiesPayload::decode(&wire[..3])
                 .unwrap()
                 .requests_reduced_route_gossip()
+        );
+
+        assert!(
+            !CapabilitiesPayload::decode(&wire)
+                .unwrap()
+                .supports_reduced_route_gossip()
+        );
+        caps.extra_flags2 = cap_extra_flags2::SUPPORTS_REDUCED_ROUTE_GOSSIP;
+        let wire = caps.encode();
+        let decoded = CapabilitiesPayload::decode(&wire).unwrap();
+        assert!(decoded.supports_reduced_route_gossip());
+        assert!(!decoded.requests_reduced_route_gossip());
+        assert!(
+            !CapabilitiesPayload::decode(&wire[..3])
+                .unwrap()
+                .supports_reduced_route_gossip()
         );
     }
 

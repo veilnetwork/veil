@@ -3665,7 +3665,7 @@ mod route_snapshot_tests {
         let mut mobile_frames = registry.register_owned(mobile, mobile_owner);
         let mut legacy_frames = registry.register(legacy);
         let other_frames = registry.register(other);
-        assert!(registry.set_reduced_route_gossip_owned(&mobile, &mobile_owner, true));
+        assert!(registry.set_route_gossip_owned(&mobile, &mobile_owner, true, false));
         core.session_tx_registry = Some(Arc::new(std::sync::RwLock::new(registry)));
         wlock!(core.route_cache).insert([0x65; 32], legacy, 100, 2);
 
@@ -3765,8 +3765,8 @@ mod route_snapshot_tests {
         let mut registry = veil_session::SessionTxRegistry::new();
         let mut caller_frames = registry.register_owned(caller.local_node_id, [1; 32]);
         let mut callee_frames = registry.register_owned(callee.local_node_id, [2; 32]);
-        assert!(registry.set_reduced_route_gossip_owned(&caller.local_node_id, &[1; 32], true));
-        assert!(registry.set_reduced_route_gossip_owned(&callee.local_node_id, &[2; 32], true));
+        assert!(registry.set_route_gossip_owned(&caller.local_node_id, &[1; 32], true, false));
+        assert!(registry.set_route_gossip_owned(&callee.local_node_id, &[2; 32], true, false));
         core.session_tx_registry = Some(Arc::new(std::sync::RwLock::new(registry)));
         core.on_session_opened(caller.local_node_id, None, None, &[]);
         core.on_session_opened(callee.local_node_id, None, None, &[]);

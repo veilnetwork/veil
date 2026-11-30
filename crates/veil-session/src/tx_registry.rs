@@ -188,6 +188,7 @@ struct SessionTxEntry {
     owner: Option<SessionTxOwner>,
     direct_app_chunks: bool,
     reduced_route_gossip: bool,
+    supports_reduced_route_gossip: bool,
     requested_routes: Mutex<RouteInterests>,
     /// Local registration witness, including replacements under the same peer.
     registration: u64,
@@ -385,6 +386,7 @@ impl SessionTxRegistry {
                 owner: None,
                 direct_app_chunks: false,
                 reduced_route_gossip: false,
+                supports_reduced_route_gossip: false,
                 requested_routes: Mutex::default(),
                 registration: self.latest_registration,
                 recent_neighbor_offers: Mutex::default(),
@@ -414,6 +416,7 @@ impl SessionTxRegistry {
                 owner: Some(owner),
                 direct_app_chunks: false,
                 reduced_route_gossip: false,
+                supports_reduced_route_gossip: false,
                 requested_routes: Mutex::default(),
                 registration: self.latest_registration,
                 recent_neighbor_offers: Mutex::default(),
@@ -450,6 +453,7 @@ impl SessionTxRegistry {
                 owner: None,
                 direct_app_chunks: false,
                 reduced_route_gossip: false,
+                supports_reduced_route_gossip: false,
                 requested_routes: Mutex::default(),
                 registration: self.latest_registration,
                 recent_neighbor_offers: Mutex::default(),
@@ -557,6 +561,7 @@ impl SessionTxRegistry {
                 owner: Some(owner),
                 direct_app_chunks: false,
                 reduced_route_gossip: false,
+                supports_reduced_route_gossip: false,
                 requested_routes: Mutex::default(),
                 registration: self.latest_registration,
                 recent_neighbor_offers: Mutex::default(),
@@ -621,12 +626,13 @@ impl SessionTxRegistry {
         true
     }
 
-    /// Bind the authenticated preference to this exact connection lifetime.
-    pub fn set_reduced_route_gossip_owned(
+    /// Bind the authenticated preference and support to this connection.
+    pub fn set_route_gossip_owned(
         &mut self,
         peer: &NodeIdBytes,
         owner: &SessionTxOwner,
         reduced: bool,
+        supported: bool,
     ) -> bool {
         let Some(entry) = self.senders.get_mut(peer) else {
             return false;
@@ -635,7 +641,15 @@ impl SessionTxRegistry {
             return false;
         }
         entry.reduced_route_gossip = reduced;
+        entry.supports_reduced_route_gossip = supported;
         true
+    }
+
+    /// Whether this live session's authenticated peer can honor a reduced feed.
+    pub fn supports_reduced_route_gossip(&self, peer: &NodeIdBytes) -> bool {
+        self.senders
+            .get(peer)
+            .is_some_and(|entry| entry.supports_reduced_route_gossip && !entry.tx.is_closed())
     }
 
     /// Whether a live peer receives unsolicited routes about other nodes.
@@ -1429,7 +1443,7 @@ mod tests {
         let unrelated = [6; 32];
         let mut registry = SessionTxRegistry::with_capacity(1);
         let mut receiver = registry.register_owned(peer, owner);
-        assert!(registry.set_reduced_route_gossip_owned(&peer, &owner, true));
+        assert!(registry.set_route_gossip_owned(&peer, &owner, true, false));
         let send_update = |target, kind| {
             registry.send_route_gossip_except(
                 &target,
@@ -1477,7 +1491,7 @@ mod tests {
         let owner = [0xb2; 32];
         let mut registry = SessionTxRegistry::with_capacity(1);
         let mut receiver = registry.register_owned(peer, owner);
-        assert!(registry.set_reduced_route_gossip_owned(&peer, &owner, true));
+        assert!(registry.set_route_gossip_owned(&peer, &owner, true, false));
 
         let target = |index: usize| {
             let mut target = [0xa1; 32];

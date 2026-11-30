@@ -15,6 +15,7 @@ mod anonymity_state;
 mod bootstrap;
 mod dht_republish;
 mod discovery;
+pub(crate) use discovery::mobile_fallback_target_met;
 mod ephemeral_rotator;
 mod handoff_runtime;
 mod identity_loaders;
@@ -305,7 +306,7 @@ pub struct NodeServices {
 
 #[derive(Clone)]
 pub struct SessionRuntimeContext {
-    // Set for optional discovery dials, never for their later reconnects.
+    // Set for optional discovery dials and their reconnects.
     discovery_peer_target: Option<usize>,
     /// cleanup: identity-domain bundle cloned (Arc) from
     /// NodeServices at context build. Pre-cleanup SessionRuntimeContext

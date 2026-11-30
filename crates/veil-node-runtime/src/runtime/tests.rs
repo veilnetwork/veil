@@ -2144,6 +2144,105 @@ async fn fallback_dial_rechecks_target_at_admission_and_can_refill_it() {
 }
 
 #[tokio::test(flavor = "current_thread")]
+async fn fallback_admission_honors_reduced_feed_registrations_and_recovers_after_loss() {
+    let identity = resumption_leaf_identity();
+    let mut config = runtime_config_with_listen();
+    config.peers.clear();
+    config.listen.clear();
+    config.global.builtin_seed_policy = veil_cfg::BuiltinSeedPolicy::Never;
+    config.global.meeting_points = veil_cfg::MeetingPoints::Only(Vec::new());
+    config.pex.enabled = false;
+    config.identity.as_mut().unwrap().lazy_mining = false;
+    let path = save_test_config("fallback-reduced-feed-admission", config).unwrap();
+    let mut runtime = NodeRuntime::start(&path, true).await.unwrap();
+    let access = runtime.access();
+    let (shutdown, _) = tokio::sync::watch::channel(false);
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let transport = format!("tcp://{}", listener.local_addr().unwrap());
+    let target = veil_cfg::GlobalConfig::default_meeting_min_peers() as usize;
+    let dial = || {
+        service_tasks::dial_and_learn(&access, &access.state, &transport, &shutdown, Some(target))
+    };
+    let handshake = |mut stream: TcpStream| async move {
+        perform_ovl1_handshake(
+            &mut stream,
+            identity,
+            veil_cfg::NodeRole::Core,
+            veil_cfg::DiscoveryMode::Public,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            &[],
+            false,
+            true,
+            None,
+            None,
+            None,
+        )
+        .await
+        .unwrap();
+        stream
+    };
+
+    let (discarded, (mut held_receivers, _refused)) = timeout(Duration::from_secs(5), async {
+        tokio::join!(dial(), async {
+            let (stream, _) = listener.accept().await.unwrap();
+            // Three registrations become current while a spare is still in
+            // its handshake. A check before dialing alone would miss this.
+            let (receivers, registrations) = {
+                let mut registry = wlock!(access.session_tx_registry);
+                let mut receivers = Vec::new();
+                let mut registrations = std::collections::HashMap::new();
+                for slot in 1..=3 {
+                    let peer = [slot; 32];
+                    let owner = [slot + 3; 32];
+                    receivers.push(registry.register_owned(peer, owner));
+                    assert!(registry.set_route_gossip_owned(&peer, &owner, false, true));
+                    registrations.insert(peer, registry.live_registration(&peer).unwrap());
+                }
+                (receivers, registrations)
+            };
+            access
+                .anonymity
+                .recipient_registrations
+                .send_replace(registrations);
+            (receivers, handshake(stream).await)
+        })
+    })
+    .await
+    .unwrap();
+    assert!(matches!(discarded, Ok(None)), "{discarded:?}");
+    assert!(runtime.sessions().is_empty());
+    assert!(matches!(
+        timeout(Duration::from_secs(1), dial()).await.unwrap(),
+        Ok(None)
+    ));
+
+    drop(held_receivers.pop());
+    let (refilled, _connected) = timeout(Duration::from_secs(5), async {
+        tokio::join!(dial(), async {
+            let (stream, _) = listener.accept().await.unwrap();
+            handshake(stream).await
+        })
+    })
+    .await
+    .unwrap();
+    assert!(matches!(refilled, Ok(Some(_))), "{refilled:?}");
+    assert_eq!(runtime.sessions().len(), 1);
+    assert!(
+        rlock!(access.session_tx_registry)
+            .supports_reduced_route_gossip(identity.node_id.as_bytes())
+    );
+    shutdown.send_replace(true);
+    runtime.stop().await.unwrap();
+    let _ = fs::remove_file(path);
+}
+
+#[tokio::test(flavor = "current_thread")]
 async fn exchanged_peer_waits_for_a_fallback_slot_before_connecting() {
     let mut config = runtime_config_with_listen();
     config.peers.clear();

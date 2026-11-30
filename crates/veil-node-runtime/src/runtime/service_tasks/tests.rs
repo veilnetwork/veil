@@ -3140,6 +3140,39 @@ fn reply_path_picker_prefers_a_relay_whose_directory_entry_is_held() {
 }
 
 #[test]
+fn mobile_recipient_prefers_reduced_feed_when_filling_slots() {
+    let mut registry = veil_session::SessionTxRegistry::new();
+    let legacy = [1; 32];
+    let reduced = [2; 32];
+    let owner = [3; 32];
+    let _legacy_session = registry.register(legacy);
+    let _reduced_session = registry.register_owned(reduced, owner);
+    assert!(registry.set_route_gossip_owned(&reduced, &owner, false, true));
+    let legacy_registration = registry.live_registration(&legacy).unwrap();
+    let reduced_registration = registry.live_registration(&reduced).unwrap();
+
+    assert_eq!(
+        rendezvous_registration_targets(vec![legacy, reduced], &registry, &HashMap::new(), true),
+        vec![
+            (reduced, reduced_registration),
+            (legacy, legacy_registration)
+        ]
+    );
+    assert_eq!(
+        rendezvous_registration_targets(
+            vec![legacy, reduced],
+            &registry,
+            &HashMap::from([(legacy, legacy_registration)]),
+            true,
+        ),
+        vec![
+            (legacy, legacy_registration),
+            (reduced, reduced_registration)
+        ]
+    );
+}
+
+#[test]
 fn mobile_recipient_keeps_working_relays_and_repairs_changed_sessions() {
     use crate::types::{LinkId, NodeId, SessionInfo, SessionSource, SessionState};
     use veil_anonymity::rendezvous::{decode_rendezvous_ad, rendezvous_ad_dht_key_at};

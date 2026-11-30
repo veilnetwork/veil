@@ -4089,7 +4089,7 @@ impl GlobalConfig {
     }
 
     /// Five. See [`Self::meeting_min_peers`] for why not one.
-    const fn default_meeting_min_peers() -> u32 {
+    pub const fn default_meeting_min_peers() -> u32 {
         5
     }
 

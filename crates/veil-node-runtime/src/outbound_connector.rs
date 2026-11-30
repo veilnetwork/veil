@@ -30,7 +30,9 @@ use veil_proto::{
 };
 use veil_session::manager::RemoteRole;
 
-use crate::runtime::{AttachedDebugSession, MIN_MOBILE_RECIPIENT_RELAYS, NodeServices};
+use crate::runtime::{
+    AttachedDebugSession, MIN_MOBILE_RECIPIENT_RELAYS, NodeServices, mobile_fallback_target_met,
+};
 use crate::{
     NodeError,
     types::{PeerConfigEntry, PeerSource},
@@ -612,11 +614,19 @@ pub(crate) fn spawn_outbound_peers_with_sessions(
                     // Subscribe before checking the live set. A slot can open
                     // between that check and the task going to sleep.
                     let mut changes = access.event_bus.subscribe();
-                    if rlock!(access.session_tx_registry).has_at_least_live_peers(target) {
+                    let mut relays = access.anonymity.recipient_registrations.subscribe();
+                    if mobile_fallback_target_met(
+                        &rlock!(access.session_tx_registry),
+                        &relays.borrow(),
+                        target,
+                    ) {
                         tokio::select! {
                             _ = shutdown_rx.changed() => break,
                             _ = forced.as_mut() => {},
                             _ = wait_for_session_change(&mut changes) => {},
+                            changed = relays.changed() => {
+                                if changed.is_err() { break; }
+                            }
                             changed = refresh_rx.changed() => {
                                 if changed.is_err() { break; }
                             }
@@ -627,7 +637,6 @@ pub(crate) fn spawn_outbound_peers_with_sessions(
                         // Wait only while enough other live relays still own
                         // our recipient registrations. A loss wakes the dial
                         // immediately instead of waiting out the pause.
-                        let mut relays = access.anonymity.recipient_registrations.subscribe();
                         if enough_live_rendezvous_relays(
                             &rlock!(access.session_tx_registry),
                             &relays.borrow(),

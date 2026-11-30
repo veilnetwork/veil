@@ -1386,10 +1386,13 @@ pub async fn register_connection_session(
             // them registered. Check the target under the same lock that
             // publishes the next sender. Learned fallback reconnects keep
             // this target, while explicit connections do not set one.
-            if runtime
-                .discovery_peer_target
-                .is_some_and(|count| reg.has_at_least_live_peers(count))
-            {
+            if runtime.discovery_peer_target.is_some_and(|count| {
+                super::discovery::mobile_fallback_target_met(
+                    &reg,
+                    &runtime.anonymity.recipient_registrations.borrow(),
+                    count,
+                )
+            }) {
                 return Err(NodeError::DiscoveryPeerTargetMet);
             }
             // A one-sided mobile Leaf is normally absent from a Core's dial
@@ -1425,10 +1428,12 @@ pub async fn register_connection_session(
                     &session_owner,
                     entry.remote_capabilities.supports_direct_app_chunks(),
                 );
-                reg.set_reduced_route_gossip_owned(
+                reg.set_route_gossip_owned(
                     &remote_nid,
                     &session_owner,
                     peer_requests_reduced_gossip,
+                    remote_identity.remote_caps_stated
+                        && entry.remote_capabilities.supports_reduced_route_gossip(),
                 );
             }
             if evicted_open && rx.is_some() {
