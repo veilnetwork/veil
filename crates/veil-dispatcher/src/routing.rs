@@ -2996,7 +2996,7 @@ impl FrameDispatcher {
             }
         }
 
-        // Not answered locally — greedy forward to closest contact.
+        // Not answered locally — check whether there is a route to forward.
         if q.ttl == 0 {
             trace_query("ttl_exhausted", 0, 0);
             self.logger.warn(
@@ -3006,7 +3006,7 @@ impl FrameDispatcher {
             return DispatchResult::NoResponse;
         }
 
-        // rate-limit recursive forwards per source peer. Every
+        // Rate-limit recursive forwards per source peer. Every
         // forwarded query fans out to top-2 closest contacts, so without
         // this an attacker spinning new query_ids at line rate amplifies
         // their bandwidth ~2× per recursive hop (up to TTL=20 deep).
@@ -3026,7 +3026,40 @@ impl FrameDispatcher {
             return DispatchResult::Violation("RecursiveQuery DHT quota exceeded".to_string());
         }
 
-        let closest = self.dht.find_closest_nodes(&q.target_key, 2);
+        let closest = if self.serves_route_discovery() {
+            self.dht.find_closest_nodes(&q.target_key, 2)
+        } else {
+            // Match RouteRequest: a leaf can deliver a directed query to a
+            // known destination without starting a DHT search for strangers.
+            let mut directed = Vec::new();
+            if matches!(
+                q.query_type,
+                recursive_query_type::FIND_NODE | recursive_query_type::RENDEZVOUS_REQUEST
+            ) && let Some(reg) = &self.session_tx_registry
+            {
+                let cached_hops = if q.ttl > 1 {
+                    rlock!(self.route_cache).lookup_all(&q.target_key)
+                } else {
+                    Vec::new()
+                };
+                let registry = rlock!(reg);
+                directed.extend(
+                    std::iter::once(q.target_key)
+                        .chain(cached_hops)
+                        .find(|hop| {
+                            hop != peer_id.as_bytes()
+                                && *hop != self.local_node_id
+                                && registry.get_sender(hop).is_some()
+                        }),
+                );
+            }
+            if directed.is_empty() {
+                trace_query("no_directed_route", 0, 0);
+                return DispatchResult::NoResponse;
+            }
+            directed
+        };
+
         // j: demoted to DEBUG (pairs with recursive.query above).
         self.logger.debug(
             "recursive.forward",
@@ -3650,6 +3683,74 @@ mod route_snapshot_tests {
             DispatchResult::NoResponse
         ));
         assert!(unrelated_frames.try_recv().is_ok());
+    }
+
+    #[test]
+    fn non_serving_leaf_only_forwards_recursive_queries_along_known_routes() {
+        let mut leaf = make_test_dispatcher(NodeRole::Leaf);
+        leaf.dht_service = false;
+        let ingress = [0x61; 32];
+        let direct = [0x62; 32];
+        let next_hop = [0x63; 32];
+        let unrelated = [0x64; 32];
+        let cached = [0x65; 32];
+        let unknown = [0x66; 32];
+        let mut registry = veil_session::SessionTxRegistry::new();
+        let mut ingress_frames = registry.register(ingress);
+        let mut direct_frames = registry.register(direct);
+        let mut next_hop_frames = registry.register(next_hop);
+        let mut unrelated_frames = registry.register(unrelated);
+        leaf.session_tx_registry = Some(Arc::new(std::sync::RwLock::new(registry)));
+        wlock!(leaf.route_cache).insert(cached, next_hop, 100, 2);
+        leaf.dht
+            .add_contact_trusted(veil_dht::routing::Contact::new(
+                unrelated,
+                "tcp://192.0.2.1:18443",
+            ));
+
+        let dispatch = |leaf: &FrameDispatcher, target, id, ttl| {
+            let query = RecursiveQueryPayload {
+                query_id: [id; 16],
+                target_key: target,
+                reply_to: ingress,
+                ttl,
+                query_type: recursive_query_type::FIND_NODE,
+                reply_port: 0,
+                payload: Vec::new(),
+            };
+            assert!(matches!(
+                leaf.handle_recursive_query(&query.encode(), ingress.into()),
+                DispatchResult::NoResponse
+            ));
+        };
+        dispatch(&leaf, direct, 1, 1);
+        dispatch(&leaf, cached, 2, 7);
+        dispatch(&leaf, cached, 3, 1);
+        dispatch(&leaf, unknown, 4, 7);
+        for (frames, target, id, ttl) in [
+            (&mut direct_frames, direct, 1, 0),
+            (&mut next_hop_frames, cached, 2, 6),
+        ] {
+            let (_, frame) = frames.try_recv().expect("forward along a known route");
+            let query = RecursiveQueryPayload::decode(&frame[HEADER_SIZE..]).unwrap();
+            assert_eq!(
+                (query.target_key, query.query_id, query.ttl),
+                (target, [id; 16], ttl)
+            );
+            assert!(frames.try_recv().is_err());
+        }
+        assert!(ingress_frames.try_recv().is_err());
+        assert!(unrelated_frames.try_recv().is_err());
+
+        leaf.dht_service = true;
+        dispatch(&leaf, unknown, 5, 7);
+        let (_, frame) = unrelated_frames.try_recv().expect("opted-in DHT forward");
+        assert_eq!(
+            RecursiveQueryPayload::decode(&frame[HEADER_SIZE..])
+                .unwrap()
+                .target_key,
+            unknown,
+        );
     }
 
     #[test]
