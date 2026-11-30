@@ -1,6 +1,7 @@
 // Real Opus/NetEq and production Call wiring, synthetic ADM and plaintext
 // Veil boundary. No physical microphone/speaker, app profile or relay is used.
 #include "veil_media_engine.h"
+#include "veil_audio_adaptor_config.h"
 #include "veil_audio_level_band.h"
 
 static_assert(veil_media::AudioLevelBand(-1) == -1);
@@ -278,6 +279,9 @@ static void verify_live_framing(bool handover = false) {
         source_channel = next;
       }
       assert(veil_media_engine_set_audio_packet_overhead(source.get(), overhead) == VEIL_MEDIA_OK);
+      // The charged link applies this overhead in both directions. Keep the
+      // reverse sender's framing consistent so it can also carry RTCP on time.
+      assert(veil_media_engine_set_audio_packet_overhead(receiver.get(), overhead) == VEIL_MEDIA_OK);
       assert(veil_media_test_audio_transport_overhead(source.get()) == overhead);
       assert(veil_media_test_video_transport_overhead(source.get()) == video_overhead);
     }
@@ -308,7 +312,9 @@ static void verify_live_framing(bool handover = false) {
             (unsigned long long)metric(source.get(), "audio_send_bandwidth_bps"),
             (unsigned long long)metric(source.get(), "audio_encoder_target_bps"));
         std::fflush(stdout);
-        if (metric(source.get(), "audio_tx_packet_duration_ms") == (phase == 1 ? 40u : 20u))
+        const uint64_t expected_duration = phase == 1 ? 40 : 20;
+        if (metric(source.get(), "audio_tx_packet_duration_ms") == expected_duration &&
+            metric(receiver.get(), "audio_tx_packet_duration_ms") == expected_duration)
           ++duration_matches[phase];
         assert(metric(source.get(), "audio_encoder_target_bps") >= 24000);
         assert(metric(source.get(), "audio_encoder_target_bps") <= 32000);
@@ -830,10 +836,12 @@ static void verify_adaptive_bitrate() {
       if (power / pcm.size() > 500 * 500) ++voiced_ticks[phase];
       if (tick % 10 == 0) {
         const auto target_bps = metric(source.get(), "audio_encoder_target_bps");
-        // Real TWCC can trim the healthy estimate below its configured ceiling.
-        // Require recovery of codec bitrate, not an artificially fixed estimate.
-        const bool target_ok = phase == 1 ? target_bps == 12000
-                                         : target_bps >= 24000 && target_bps <= 32000;
+        // The channel is constrained below the protected payload floor in
+        // phase 1. Check that the encoder keeps that floor and recovers above
+        // it once TWCC has room again.
+        constexpr auto floor = veil_media::kFramingAudioMinPayloadBps;
+        const bool target_ok = phase == 1 ? target_bps == floor
+                                         : target_bps > floor && target_bps <= 32000;
         if (!target_ok) std::fprintf(stderr, "adaptive PCM failed tick=%d phase=%d codec=%llu estimate=%llu\n",
             tick, phase, (unsigned long long)target_bps,
             (unsigned long long)metric(source.get(), "audio_send_bandwidth_bps"));

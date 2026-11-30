@@ -1123,6 +1123,7 @@ struct WebrtcState {
   std::shared_ptr<std::atomic<int>> audio_route_restarts = std::make_shared<std::atomic<int>>(0);
   std::shared_ptr<std::atomic<int>> audio_route_ceiling = std::make_shared<std::atomic<int>>(0);
   std::shared_ptr<std::atomic<int>> video_route_restarts = std::make_shared<std::atomic<int>>(0);
+  int fixed_audio_transport_budget_bps = 0;  // Worker queue only.
 #endif
   std::unique_ptr<veil_media::VeilTransportShim> shim;
   webrtc::AudioSendStream* send_stream = nullptr;             // owned by Call
@@ -1510,6 +1511,22 @@ webrtc::NetworkRoute opaque_route(uint64_t generation, int overhead) {
   route.packet_overhead = overhead;
   return route;
 }
+void apply_audio_route(WebrtcState* ws, uint64_t generation, int overhead) {
+  webrtc::BitrateConstraints limits;
+  limits.start_bitrate_bps = -1;  // Preserve the path's current estimate.
+  limits.max_bitrate_bps = veil_media::framing_audio_transport_ceiling_bps(overhead);
+#if defined(VEIL_MEDIA_TEST_HOOKS)
+  if (ws->fixed_audio_transport_budget_bps > 0) {
+    limits.max_bitrate_bps = ws->fixed_audio_transport_budget_bps;
+  }
+#endif
+  // Client preferences can only tighten CallConfig's original maximum. Update
+  // that base constraint so a larger measured overhead can actually raise it.
+  ws->call->GetTransportControllerSend()->SetSdpBitrateParameters(limits);
+  ws->call->GetTransportControllerSend()->OnNetworkRouteChanged(
+      "opaque", opaque_route(generation, overhead));
+  ws->audio_route_applied.store(generation);
+}
 // Caller is the relevant Call's worker queue. Initial registration uses zero;
 // subsequent genuine channel commits reset that Call's path estimates, without
 // replacing streams, RTP sequence spaces, the ADM or the receive jitter buffer.
@@ -1517,16 +1534,7 @@ void apply_audio_route(VeilMediaEngine* engine, bool force = false) {
   auto* ws = engine->ws.get();
   const auto generation = ws->route_generation.load();
   if (!force && ws->audio_route_applied.load() == generation) return;
-  webrtc::BitrateConstraints limits;
-  limits.start_bitrate_bps = -1;  // Preserve the path's current estimate.
-  limits.max_bitrate_bps = veil_media::framing_audio_transport_ceiling_bps(
-      engine->audio_packet_overhead.load());
-  // Client preferences can only tighten CallConfig's original maximum. Update
-  // that base constraint so a larger measured overhead can actually raise it.
-  ws->call->GetTransportControllerSend()->SetSdpBitrateParameters(limits);
-  ws->call->GetTransportControllerSend()->OnNetworkRouteChanged(
-      "opaque", opaque_route(generation, engine->audio_packet_overhead.load()));
-  ws->audio_route_applied.store(generation);
+  apply_audio_route(ws, generation, engine->audio_packet_overhead.load());
 }
 void apply_video_route(WebrtcState* ws, bool force = false) {
   const auto generation = ws->route_generation.load();
@@ -3658,14 +3666,7 @@ int veil_media_engine_set_audio_packet_overhead(VeilMediaEngine* engine, int byt
     // The cancellation handshake fences this reference on timeout. A blocked
     // audio worker must not hold up host route control for the usual 10 s.
     const bool applied = veil_media::run_on_with_timeout(ws->worker_tq.get(), [&] {
-      const auto generation = ws->route_generation.load();
-      webrtc::BitrateConstraints limits;
-      limits.start_bitrate_bps = -1;
-      limits.max_bitrate_bps = veil_media::framing_audio_transport_ceiling_bps(bytes);
-      ws->call->GetTransportControllerSend()->SetSdpBitrateParameters(limits);
-      ws->call->GetTransportControllerSend()->OnNetworkRouteChanged(
-          "opaque", opaque_route(generation, bytes));
-      ws->audio_route_applied.store(generation);
+      apply_audio_route(ws, ws->route_generation.load(), bytes);
       engine->audio_packet_overhead.store(bytes);
     }, std::chrono::milliseconds(50));
     return applied ? VEIL_MEDIA_OK : VEIL_MEDIA_ERR_STATE;
