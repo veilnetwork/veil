@@ -97,6 +97,8 @@ class VeilBackground {
   /// just refreshes the notification text.
   /// [callSession] scopes notification actions to this call instance. Hosts
   /// must validate it against their current call before applying an action.
+  /// [keepNodeAlive] admits a same-process host to keep the node between
+  /// windows. Set it only for the user's persistent background-node setting.
   static Future<void> start({
     String? title,
     String? text,
@@ -105,6 +107,7 @@ class VeilBackground {
     bool ringing = false,
     bool microphone = false,
     bool camera = false,
+    bool keepNodeAlive = false,
   }) async {
     if (!Platform.isAndroid) return;
     await _channel
@@ -116,6 +119,7 @@ class VeilBackground {
       if (ringing) 'ringing': true,
       if (microphone) 'microphone': true,
       if (camera) 'camera': true,
+      if (keepNodeAlive) 'keepNodeAlive': true,
     });
   }
 
