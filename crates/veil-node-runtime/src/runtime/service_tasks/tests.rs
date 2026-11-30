@@ -3215,7 +3215,7 @@ fn mobile_recipient_keeps_working_relays_and_repairs_changed_sessions() {
             },
         );
         wlock!(caps).insert(relay, veil_proto::session::cap_flags::ANONYMITY_RELAY);
-        wlock!(registry).register(relay)
+        wlock!(registry).register_owned(relay, relay)
     };
     let anonymity = Arc::new(super::super::anonymity_state::AnonymityState::new(
         false,
@@ -3307,6 +3307,44 @@ fn mobile_recipient_keeps_working_relays_and_repairs_changed_sessions() {
     let mut expected = [[second_relay; 32], [third_relay; 32], [spare_relay; 32]];
     expected.sort_unstable();
     assert_eq!(relays, expected);
+
+    // Keep the working set while a full set of reduced-feed relays is unavailable.
+    let mut quiet_spare = connect(first_relay);
+    for relay in [third_relay, spare_relay] {
+        let relay = [relay; 32];
+        assert!(wlock!(registry).set_route_gossip_owned(&relay, &relay, false, true));
+    }
+    let before_upgrade = ads();
+    recheck(&mut registrations);
+    assert_eq!(ads(), before_upgrade);
+    assert!(quiet_spare.try_recv().is_err());
+
+    let quiet_spare_id = [first_relay; 32];
+    assert!(wlock!(registry).set_route_gossip_owned(&quiet_spare_id, &quiet_spare_id, false, true));
+    // A stalled registration cannot displace an advertised relay.
+    while rlock!(registry).send_to(&quiet_spare_id, veil_proto::priority::INTERACTIVE, vec![0]) {}
+    recheck(&mut registrations);
+    assert_eq!(ads(), before_upgrade);
+    assert!(registrations.contains_key(&[second_relay; 32]));
+    while quiet_spare.try_recv().is_ok() {}
+
+    recheck(&mut registrations);
+    received_registration(&mut quiet_spare);
+    assert_eq!(registrations.len(), 3);
+    assert!(!registrations.contains_key(&[second_relay; 32]));
+    assert!(rlock!(registry).has_session(&[second_relay; 32]));
+    let advertised: std::collections::HashSet<_> = ads()
+        .iter()
+        .map(|bytes| decode_rendezvous_ad(bytes).unwrap().rendezvous_node_id)
+        .collect();
+    assert_eq!(advertised, registrations.keys().copied().collect());
+    let configured_target = veil_cfg::GlobalConfig::default_meeting_min_peers() as usize;
+    assert!(rlock!(registry).len() < configured_target);
+    assert!(super::super::discovery::mobile_fallback_target_met(
+        &rlock!(registry),
+        &registrations,
+        configured_target,
+    ));
 
     // A queued control frame alone is insufficient. With every publisher
     // slot taken by unrelated services, none of these relays can be advertised.

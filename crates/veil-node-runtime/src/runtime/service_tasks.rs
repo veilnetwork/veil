@@ -946,9 +946,9 @@ fn retain_recipient_publishers_for_relays(
     });
 }
 
-/// Snapshot usable outboxes, preserving advertised relay identities ahead of
-/// spare candidates on mobile. Reopening a session to the same relay then
-/// renews its registration without changing the advertised relay set.
+/// Snapshot usable outboxes. Preserve advertised relays on mobile until a full
+/// set supporting reduced gossip is available. Prefer existing registrations
+/// within each class so a reconnected relay keeps its advertised slot.
 fn rendezvous_registration_targets(
     candidates: Vec<NodeIdBytes>,
     registry: &veil_session::SessionTxRegistry,
@@ -960,10 +960,18 @@ fn rendezvous_registration_targets(
         .filter_map(|relay| registry.live_registration(&relay).map(|id| (relay, id)))
         .collect();
     if keep_working {
+        let prefer_reduced = targets
+            .iter()
+            .filter(|(relay, _)| registry.supports_reduced_route_gossip(relay))
+            .take(MIN_MOBILE_RECIPIENT_RELAYS)
+            .count()
+            == MIN_MOBILE_RECIPIENT_RELAYS;
         targets.sort_by_key(|(relay, _)| {
+            let reduced = registry.supports_reduced_route_gossip(relay);
             (
+                prefer_reduced && !reduced,
                 !previous.contains_key(relay),
-                !registry.supports_reduced_route_gossip(relay),
+                !reduced,
             )
         });
     }
@@ -997,10 +1005,9 @@ fn rendezvous_recipient_recheck(
         registrations,
         keep_working,
     );
-    // Keep the same three live recipient routes whether the other sessions
-    // appeared at startup or later. Advertise a spare only when it fills a
-    // missing registration. Changing this set signs and replicates a fresh
-    // generation of all the receiver's live ads.
+    // Queue registrations for the new set before publishing its ads. If a
+    // queue is unavailable, keep a working relay lower in the list. Existing
+    // sessions remain available to senders with older ads.
     let maximum = if keep_working {
         MIN_MOBILE_RECIPIENT_RELAYS
     } else {
