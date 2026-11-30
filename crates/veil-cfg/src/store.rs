@@ -502,6 +502,10 @@ pub fn build_stub_config_with_ephemeral_identity(anonymous: bool) -> Result<Conf
     // what deferred-init means: the host supplies the network, and until it
     // does there is no network to be on.
     config.global.builtin_seed_policy = crate::model::BuiltinSeedPolicy::Never;
+    // Public rendezvous and LAN discovery are independent of the seed list.
+    // Wait for the host's discovery settings before starting those tasks too.
+    config.global.meeting_points =
+        crate::model::MeetingPoints::Preset(crate::model::MeetingPointsPreset::Off);
     if anonymous {
         // LOCATION anonymity (opt-in): additionally run the onion service so
         // peers/relays never learn this identity's IP and it can't be correlated
@@ -787,7 +791,7 @@ mod tests {
         );
     }
 
-    /// The deferred stub must refuse the compiled-in seed list.
+    /// The deferred stub must refuse seed dialing and automatic discovery.
     ///
     /// Not a preference: this config boots before the host has applied one, so
     /// whatever it says about the network is said on behalf of a person who has
@@ -801,9 +805,10 @@ mod tests {
     /// the runtime crate's `deferred_stub_boot_dials_no_builtin_seed` pins the
     /// other half against a node that has actually started.
     #[test]
-    fn the_deferred_stub_refuses_the_builtin_seeds() {
+    fn the_deferred_stub_waits_for_the_hosts_discovery_settings() {
         for anonymous in [false, true] {
             let stub = super::build_stub_config_with_ephemeral_identity(anonymous).unwrap();
+            assert!(!stub.global.meeting_points.any());
             assert_eq!(
                 stub.global.builtin_seed_policy,
                 crate::model::BuiltinSeedPolicy::Never,
