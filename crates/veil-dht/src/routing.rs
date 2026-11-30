@@ -827,20 +827,14 @@ impl RoutingTable {
             .find(|c| &c.node_id == node_id)
     }
 
-    /// What this peer said about serving the DHT, or `None` when the table has
-    /// never heard from it.
-    ///
-    /// `None` and `Some(true)` are deliberately different answers. A contact
-    /// that is simply absent has not asked for anything, and a caller must not
-    /// read silence as a refusal; only a peer's own CAPABILITIES frame speaks
-    /// for it. Same O(total_contacts) walk as [`Self::contains`], and the same
-    /// justification: this runs once per session establish, not per frame.
+    /// DHT service preference from the peer or its current contact.
+    /// A bounded routing bucket can lose the contact independently of the
+    /// session. Its eviction does not discard an authenticated refusal.
     pub fn serves_dht(&self, node_id: &[u8; 32]) -> Option<bool> {
-        self.buckets
-            .iter()
-            .flat_map(|b| b.iter())
-            .find(|c| &c.node_id == node_id)
-            .map(|c| c.dht_service())
+        self.stated_caps
+            .get(node_id)
+            .map(|&(_, no_service)| !no_service)
+            .or_else(|| self.contact(node_id).map(Contact::dht_service))
     }
 
     /// Return all contacts from all buckets (cloned).

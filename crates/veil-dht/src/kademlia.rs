@@ -1438,12 +1438,7 @@ impl KademliaService {
     /// `filter`; the counting is the whole reason it is not just the
     /// predicate. See [`Self::no_dht_service_skips`].
     fn count_service_skip(&self, contact: &Contact) -> bool {
-        if contact.dht_service() {
-            return true;
-        }
-        self.no_service_skips
-            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        false
+        self.count_dht_service(contact.dht_service())
     }
 
     /// May we send this peer a replica it did not ask for?
@@ -1457,12 +1452,15 @@ impl KademliaService {
     /// a mechanism nobody can measure is one nobody can tell from a mechanism
     /// that silently does nothing.
     fn count_replica_skip(&self, node_id: &[u8; 32]) -> bool {
-        if self.peer_serves_dht(node_id) {
-            return true;
+        self.count_dht_service(self.peer_serves_dht(node_id))
+    }
+
+    fn count_dht_service(&self, serves_dht: bool) -> bool {
+        if !serves_dht {
+            self.no_service_skips
+                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         }
-        self.no_service_skips
-            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        false
+        serves_dht
     }
 
     /// May we hand this peer work it did not ask for?
@@ -1658,6 +1656,40 @@ impl KademliaService {
         lock!(self.inner).retain_fresh(now, DEFAULT_TTL);
     }
 
+    fn network_walk_seeds(&self, target: &[u8; 32], session_peers: Vec<[u8; 32]>) -> Vec<Contact> {
+        let inner = lock!(self.inner);
+        let routing = &inner.routing;
+        let mut seeds: Vec<Contact> = routing
+            .find_closest_filtered(target, self.k(), |contact| self.count_service_skip(contact))
+            .into_iter()
+            .cloned()
+            .collect();
+        let mut seed_ids: std::collections::HashSet<_> =
+            seeds.iter().map(|contact| contact.node_id).collect();
+        let session_peer_count = session_peers.len();
+        for peer_id in session_peers {
+            // A live session may lack a routing entry. Use the authenticated
+            // preference remembered outside the bucket before adding a seed.
+            if seed_ids.insert(peer_id)
+                && self.count_dht_service(routing.serves_dht(&peer_id).unwrap_or(true))
+            {
+                seeds.push(
+                    routing
+                        .contact(&peer_id)
+                        .cloned()
+                        .unwrap_or_else(|| Contact::new(peer_id, "")),
+                );
+            }
+        }
+        if seeds.is_empty() && session_peer_count > 0 {
+            log::debug!(
+                "dht.walk.no_seeds session_peers={session_peer_count} \
+                 reason=every reachable peer advertised NO_DHT_SERVICE"
+            );
+        }
+        seeds
+    }
+
     /// Iterative Kademlia FIND_VALUE lookup using live OVL1 sessions.
     ///
     /// Seeds from the local routing table + active-session peers, then walks the
@@ -1675,39 +1707,7 @@ impl KademliaService {
         if let Some(v) = self.get_local(&key) {
             return Some(v);
         }
-        let mut seeds: Vec<Contact> = {
-            let inner = lock!(self.inner);
-            inner
-                .routing
-                .find_closest_filtered(&key, self.k(), |c| self.count_service_skip(c))
-                .into_iter()
-                .cloned()
-                .collect()
-        };
-        let mut seed_ids: std::collections::HashSet<[u8; 32]> =
-            seeds.iter().map(|c| c.node_id).collect();
-        // The FIND_VALUE twin of the FIND_NODE seeding fix, and it was missed
-        // when that one landed: `Contact::new` says `caps_known: false`, which
-        // reads downstream as "serves, and nobody has said otherwise", so
-        // building one here for a peer whose CAPABILITIES frame we have already
-        // read throws that frame away — one line below the filter that had just
-        // honoured it. Two identical seeding sites, one of them fixed.
-        //
-        // Silence still seeds: a peer the table has never heard from has
-        // refused nothing, and dropping it would cut off every node we have not
-        // handshaked with yet — at startup, all of them.
-        for peer_id in outbox.peer_ids() {
-            if seed_ids.insert(peer_id) {
-                match lock!(self.inner).routing.contact(&peer_id) {
-                    Some(known) => {
-                        if self.count_service_skip(known) {
-                            seeds.push(known.clone());
-                        }
-                    }
-                    None => seeds.push(Contact::new(peer_id, "")),
-                }
-            }
-        }
+        let seeds = self.network_walk_seeds(&key, outbox.peer_ids());
         let timeout = Duration::from_millis(self.dht_config.find_node_timeout_ms);
         let querier = super::network_querier::NetworkPeerQuerier::with_cache(
             Arc::clone(&outbox),
@@ -1798,76 +1798,7 @@ impl KademliaService {
             return cached;
         }
 
-        // Taken before the routing lock: `peer_ids` reaches into the outbox's
-        // own lock, and acquiring the two in one order here and the other order
-        // anywhere else is how deadlocks are built.
-        let session_peers = outbox.peer_ids();
-        let seeds: Vec<Contact> = {
-            let inner = lock!(self.inner);
-            let mut seeds: Vec<Contact> = inner
-                .routing
-                .find_closest_filtered(&target, self.k(), |c| self.count_service_skip(c))
-                .into_iter()
-                .cloned()
-                .collect();
-            // Also seed from all peers with active sessions so nodes not yet in
-            // the routing table (or not XOR-close to the target) are still
-            // reachable. Use HashSet for O(1) dedup (was O(n²) with linear any).
-            //
-            // Seeded from the TABLE when the table knows them. `Contact::new`
-            // says `caps_known: false`, which reads downstream as "serves, and
-            // nobody has said otherwise" — so building one here for a peer
-            // whose CAPABILITIES frame we have already read threw that frame
-            // away, one line below the filter that had just honoured it. A peer
-            // that asked not to serve, and that we have a session with, was
-            // handed back to the walk as a willing candidate; measured on a leaf
-            // advertising NO_DHT_SERVICE whose only peers were seeds that all
-            // held it marked, incoming STORE was 80% of everything it received.
-            //
-            // Nothing is dropped here: an entry that is present keeps its own
-            // statement, and one that is absent still gets the bare contact,
-            // because a peer we have never heard from has refused nothing.
-            let mut seed_ids: std::collections::HashSet<[u8; 32]> =
-                seeds.iter().map(|c| c.node_id).collect();
-            let session_peer_count = session_peers.len();
-            for peer_id in session_peers {
-                if seed_ids.insert(peer_id) {
-                    match inner.routing.contact(&peer_id) {
-                        // Knowing the answer and not acting on it is what cost
-                        // 90% of a refusing leaf's incoming traffic. A peer
-                        // that advertised NO_DHT_SERVICE is a TRANSPORT --
-                        // we route through it and we message it -- but it is
-                        // not DHT infrastructure: not a seed, not a hop, not a
-                        // store target. This was the one place the statement
-                        // was known and ignored, and because `store_replicated`
-                        // fans out over the walk RESULT rather than the table,
-                        // one unfiltered seed put the peer back in the replica
-                        // set for every key the network wrote.
-                        Some(known) => {
-                            if self.count_service_skip(known) {
-                                seeds.push(known.clone());
-                            }
-                        }
-                        // Silence is not a refusal: a peer the table has never
-                        // heard from has asked for nothing.
-                        None => seeds.push(Contact::new(peer_id, "")),
-                    }
-                }
-            }
-            // A walk with no seeds finds nothing, and the caller only sees an
-            // empty result. Say why. There is deliberately NO fallback to the
-            // peers just filtered out: reaching for them is the defect, and a
-            // node whose every reachable peer declined to serve genuinely has
-            // no DHT to walk. Bootstrap is unaffected -- seeds are `core` and
-            // serve.
-            if seeds.is_empty() && session_peer_count > 0 {
-                log::debug!(
-                    "dht.walk.no_seeds session_peers={session_peer_count} \
-                     reason=every reachable peer advertised NO_DHT_SERVICE"
-                );
-            }
-            seeds
-        };
+        let seeds = self.network_walk_seeds(&target, outbox.peer_ids());
         let timeout = Duration::from_millis(self.dht_config.find_node_timeout_ms);
         let querier = super::network_querier::NetworkPeerQuerier::with_cache(
             Arc::clone(&outbox),
@@ -2647,6 +2578,64 @@ mod tests {
         fn peer_ids(&self) -> Vec<[u8; 32]> {
             self.peers.clone()
         }
+    }
+
+    #[tokio::test]
+    async fn a_live_peer_keeps_its_dht_refusal_after_routing_table_removal() {
+        let peer = [0x77; 32];
+        let warm_key = [0x42; 32];
+        let cold_key = [0x43; 32];
+        let svc = make_test_kademlia_service([0x0A; 32]);
+        let router = Arc::new(RecordingRouter {
+            peers: vec![peer],
+            seen: std::sync::Mutex::new(Vec::new()),
+        });
+        assert!(
+            svc.find_node_iterative_network(warm_key, router.clone())
+                .await
+                .iter()
+                .any(|contact| contact.node_id == peer)
+        );
+        router.seen.lock().unwrap().clear();
+
+        svc.add_contact_trusted(Contact::with_caps(
+            peer,
+            "tcp://quiet:9000",
+            veil_types::DiscoveryMode::Public,
+            false,
+        ));
+        // A live session is independent of admission to a bounded routing
+        // bucket. Keep the outbox registered while removing its contact.
+        svc.remove_contact(&peer);
+        assert!(!svc.routing_table_node_ids().contains(&peer));
+
+        svc.find_node_iterative_network(cold_key, router.clone())
+            .await;
+        svc.find_value_iterative_network(cold_key, router.clone())
+            .await;
+        svc.store_replicated(warm_key, b"v".to_vec(), router.clone())
+            .await
+            .expect("publish locally");
+        assert!(
+            router.seen.lock().unwrap().is_empty(),
+            "a remembered refusal must suppress DHT walks and cached replica fan-out"
+        );
+
+        svc.add_contact_trusted(Contact::with_caps(
+            peer,
+            "tcp://quiet:9000",
+            veil_types::DiscoveryMode::Public,
+            true,
+        ));
+        svc.remove_contact(&peer);
+        svc.find_value_iterative_network(cold_key, router.clone())
+            .await;
+        svc.store_replicated(warm_key, b"v".to_vec(), router.clone())
+            .await
+            .expect("replicates");
+        let seen = router.seen.lock().unwrap();
+        assert!(seen.contains(&(peer, veil_proto::family::DiscoveryMsg::FindValue as u16)));
+        assert!(seen.contains(&(peer, veil_proto::family::DiscoveryMsg::Store as u16)));
     }
 
     /// The replica fan-out must NOT overreach. A peer the table has never heard
