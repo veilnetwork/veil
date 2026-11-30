@@ -3190,6 +3190,7 @@ fn mobile_recipient_keeps_working_relays_and_repairs_changed_sessions() {
     let cookie = rendezvous_cookie_from_node_id(&local);
     let sovereign = super::super::identity_state::SovereignIdentityCell::new(None);
     let mut registrations = HashMap::new();
+    let mut recovery = RendezvousRecovery::Connected;
     let live = LiveSessions::default();
     let caps = PeerCapFlags::default();
     let registry = Arc::new(std::sync::RwLock::new(
@@ -3226,9 +3227,11 @@ fn mobile_recipient_keeps_working_relays_and_repairs_changed_sessions() {
     ));
     let logger = Arc::new(veil_observability::NodeLogger::new_noop());
     let dht = Arc::new(veil_dht::KademliaService::new(local));
-    let recheck = |registrations: &mut HashMap<NodeIdBytes, u64>| {
+    let recheck = |registrations: &mut HashMap<NodeIdBytes, u64>,
+                   recovery: &mut RendezvousRecovery| {
         rendezvous_recipient_recheck(
             registrations,
+            recovery,
             &live,
             &dht,
             &caps,
@@ -3268,7 +3271,7 @@ fn mobile_recipient_keeps_working_relays_and_repairs_changed_sessions() {
     let mut second = connect(second_relay);
     let mut third = connect(third_relay);
     let mut spare = connect(spare_relay);
-    recheck(&mut registrations);
+    recheck(&mut registrations, &mut recovery);
     for outbox in [&mut first, &mut second, &mut third] {
         received_registration(outbox);
     }
@@ -3278,7 +3281,7 @@ fn mobile_recipient_keeps_working_relays_and_repairs_changed_sessions() {
     // A spare that reconnects must not start a new advertised generation.
     drop(spare);
     let mut spare = connect(spare_relay);
-    recheck(&mut registrations);
+    recheck(&mut registrations, &mut recovery);
     assert_eq!(ads(), initial);
     assert!(spare.try_recv().is_err());
     assert!(first.try_recv().is_err());
@@ -3286,7 +3289,7 @@ fn mobile_recipient_keeps_working_relays_and_repairs_changed_sessions() {
     assert!(third.try_recv().is_err());
 
     let mut resumed = connect(second_relay);
-    recheck(&mut registrations);
+    recheck(&mut registrations, &mut recovery);
     received_registration(&mut resumed);
     assert!(first.try_recv().is_err());
     assert!(third.try_recv().is_err());
@@ -3295,7 +3298,7 @@ fn mobile_recipient_keeps_working_relays_and_repairs_changed_sessions() {
     // Losing one advertised relay opens a slot for the already connected spare.
     drop(first);
     lock!(live).remove(&LinkId::new(u64::from(first_relay)));
-    recheck(&mut registrations);
+    recheck(&mut registrations, &mut recovery);
     received_registration(&mut spare);
     assert!(third.try_recv().is_err());
     assert!(resumed.try_recv().is_err());
@@ -3315,7 +3318,7 @@ fn mobile_recipient_keeps_working_relays_and_repairs_changed_sessions() {
         assert!(wlock!(registry).set_route_gossip_owned(&relay, &relay, false, true));
     }
     let before_upgrade = ads();
-    recheck(&mut registrations);
+    recheck(&mut registrations, &mut recovery);
     assert_eq!(ads(), before_upgrade);
     assert!(quiet_spare.try_recv().is_err());
 
@@ -3323,12 +3326,12 @@ fn mobile_recipient_keeps_working_relays_and_repairs_changed_sessions() {
     assert!(wlock!(registry).set_route_gossip_owned(&quiet_spare_id, &quiet_spare_id, false, true));
     // A stalled registration cannot displace an advertised relay.
     while rlock!(registry).send_to(&quiet_spare_id, veil_proto::priority::INTERACTIVE, vec![0]) {}
-    recheck(&mut registrations);
+    recheck(&mut registrations, &mut recovery);
     assert_eq!(ads(), before_upgrade);
     assert!(registrations.contains_key(&[second_relay; 32]));
     while quiet_spare.try_recv().is_ok() {}
 
-    recheck(&mut registrations);
+    recheck(&mut registrations, &mut recovery);
     received_registration(&mut quiet_spare);
     assert_eq!(registrations.len(), 3);
     assert!(!registrations.contains_key(&[second_relay; 32]));
@@ -3353,7 +3356,7 @@ fn mobile_recipient_keeps_working_relays_and_repairs_changed_sessions() {
     for relay in candidates {
         wlock!(registry).unregister(&[relay; 32]);
     }
-    recheck(&mut registrations);
+    recheck(&mut registrations, &mut recovery);
     assert!(registrations.is_empty());
     assert_eq!(lock!(anonymity.rendezvous_publisher_entries).len(), 3);
     assert_eq!(
@@ -3362,13 +3365,68 @@ fn mobile_recipient_keeps_working_relays_and_repairs_changed_sessions() {
         ),
         0,
     );
-    let mut returning = [first_relay, third_relay, spare_relay].map(connect);
-    recheck(&mut registrations);
-    for outbox in &mut returning {
+    // Independent handshakes may settle on opposite sides of the event debounce.
+    // Each arriving relay receives its registration immediately. Periodic
+    // publication sees the full stable slot order even during the partial return.
+    let mut resumed_outboxes = Vec::new();
+    for (index, relay) in [first_relay, third_relay, spare_relay]
+        .into_iter()
+        .enumerate()
+    {
+        let mut returning = connect(relay);
+        recheck(&mut registrations, &mut recovery);
+        received_registration(&mut returning);
+        assert_eq!(registrations.len(), index + 1);
+        assert_eq!(lock!(anonymity.rendezvous_publisher_entries).len(), 3);
+        assert_eq!(
+            super::super::NodeRuntime::publish_live_rendezvous_ads(
+                &anonymity, &identity, &sovereign, &dht, &logger, &registry,
+            ),
+            0,
+        );
+        assert_eq!(ads(), before_disconnect);
+        // Keep the outbox alive to represent an active authenticated session.
+        resumed_outboxes.push(returning);
+    }
+    assert!(matches!(recovery, RendezvousRecovery::Connected));
+
+    for relay in candidates {
+        wlock!(registry).unregister(&[relay; 32]);
+    }
+    recheck(&mut registrations, &mut recovery);
+    let mut returning = connect(first_relay);
+    recheck(&mut registrations, &mut recovery);
+    received_registration(&mut returning);
+    assert!(matches!(recovery, RendezvousRecovery::Returning(_)));
+    recovery = RendezvousRecovery::Returning(tokio::time::Instant::now());
+    recheck(&mut registrations, &mut recovery);
+    assert!(matches!(recovery, RendezvousRecovery::Connected));
+    assert!(returning.try_recv().is_err());
+    assert_eq!(lock!(anonymity.rendezvous_publisher_entries).len(), 1);
+    assert_eq!(
+        decode_rendezvous_ad(&ads()[0]).unwrap().rendezvous_node_id,
+        [first_relay; 32],
+    );
+
+    let mut rebuilt = [third_relay, spare_relay].map(connect);
+    recheck(&mut registrations, &mut recovery);
+    for outbox in &mut rebuilt {
         received_registration(outbox);
     }
     assert_eq!(registrations.len(), 3);
-    assert_eq!(ads(), before_disconnect);
+    for relay in candidates {
+        wlock!(registry).unregister(&[relay; 32]);
+    }
+    recheck(&mut registrations, &mut recovery);
+    let mut replacement = connect(second_relay);
+    recheck(&mut registrations, &mut recovery);
+    received_registration(&mut replacement);
+    assert!(matches!(recovery, RendezvousRecovery::Connected));
+    assert_eq!(lock!(anonymity.rendezvous_publisher_entries).len(), 1);
+    assert_eq!(
+        decode_rendezvous_ad(&ads()[0]).unwrap().rendezvous_node_id,
+        [second_relay; 32],
+    );
 
     // A queued control frame alone is insufficient. With every publisher
     // slot taken by unrelated services, none of these relays can be advertised.
@@ -3383,7 +3441,7 @@ fn mobile_recipient_keeps_working_relays_and_repairs_changed_sessions() {
         ));
     }
     registrations.clear();
-    recheck(&mut registrations);
+    recheck(&mut registrations, &mut recovery);
     assert!(registrations.is_empty());
     assert!(
         lock!(anonymity.rendezvous_publisher_entries)

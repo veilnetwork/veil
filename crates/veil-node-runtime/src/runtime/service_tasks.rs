@@ -376,6 +376,10 @@ pub(crate) const MIN_MOBILE_RECIPIENT_RELAYS: usize = 3;
 /// `SESSIONS_CHANGED` events into at most one re-check per window.
 const RENDEZVOUS_SESSION_EVENT_DEBOUNCE: std::time::Duration =
     std::time::Duration::from_millis(100);
+/// Resumed sessions from the same mobile reconnect can arrive in separate
+/// debounce windows. Give the existing ads this long to regain their relays,
+/// while still registering each live session and publishing replacements.
+const RENDEZVOUS_RECONNECT_GRACE: std::time::Duration = std::time::Duration::from_millis(750);
 /// Max extra random jitter (ms) added per backstop tick so the re-register
 /// cadence is not a fixed, identity-linkable heartbeat.
 const RENDEZVOUS_TICK_JITTER_MS: u64 = 3000;
@@ -933,16 +937,22 @@ pub(crate) fn rendezvous_register_publisher_with_kem(
     insert_publisher_entry(&mut lock!(entries), entry)
 }
 
+fn is_recipient_publisher(
+    entry: &veil_anonymity::rendezvous::RendezvousPublisherEntry,
+    cookie: [u8; 16],
+) -> bool {
+    entry.ephemeral_ad_identity.is_none()
+        && entry.rendezvous_kem_pk.is_empty()
+        && entry.auth_cookie == cookie
+}
+
 fn retain_recipient_publishers_for_relays(
     entries: &mut Vec<veil_anonymity::rendezvous::RendezvousPublisherEntry>,
     cookie: [u8; 16],
     relays: &std::collections::HashSet<NodeIdBytes>,
 ) {
     entries.retain(|entry| {
-        entry.ephemeral_ad_identity.is_some()
-            || !entry.rendezvous_kem_pk.is_empty()
-            || entry.auth_cookie != cookie
-            || relays.contains(&entry.rendezvous_node_id)
+        !is_recipient_publisher(entry, cookie) || relays.contains(&entry.rendezvous_node_id)
     });
 }
 
@@ -978,9 +988,17 @@ fn rendezvous_registration_targets(
     targets
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum RendezvousRecovery {
+    Connected,
+    Offline,
+    Returning(tokio::time::Instant),
+}
+
 #[allow(clippy::too_many_arguments)]
 fn rendezvous_recipient_recheck(
     registrations: &mut HashMap<NodeIdBytes, u64>,
+    recovery: &mut RendezvousRecovery,
     live_sessions: &LiveSessions,
     dht: &Arc<veil_dht::KademliaService>,
     cap_flags: &PeerCapFlags,
@@ -1012,8 +1030,14 @@ fn rendezvous_recipient_recheck(
         // choose from. Otherwise periodic publication shrinks the generation
         // locally, then re-signs the same routes when the sessions return.
         registrations.clear();
+        *recovery = RendezvousRecovery::Offline;
         return;
     }
+    let now = tokio::time::Instant::now();
+    if *recovery == RendezvousRecovery::Offline {
+        *recovery = RendezvousRecovery::Returning(now + RENDEZVOUS_RECONNECT_GRACE);
+    }
+    let recovering = *recovery != RendezvousRecovery::Connected;
     // Queue registrations for the new set before publishing its ads. If a
     // queue is unavailable, keep a working relay lower in the list. Existing
     // sessions remain available to senders with older ads.
@@ -1024,6 +1048,7 @@ fn rendezvous_recipient_recheck(
     };
     let expected = &targets[..targets.len().min(maximum)];
     if !refresh
+        && !recovering
         && expected.len() == registrations.len()
         && expected
             .iter()
@@ -1033,9 +1058,20 @@ fn rendezvous_recipient_recheck(
     }
 
     let mut entries = lock!(anonymity.rendezvous_publisher_entries);
-    // Free abandoned slots first so a full registry can accept a replacement.
-    let selected = targets.iter().map(|(relay, _)| *relay).collect();
-    retain_recipient_publishers_for_relays(&mut entries, cookie, &selected);
+    let preserve_slots = matches!(*recovery, RendezvousRecovery::Returning(until) if now < until)
+        && {
+            let previous: std::collections::HashSet<_> = entries
+                .iter()
+                .filter(|entry| is_recipient_publisher(entry, cookie))
+                .map(|entry| entry.rendezvous_node_id)
+                .collect();
+            previous.len() == maximum && targets.iter().all(|(relay, _)| previous.contains(relay))
+        };
+    if !preserve_slots {
+        // Free abandoned slots first so a full registry can accept a replacement.
+        let selected = targets.iter().map(|(relay, _)| *relay).collect();
+        retain_recipient_publishers_for_relays(&mut entries, cookie, &selected);
+    }
     drop(entries);
 
     let mut registered = HashMap::new();
@@ -1092,13 +1128,18 @@ fn rendezvous_recipient_recheck(
         && registered
             .keys()
             .all(|relay| registrations.contains_key(relay));
+    if preserve_slots && registered.len() < maximum {
+        *registrations = registered;
+        return;
+    }
+    *recovery = RendezvousRecovery::Connected;
     retain_recipient_publishers_for_relays(
         &mut lock!(anonymity.rendezvous_publisher_entries),
         cookie,
         &registered.keys().copied().collect(),
     );
     *registrations = registered;
-    if same_relays || registrations.is_empty() {
+    if (same_relays && !recovering) || registrations.is_empty() {
         return;
     }
     let published = super::NodeRuntime::publish_live_rendezvous_ads(
@@ -1525,8 +1566,13 @@ impl NodeRuntime {
                 let mut next_tick = Instant::now() + jitter();
                 let mut pending_event = None;
                 let mut registrations = HashMap::new();
+                let mut recovery = RendezvousRecovery::Connected;
                 let mut ticks = 0u64;
                 loop {
+                    let recovery_deadline = match recovery {
+                        RendezvousRecovery::Returning(at) => Some(at),
+                        _ => None,
+                    };
                     let refresh = tokio::select! {
                         _ = sleep_until(next_tick) => {
                             ticks = ticks.wrapping_add(1);
@@ -1556,6 +1602,11 @@ impl NodeRuntime {
                             pending_event = None;
                             false
                         }
+                        _ = async {
+                            if let Some(at) = recovery_deadline {
+                                sleep_until(at).await;
+                            }
+                        }, if recovery_deadline.is_some() => false,
                         changed = shutdown_rx.changed() => {
                             if changed.is_err() || *shutdown_rx.borrow() { break; }
                             continue;
@@ -1563,6 +1614,7 @@ impl NodeRuntime {
                     };
                     rendezvous_recipient_recheck(
                         &mut registrations,
+                        &mut recovery,
                         &live_sessions,
                         &dht,
                         &peer_cap_flags,
