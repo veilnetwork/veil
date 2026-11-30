@@ -730,6 +730,13 @@ struct FamilySendEvidence {
     source_timed_out: usize,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum FamilyRelayMode {
+    Ordinary,
+    Retry,
+    Control,
+}
+
 /// One ordinary reliable copy, or the existing control copies, per verified
 /// family instance. In a mixed send, bounded family discovery runs alongside
 /// direct admission. Use its verified result even when a cold local registry
@@ -739,7 +746,7 @@ async fn send_family_relay_copies(
     send: &AppIpcSendPayload,
     request_host_epoch: u64,
     family_deadline: tokio::time::Instant,
-    relay_control_compat: bool,
+    mode: FamilyRelayMode,
     local_priority: u8,
     direct: Option<&DirectFamilyRecipients>,
 ) -> FamilyRelayResult {
@@ -757,6 +764,7 @@ async fn send_family_relay_copies(
     };
     let local_node_id = &ctx.local_node_id;
     let route_cache = ctx.route_cache.as_deref();
+    let relay_control_compat = mode == FamilyRelayMode::Control;
     let now = veil_util::unix_secs_now_u64();
     let mut any_sent = false;
     let mut source_failed = false;
@@ -850,11 +858,26 @@ async fn send_family_relay_copies(
         timing.evidence.sealed += 1;
         use veil_proto::recipient::Recipient;
         if !relay_control_compat {
-            let generic_hops = if identity_hops.is_empty() {
+            let mut generic_hops = if identity_hops.is_empty() {
                 hops
             } else {
                 identity_hops
             };
+            if mode == FamilyRelayMode::Retry {
+                // A successful local enqueue says nothing about the relay's
+                // downstream path. Try a different live first hop while
+                // keeping the original available if it is the only way out.
+                let active = reg.active_node_ids();
+                let alternate = generic_hops
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, hop)| active.contains(hop))
+                    .nth(1)
+                    .map(|(index, _)| index);
+                if let Some(index) = alternate {
+                    generic_hops.swap(0, index);
+                }
+            }
             let admission_started = std::time::Instant::now();
             timing.evidence.source_attempts += 1;
             let outcome = forward_ordinary_family_copy(
@@ -1598,6 +1621,13 @@ async fn handle_ipc_send_inner(
     let retry_via_relay = raw_flags
         == (veil_proto::ipc::IPC_SEND_FLAG_LOCAL_BOUNDED_RELIABLE
             | veil_proto::ipc::IPC_SEND_FLAG_LOCAL_RETRY_VIA_RELAY);
+    let family_relay_mode = if relay_control_compat {
+        FamilyRelayMode::Control
+    } else if retry_via_relay {
+        FamilyRelayMode::Retry
+    } else {
+        FamilyRelayMode::Ordinary
+    };
     let request_host_epoch = ctx
         .ratchet
         .as_ref()
@@ -1921,7 +1951,7 @@ async fn handle_ipc_send_inner(
             &send,
             request_host_epoch,
             family_deadline,
-            relay_control_compat,
+            family_relay_mode,
             local_priority,
             None,
         )
@@ -2148,7 +2178,7 @@ async fn handle_ipc_send_inner(
                     &send,
                     request_host_epoch,
                     deadline,
-                    false,
+                    family_relay_mode,
                     local_priority,
                     Some(&direct),
                 )
@@ -5961,6 +5991,58 @@ mod ratchet_send_tests {
     }
 
     #[tokio::test]
+    async fn pending_message_retry_uses_another_hop_for_a_relayed_family() {
+        const ALTERNATE: [u8; 32] = [0xE1; 32];
+        for (retry, alternate_live, expected) in [
+            (false, true, RELAY),
+            (true, true, ALTERNATE),
+            (true, false, RELAY),
+        ] {
+            let mut fx = fixture(if alternate_live {
+                vec![RELAY, ALTERNATE]
+            } else {
+                vec![RELAY]
+            });
+            wlock!(fx.route_cache).insert(PEER, ALTERNATE, 12_000, 2);
+            let cert = fx.certs.resolve_cert_cached(PEER).unwrap();
+            let mut device = [0u8; 32];
+            device[..16].copy_from_slice(&cert.instance_id);
+            fx.certs = Arc::new(FamilyCerts(vec![cert]));
+            let ctx = fx.ctx(true);
+            let plaintext = b"message for a family with no direct session";
+            let mut body = payload(false, plaintext);
+            if retry {
+                let flags = veil_proto::ipc::IPC_SEND_FLAG_LOCAL_BOUNDED_RELIABLE
+                    | veil_proto::ipc::IPC_SEND_FLAG_LOCAL_RETRY_VIA_RELAY;
+                body[AppIpcSendPayload::FLAGS_RANGE].copy_from_slice(&flags.to_be_bytes());
+            }
+
+            let mut wh = sink().await;
+            handle_ipc_send(&mut SendReply::Inline(&mut wh), &body, &ctx)
+                .await
+                .unwrap();
+
+            let copies = fx.taken();
+            assert_eq!(copies.len(), 1);
+            let (hop, frame) = &copies[0];
+            assert_eq!(*hop, expected);
+            let forward =
+                veil_proto::delivery::ForwardPayload::decode(&frame[veil_proto::HEADER_SIZE..])
+                    .unwrap();
+            assert_eq!(
+                forward.envelope.recipient,
+                veil_proto::recipient::Recipient::specific(device, PEER_INSTANCE)
+            );
+            let opened = fx
+                .peer
+                .open_payload(&ME, &forward.envelope.payload, veil_util::unix_secs_now_u64())
+                .unwrap();
+            assert!(opened.authenticated);
+            assert_eq!(opened.plaintext, plaintext);
+        }
+    }
+
+    #[tokio::test]
     async fn pending_message_retry_uses_relay_without_a_session_instance_hint() {
         for (retry, relay_available) in [(false, true), (true, true), (true, false)] {
             let fx = fixture(if relay_available {
@@ -6063,7 +6145,7 @@ mod ratchet_send_tests {
                 &request,
                 epoch,
                 tokio::time::Instant::now() + std::time::Duration::from_secs(30),
-                false,
+                FamilyRelayMode::Ordinary,
                 veil_proto::priority::INTERACTIVE,
                 Some(&direct),
             )
