@@ -3346,6 +3346,30 @@ fn mobile_recipient_keeps_working_relays_and_repairs_changed_sessions() {
         configured_target,
     ));
 
+    // A mobile network change retires every session before dialing again.
+    // Preserve the advertised slots through the gap and register each relay
+    // on its new session. The exact same set can keep its signed records.
+    let before_disconnect = ads();
+    for relay in candidates {
+        wlock!(registry).unregister(&[relay; 32]);
+    }
+    recheck(&mut registrations);
+    assert!(registrations.is_empty());
+    assert_eq!(lock!(anonymity.rendezvous_publisher_entries).len(), 3);
+    assert_eq!(
+        super::super::NodeRuntime::publish_live_rendezvous_ads(
+            &anonymity, &identity, &sovereign, &dht, &logger, &registry,
+        ),
+        0,
+    );
+    let mut returning = [first_relay, third_relay, spare_relay].map(connect);
+    recheck(&mut registrations);
+    for outbox in &mut returning {
+        received_registration(outbox);
+    }
+    assert_eq!(registrations.len(), 3);
+    assert_eq!(ads(), before_disconnect);
+
     // A queued control frame alone is insufficient. With every publisher
     // slot taken by unrelated services, none of these relays can be advertised.
     lock!(anonymity.rendezvous_publisher_entries).clear();

@@ -1005,6 +1005,15 @@ fn rendezvous_recipient_recheck(
         registrations,
         keep_working,
     );
+    if keep_working && targets.is_empty() && !rlock!(session_tx_registry).has_at_least_live_peers(1)
+    {
+        // There is no live registration during a mobile outage. Keep the
+        // last publisher rows in their slots until there is a session to
+        // choose from. Otherwise periodic publication shrinks the generation
+        // locally, then re-signs the same routes when the sessions return.
+        registrations.clear();
+        return;
+    }
     // Queue registrations for the new set before publishing its ads. If a
     // queue is unavailable, keep a working relay lower in the list. Existing
     // sessions remain available to senders with older ads.
