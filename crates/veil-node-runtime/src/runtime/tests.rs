@@ -5688,6 +5688,7 @@ async fn punched_outbound_registration_lives_with_runner_and_cancellation() {
                 flags: 0,
                 extra_flags: 0,
                 extra_flags2: 0,
+                extra_flags3: 0,
                 discovery_mode: 0,
             },
             remote_attach: AttachPayload {

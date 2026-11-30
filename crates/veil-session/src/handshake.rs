@@ -685,6 +685,7 @@ where
                     let remote_caps_stated = stated_caps.is_some();
                     let remote_capabilities = stated_caps.unwrap_or(CapabilitiesPayload {
                         extra_flags2: 0,
+                        extra_flags3: 0,
                         roles_supported: 0,
                         flags: 0,
                         extra_flags: 0,
@@ -850,6 +851,7 @@ where
                 };
                 let remote_capabilities = stated_caps.unwrap_or(CapabilitiesPayload {
                     extra_flags2: 0,
+                    extra_flags3: 0,
                     roles_supported: 0,
                     flags: 0,
                     extra_flags: 0,
@@ -1217,7 +1219,7 @@ fn local_capabilities(
     if !dht_service {
         caps.flags |= cap_flags::NO_DHT_SERVICE;
         if cfg!(any(target_os = "android", target_os = "ios")) && role == NodeRole::Leaf {
-            caps.extra_flags2 |= veil_proto::session::cap_extra_flags2::REDUCE_ROUTE_GOSSIP;
+            caps.extra_flags3 |= veil_proto::session::cap_extra_flags3::REDUCE_ROUTE_GOSSIP;
         }
     }
     // advertise SUPPORTS_HYBRID_KEX iff we
@@ -1255,8 +1257,8 @@ fn local_capabilities(
     caps.extra_flags2 |= veil_proto::session::cap_extra_flags2::SUPPORTS_AUXILIARY_RECORDS;
     caps.extra_flags2 |= veil_proto::session::cap_extra_flags2::SUPPORTS_AUXILIARY_APP_STREAMS;
     caps.extra_flags2 |= veil_proto::session::cap_extra_flags2::SUPPORTS_AUXILIARY_ONLY;
-    caps.extra_flags2 |= veil_proto::session::cap_extra_flags2::SUPPORTS_REDUCED_ROUTE_GOSSIP;
-    caps.extra_flags2 |= veil_proto::session::cap_extra_flags2::SUPPORTS_COMPACT_CIRCUIT_KEEPALIVE;
+    caps.extra_flags3 |= veil_proto::session::cap_extra_flags3::SUPPORTS_REDUCED_ROUTE_GOSSIP;
+    caps.extra_flags3 |= veil_proto::session::cap_extra_flags3::SUPPORTS_COMPACT_CIRCUIT_KEEPALIVE;
     caps
 }
 

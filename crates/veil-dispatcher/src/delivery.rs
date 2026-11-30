@@ -4203,6 +4203,7 @@ mod tests {
             },
             remote_capabilities: veil_proto::session::CapabilitiesPayload {
                 extra_flags2: 0,
+                extra_flags3: 0,
                 roles_supported: role_bits::CORE,
                 flags: cap_flags::SUPPORTS_SOVEREIGN_IDENTITY,
                 extra_flags: 0,
@@ -4304,6 +4305,7 @@ mod tests {
             },
             remote_capabilities: veil_proto::session::CapabilitiesPayload {
                 extra_flags2: 0,
+                extra_flags3: 0,
                 roles_supported: role_bits::CORE,
                 flags: cap_flags::SUPPORTS_SOVEREIGN_IDENTITY,
                 extra_flags: 0,
@@ -4449,6 +4451,7 @@ mod tests {
             },
             remote_capabilities: veil_proto::session::CapabilitiesPayload {
                 extra_flags2: 0,
+                extra_flags3: 0,
                 roles_supported: role_bits::CORE,
                 flags: cap_flags::SUPPORTS_SOVEREIGN_IDENTITY,
                 extra_flags: 0,
@@ -5151,6 +5154,7 @@ mod ratchet_terminal_tests {
                 },
                 remote_capabilities: CapabilitiesPayload {
                     extra_flags2: 0,
+                    extra_flags3: 0,
                     roles_supported: 1,
                     flags: 0,
                     extra_flags: 0,
