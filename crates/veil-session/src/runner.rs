@@ -4804,18 +4804,14 @@ impl SessionRunner {
                     // never fires; the outbox rx stays alive
                     // (`SessionTxRegistry::has_session` ⇒ true) and EVERY reconnect
                     // from that peer is deduped (the observed 3000+/peer storm).
-                    // `liveness_ceiling_elapsed` ignores swaps — it tracks only
-                    // genuine peer frames — so a peer that has sent nothing real for
-                    // 3×idle_timeout is torn down unconditionally, releasing the tx
-                    // so the next reconnect succeeds. Mesh-safe by construction: a
-                    // live mesh session receives genuine keepalive frames every
-                    // `keepalive_interval` (≤ idle_timeout), so its genuine-RX ticker
-                    // never ages into the ceiling.
+                    // The ceiling considers real peer data and responses to our
+                    // own probes. Swaps and one-way keepalives alone cannot
+                    // prevent the teardown that releases the tx for reconnect.
                     if timers.liveness_ceiling_elapsed(now) {
                         self.logger.warn(
                             "session.liveness_ceiling",
                             format!(
-                                "peer_id={} — no genuine frame past the liveness ceiling; \
+                                "peer_id={} — no peer data or probe reply past the liveness ceiling; \
                                  reaping zombie session to release its tx",
                                 hex_short(&self.peer_id),
                             ),
@@ -6510,6 +6506,9 @@ impl SessionRunner {
                         let body = &event.frame[veil_proto::header::HEADER_SIZE..];
                         if Self::consume_rpc_response(&header, body, &mut pending_responses) { continue; }
                         if header.family == FrameFamily::Control as u8 && header.msg_type == ControlMsg::KeepaliveAck as u16 {
+                            if pending_keepalive_probe.is_armed() {
+                                timers.note_keepalive_ack(event.received_at);
+                            }
                             pending_keepalive_probe.clear(); keepalive_probe_trigger.clear();
                             keepalive_swap_attempts = 0; keepalive_last_probe_spawned = false;
                         }
@@ -7047,6 +7046,9 @@ impl SessionRunner {
             if header.family == FrameFamily::Control as u8
                 && header.msg_type == ControlMsg::KeepaliveAck as u16
             {
+                if pending_keepalive_probe.is_armed() {
+                    timers.note_keepalive_ack(tokio::time::Instant::now());
+                }
                 self.logger.debug(
                     "session.keepalive.ack_received",
                     format!(

@@ -7,9 +7,9 @@
 //!   (idle-timeout ticker; stage (c.2) rx-stall threshold; sole input
 //!   to the `now - last_rx >= idle_timeout` check at runner.rs:1416)
 //! * `last_genuine_rx` — last successful frame-byte read ONLY (swaps
-//!   excluded); input to the hard liveness ceiling
-//!   (`liveness_ceiling_elapsed`) that reaps a session whose peer is
-//!   gone but whose `last_rx` a hot-standby swap-loop keeps refreshing
+//!   excluded); used with `last_probe_ack` by the hard liveness ceiling
+//! - `last_probe_ack` — last reply to an outstanding keepalive; proves
+//!   a quiet session still works in both directions
 //! * `next_keepalive` — scheduled time of the next outbound Keepalive
 //!   (jittered to defeat per-session timing fingerprints)
 //! * `next_cover` — scheduled time of the next outbound cover-Padding
@@ -52,8 +52,8 @@ use tokio::time::Instant;
 use crate::runner::{COVER_TRAFFIC_INTERVAL, jitter_cover_interval, jitter_keepalive_interval};
 
 /// Hard liveness ceiling as a multiple of `idle_timeout`. A session that has
-/// received NO genuine peer frame for this many idle-windows is torn down
-/// unconditionally — the backstop for the M5 zombie where a hot-standby swap
+/// received neither peer data nor a reply to a local probe for this many
+/// idle windows is torn down — the backstop for the zombie where a hot-standby swap
 /// keeps resetting `last_rx` (so the normal idle timeout never fires) while the
 /// NAT'd peer is actually gone. 3× the idle window sits well past any legitimate
 /// swap's first-frame latency (a live transport sees a keepalive every
@@ -109,6 +109,7 @@ pub struct SessionTimers {
     /// lets a doomed swap-loop mask a dead peer forever. `last_genuine_rx` ignores
     /// swaps, so [`Self::liveness_ceiling_elapsed`] can reap that zombie.
     last_genuine_rx: Instant,
+    last_probe_ack: Instant,
     /// Last REALTIME-priority frame seen in EITHER direction (media TX
     /// enqueue or media RX on the ordered stream). `None` until the
     /// first realtime frame — plain sessions never enter accelerated
@@ -138,6 +139,7 @@ impl SessionTimers {
         Self {
             last_rx: now,
             last_genuine_rx: now,
+            last_probe_ack: now,
             last_realtime: None,
             next_keepalive: now + jitter_keepalive_interval(keepalive_interval),
             next_cover: now + cover_interval,
@@ -213,14 +215,12 @@ impl SessionTimers {
     }
 
     /// Hard liveness ceiling: has [`LIVENESS_CEILING_MULTIPLE`]×idle_timeout
-    /// elapsed since the last GENUINE peer frame? Unlike [`Self::idle_timeout_elapsed`]
-    /// this ignores transport swaps (`note_swap`), so a hot-standby probe-loop
-    /// against a peer that is actually gone can no longer keep the session alive
-    /// indefinitely. Gated on `idle_enabled` (same configuration switch as the
-    /// idle timeout) so keepalive-disabled relay/test sessions are unaffected.
+    /// elapsed since the last peer data or reply to our probe? Swaps and
+    /// one-way keepalives cannot keep a dead peer alive. A quiet link that
+    /// still answers our probes is healthy.
     pub fn liveness_ceiling_elapsed(&self, now: Instant) -> bool {
         self.idle_enabled
-            && now.duration_since(self.last_genuine_rx)
+            && now.duration_since(self.last_genuine_rx.max(self.last_probe_ack))
                 >= self.idle_timeout * LIVENESS_CEILING_MULTIPLE
     }
 
@@ -244,18 +244,22 @@ impl SessionTimers {
     }
 
     /// Mark a GENUINE DATA-frame event (never a keepalive / cover frame).
-    /// Resets BOTH `last_rx` and `last_genuine_rx` — this is the only inbound
-    /// signal that resets the liveness ceiling and the keepalive-probe
-    /// teardown's staleness check.
+    /// Resets BOTH `last_rx` and `last_genuine_rx`. Only data resets the
+    /// keepalive-probe teardown's staleness check.
     pub fn note_frame_received(&mut self, now: Instant) {
         self.last_rx = self.last_rx.max(now);
         self.last_genuine_rx = self.last_genuine_rx.max(now);
     }
 
+    /// Record an authenticated response to our outstanding probe. Keep the
+    /// data age used by the independent probe-timeout test unchanged.
+    pub fn note_keepalive_ack(&mut self, now: Instant) {
+        self.last_probe_ack = self.last_probe_ack.max(now);
+    }
+
     /// Mark a transport-swap event. Resets `last_rx` (the new transport deserves
     /// a fresh idle window) but DELIBERATELY NOT `last_genuine_rx`: a swap is our
-    /// own recovery activity, not proof the peer is reachable. Only a real frame
-    /// (`note_frame_received`) advances the genuine-RX ticker, so a doomed
+    /// own recovery activity, not proof the peer is reachable. A doomed
     /// swap-loop still trips [`Self::liveness_ceiling_elapsed`]. Any previously-
     /// fired stall trigger is cleared (caller's responsibility).
     pub fn note_swap(&mut self, now: Instant) {
@@ -543,6 +547,20 @@ mod tests {
         // ...so at 15 s (was the ceiling) we're fine, and only 3×idle LATER trips.
         assert!(!timers.liveness_ceiling_elapsed(t0 + Duration::from_secs(15)));
         assert!(timers.liveness_ceiling_elapsed(t0 + Duration::from_secs(29)));
+    }
+
+    #[tokio::test]
+    async fn probe_ack_refreshes_the_ceiling_without_hiding_data_staleness() {
+        let mut timers = SessionTimers::new(Duration::from_secs(1), Duration::from_secs(5));
+        let start = timers.last_genuine_rx();
+        timers.note_keepalive_ack(start + Duration::from_secs(10));
+        timers.note_swap(start + Duration::from_secs(12));
+        assert_eq!(
+            timers.genuine_rx_age(start + Duration::from_secs(16)),
+            Duration::from_secs(16)
+        );
+        assert!(!timers.liveness_ceiling_elapsed(start + Duration::from_secs(24)));
+        assert!(timers.liveness_ceiling_elapsed(start + Duration::from_secs(25)));
     }
 
     #[tokio::test]
