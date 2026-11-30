@@ -65,6 +65,10 @@ use crate::mlkem_cert_store::{CertRecall, MlKemCertStore};
 /// at ~9 sec in the worst case.
 const DEFAULT_STEP_TIMEOUT: Duration = Duration::from_secs(3);
 
+/// A cold document miss may be decided by the first round of replica replies.
+/// Give that round a short head start before speculating on its registry.
+const COLD_REGISTRY_HEDGE: Duration = Duration::from_millis(120);
+
 /// Independent instance slots may wait on silent replicas. Walk a bounded
 /// number together so a full 16-instance registry needs four certificate
 /// windows rather than sixteen, without changing any replica's freshness
@@ -1519,13 +1523,15 @@ impl DhtMlKemEkResolver {
     /// returns the ones that verified, and empty only when none did.
     pub async fn fetch_verified_certs(&self, target_node_id: [u8; 32]) -> ResolvedCerts {
         let started = veil_session::rt_trace::rt_trace_enabled().then(std::time::Instant::now);
+        let doc_key = IdentityDocument::dht_key(&target_node_id);
         let reg_key = InstanceRegistry::dht_key(&target_node_id);
-        // Both record keys are known at the outset. Start the registry walk
-        // during the document walk, but wait for the document's authorization
-        // checkpoint before verifying, storing or following any registry row.
-        // Overlapping sends can use the same raw replica replies for this key.
-        let registry_wave =
-            RecordWalkLease::try_new(&self.record_walks, reg_key, self.step_timeout);
+        let cold = self.dht.get_local(&doc_key).is_none()
+            && self
+                .cert_store
+                .document_floor
+                .current(&target_node_id)
+                .is_none();
+        let document_ready = tokio::sync::Notify::new();
         let records = tokio::try_join!(
             async {
                 let doc = self.fetch_verified_document(target_node_id, None).await;
@@ -1536,9 +1542,21 @@ impl DhtMlKemEkResolver {
                     doc.is_some(),
                     usize::from(doc.is_some()),
                 );
-                doc.ok_or(())
+                let doc = doc.ok_or(())?;
+                document_ready.notify_one();
+                Ok::<_, ()>(doc)
             },
             async {
+                if cold && self.step_timeout > COLD_REGISTRY_HEDGE {
+                    // A fast document miss cancels this branch without sending
+                    // registry requests. A verified document releases the
+                    // hedge immediately, and a slow replica still gets an
+                    // overlapping registry walk with its full reply window.
+                    let _ =
+                        tokio::time::timeout(COLD_REGISTRY_HEDGE, document_ready.notified()).await;
+                }
+                let registry_wave =
+                    RecordWalkLease::try_new(&self.record_walks, reg_key, self.step_timeout);
                 let registries = RecordWalkLease::collect(
                     registry_wave.as_ref(),
                     self.step_timeout,
@@ -1557,10 +1575,10 @@ impl DhtMlKemEkResolver {
                     !registries.is_empty(),
                     registries.len(),
                 );
-                Ok(registries)
+                Ok((registries, registry_wave))
             },
         );
-        let Ok((doc, mut registries)) = records else {
+        let Ok((doc, (mut registries, registry_wave))) = records else {
             return ResolvedCerts::stopped_at(ResolveStage::DocumentUnresolved);
         };
         let Ok(now) = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH) else {
@@ -1568,8 +1586,8 @@ impl DhtMlKemEkResolver {
         };
         let now_unix = now.as_secs();
 
-        // The mirror may have received a newer copy while the document
-        // finished authorizing. Compare it with the prefetched replies.
+        // Verify, store and follow registry rows only after the document is
+        // authorized. The mirror may have received a newer copy in the interim.
         if let Some(local) = self.dht.get_local(&reg_key)
             && !registries.contains(&local)
         {
@@ -4809,6 +4827,67 @@ mod tests {
             assert_eq!(resolver.dht.get_local(&key), Some(expected.encode()));
         }
         assert!(lock!(resolver.pending_recursive).is_empty());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn cold_family_registry_follows_early_document_evidence_or_hedges() {
+        let next_request = |outbox: &mut veil_session::FrameOutbox| {
+            let (_, frame) = outbox.try_recv().expect("expected one metadata request");
+            assert!(outbox.try_recv().is_err());
+            RecursiveQueryPayload::decode(&frame[veil_proto::HEADER_SIZE..]).unwrap()
+        };
+        for scenario in ["missing", "verified", "slow"] {
+            let signer = current_cert_signer(0x67);
+            let target = signer.doc.node_id;
+            let resolver = make_test_resolver(Arc::new(KademliaService::new([1; 32])));
+            let mut outbox = wlock!(resolver.session_tx_registry).register([0x91; 32]);
+            let mut lookup = Box::pin(resolver.fetch_verified_certs(target));
+            let start = tokio::time::Instant::now();
+            assert!(poll_family_to_stall(lookup.as_mut()).is_pending());
+            let document = next_request(&mut outbox);
+            assert_eq!(document.target_key, IdentityDocument::dht_key(&target));
+            let reply = |request: &RecursiveQueryPayload, bytes: Vec<u8>| {
+                lock!(resolver.pending_recursive)
+                    .remove(&request.query_id)
+                    .unwrap()
+                    .tx
+                    .send(bytes)
+                    .unwrap();
+            };
+
+            if scenario == "missing" {
+                reply(&document, Vec::new());
+                let result = lookup.await;
+                assert_eq!(result.stage, ResolveStage::DocumentUnresolved);
+                assert!(outbox.try_recv().is_err());
+            } else {
+                if scenario == "verified" {
+                    reply(&document, signer.doc.encode());
+                } else {
+                    tokio::time::advance(COLD_REGISTRY_HEDGE).await;
+                }
+                assert!(poll_family_to_stall(lookup.as_mut()).is_pending());
+                let registry = next_request(&mut outbox);
+                assert_eq!(registry.target_key, InstanceRegistry::dht_key(&target));
+                if scenario == "slow" {
+                    assert!(lock!(resolver.pending_recursive).contains_key(&document.query_id));
+                    reply(&document, signer.doc.encode());
+                }
+                reply(&registry, Vec::new());
+                let result = lookup.await;
+                assert_eq!(result.stage, ResolveStage::RegistryUnresolved);
+            }
+            assert_eq!(
+                start.elapsed(),
+                if scenario == "slow" {
+                    COLD_REGISTRY_HEDGE
+                } else {
+                    Duration::ZERO
+                }
+            );
+            assert!(lock!(resolver.pending_recursive).is_empty());
+            assert!(lock!(resolver.record_walks).is_empty());
+        }
     }
 
     #[tokio::test]
