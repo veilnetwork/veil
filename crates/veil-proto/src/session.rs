@@ -430,8 +430,9 @@ pub mod cap_extra_flags2 {
 
 pub mod cap_extra_flags3 {
     /// A leaf asks its neighbor to omit unsolicited routes and
-    /// churn-triggered peer samples about other nodes. Directed discovery
-    /// and the neighbor's own reachability announcements remain available.
+    /// churn-triggered peer samples about other nodes, and to send it route
+    /// requests only for the leaf itself or a known route through it. Directed
+    /// discovery and the neighbor's own announcements remain available.
     pub const REDUCE_ROUTE_GOSSIP: u8 = 1;
     /// This peer can honor an authenticated leaf's `REDUCE_ROUTE_GOSSIP`
     /// preference. This advertises support, independent of its own preference.

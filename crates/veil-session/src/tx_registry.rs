@@ -1268,6 +1268,22 @@ impl SessionTxRegistry {
         });
     }
 
+    /// Forward a route search to peers that offer discovery and to any
+    /// reduced-feed peer that is the destination or a known next hop.
+    pub fn forward_route_request(
+        &self,
+        ingress: &NodeIdBytes,
+        target: &NodeIdBytes,
+        known_hops: &[NodeIdBytes],
+        priority: u8,
+        bytes: veil_bufpool::PooledShared,
+    ) {
+        self.send_to_matching(priority, bytes, |peer, entry| {
+            peer != ingress
+                && (!entry.reduced_route_gossip || peer == target || known_hops.contains(peer))
+        });
+    }
+
     /// Send a route change to peers that queried this destination and, for
     /// routes previously announced as gossip, to those taking the full feed.
     pub fn send_route_gossip_except(

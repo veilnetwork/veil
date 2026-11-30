@@ -794,11 +794,6 @@ impl FrameDispatcher {
             // still send it floods, but it must not amplify those into a new
             // search across all of its sessions.
             let directed_only = !self.serves_route_discovery();
-            let cached_hop = if directed_only && ttl > 1 {
-                rlock!(self.route_cache).lookup(&p.target_node_id)
-            } else {
-                None
-            };
             // Rate-limit fan-out: a peer that sends RouteRequests faster than
             // MAX_DHT_OPS_PER_PEER_PER_WINDOW cannot amplify traffic to all peers.
             // Audit batch 2026-05-24: emit Violation instead of silent drop so
@@ -843,14 +838,18 @@ impl FrameDispatcher {
                 ) {
                     return DispatchResult::NoResponse;
                 }
+                let cached_hops = if fwd.ttl > 0 {
+                    rlock!(self.route_cache).lookup_all(&fwd.target_node_id)
+                } else {
+                    Vec::new()
+                };
                 let registry = rlock!(reg);
                 let priority = veil_proto::header::priority::BACKGROUND;
                 if directed_only || fwd.ttl == 0 {
                     // A final hop cannot use a cached relay. Avoid bouncing
                     // a request back to its ingress even on a known route.
-                    let next_hop = [Some(fwd.target_node_id), cached_hop]
-                        .into_iter()
-                        .flatten()
+                    let next_hop = std::iter::once(fwd.target_node_id)
+                        .chain(cached_hops.first().copied())
                         .find(|hop| {
                             hop != peer_id.as_bytes() && registry.get_sender(hop).is_some()
                         });
@@ -864,8 +863,10 @@ impl FrameDispatcher {
                     }
                 } else {
                     registry.note_route_request(peer_id.as_bytes(), fwd.target_node_id, false);
-                    registry.send_to_all_except_with_priority(
+                    registry.forward_route_request(
                         peer_id.as_bytes(),
+                        &fwd.target_node_id,
+                        &cached_hops,
                         priority,
                         veil_bufpool::pooled_shared_from_vec(frame),
                     );
@@ -3696,11 +3697,34 @@ mod route_snapshot_tests {
         assert!(ordinary.contains(&RoutingMsg::RouteWithdraw));
 
         let header = FrameHeader::new(FrameFamily::Routing as u8, RoutingMsg::RouteRequest as u16);
+        let unrelated = RouteRequestPayload {
+            requester_node_id: legacy,
+            target_node_id: [0x69; 32],
+            request_id: 3,
+            ttl: 7,
+            signature: [0u8; 64],
+        };
+        assert!(matches!(
+            core.dispatch_routing(&header, &unrelated.encode(), legacy.into()),
+            DispatchResult::NoResponse
+        ));
+        assert!(mobile_frames.try_recv().is_err());
+        wlock!(core.route_cache).insert(unrelated.target_node_id, mobile, 100, 2);
+        let via_mobile = RouteRequestPayload {
+            request_id: 4,
+            ..unrelated
+        };
+        assert!(matches!(
+            core.dispatch_routing(&header, &via_mobile.encode(), legacy.into()),
+            DispatchResult::NoResponse
+        ));
+        assert_eq!(drain_routes(&mut mobile_frames), [RoutingMsg::RouteRequest]);
+
         let request = RouteRequestPayload {
             requester_node_id: legacy,
             target_node_id: mobile,
             request_id: 1,
-            ttl: 1,
+            ttl: 7,
             signature: [0u8; 64],
         };
         assert!(matches!(
