@@ -1337,16 +1337,9 @@ impl DhtMlKemEkResolver {
             },
             async {
                 Ok::<_, ()>(
-                    recursive_key_material_candidates(
-                        &self.dht,
-                        &self.session_tx_registry,
-                        &self.pending_recursive,
-                        self.local_node_id,
-                        cert_key,
-                        self.step_timeout,
-                        veil_proto::budget::DHT_REPLICATION_K,
-                        |bytes| MlKemKeyCert::decode(bytes).is_ok(),
-                    )
+                    self.collect_key_material_candidates(cert_key, |bytes| {
+                        MlKemKeyCert::decode(bytes).is_ok()
+                    })
                     .await,
                 )
             },
@@ -1524,30 +1517,65 @@ impl DhtMlKemEkResolver {
     /// returns the ones that verified, and empty only when none did.
     pub async fn fetch_verified_certs(&self, target_node_id: [u8; 32]) -> ResolvedCerts {
         let started = veil_session::rt_trace::rt_trace_enabled().then(std::time::Instant::now);
-        let Some(doc) = self.fetch_verified_document(target_node_id, None).await else {
-            self.trace_resolve_stage(&target_node_id, "family_document", started, false, 0);
+        let reg_key = InstanceRegistry::dht_key(&target_node_id);
+        // Both record keys are known at the outset. Start the registry walk
+        // during the document walk, but wait for the document's authorization
+        // checkpoint before verifying, storing or following any registry row.
+        let records = tokio::try_join!(
+            async {
+                let doc = self.fetch_verified_document(target_node_id, None).await;
+                self.trace_resolve_stage(
+                    &target_node_id,
+                    "family_document",
+                    started,
+                    doc.is_some(),
+                    usize::from(doc.is_some()),
+                );
+                doc.ok_or(())
+            },
+            async {
+                let registries = self
+                    .collect_key_material_candidates(reg_key, |bytes| {
+                        InstanceRegistry::decode(bytes)
+                            .is_ok_and(|reg| reg.node_id == target_node_id)
+                    })
+                    .await;
+                self.trace_resolve_stage(
+                    &target_node_id,
+                    "family_registry_candidates",
+                    started,
+                    !registries.is_empty(),
+                    registries.len(),
+                );
+                Ok(registries)
+            },
+        );
+        let Ok((doc, mut registries)) = records else {
             return ResolvedCerts::stopped_at(ResolveStage::DocumentUnresolved);
         };
-        self.trace_resolve_stage(&target_node_id, "family_document", started, true, 1);
         let Ok(now) = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH) else {
             return ResolvedCerts::default();
         };
         let now_unix = now.as_secs();
 
-        let reg_key = InstanceRegistry::dht_key(&target_node_id);
+        // The mirror may have received a newer copy while the document
+        // finished authorizing. Compare it with the prefetched replies.
+        if let Some(local) = self.dht.get_local(&reg_key)
+            && !registries.contains(&local)
+        {
+            registries.push(local);
+        }
         let started = veil_session::rt_trace::rt_trace_enabled().then(std::time::Instant::now);
-        let Some(reg) = self
-            .dht_get_freshest(
-                reg_key,
-                |b| {
-                    InstanceRegistry::decode(b).ok().filter(|r| {
-                        r.node_id == target_node_id && verify_instance_registry_sig(r, &doc)
-                    })
-                },
-                registry_freshness,
-            )
-            .await
-        else {
+        let Some(reg) = self.select_freshest_candidate(
+            reg_key,
+            registries,
+            |b| {
+                InstanceRegistry::decode(b).ok().filter(|r| {
+                    r.node_id == target_node_id && verify_instance_registry_sig(r, &doc)
+                })
+            },
+            registry_freshness,
+        ) else {
             self.trace_resolve_stage(&target_node_id, "family_registry", started, false, 0);
             self.log_dbg("mlkem_resolver.registry.dht_miss", &target_node_id, "");
             return ResolvedCerts::stopped_at(ResolveStage::RegistryUnresolved);
@@ -1794,7 +1822,18 @@ impl DhtMlKemEkResolver {
         decode_verify: impl Fn(&[u8]) -> Option<T>,
         freshness: impl Fn(&T) -> (u64, u64),
     ) -> Option<T> {
-        let candidates = recursive_key_material_candidates(
+        let candidates = self
+            .collect_key_material_candidates(key, |bytes| decode_verify(bytes).is_some())
+            .await;
+        self.select_freshest_candidate(key, candidates, decode_verify, freshness)
+    }
+
+    async fn collect_key_material_candidates(
+        &self,
+        key: [u8; 32],
+        is_candidate: impl Fn(&[u8]) -> bool,
+    ) -> Vec<Vec<u8>> {
+        recursive_key_material_candidates(
             &self.dht,
             &self.session_tx_registry,
             &self.pending_recursive,
@@ -1802,10 +1841,9 @@ impl DhtMlKemEkResolver {
             key,
             self.step_timeout,
             veil_proto::budget::DHT_REPLICATION_K,
-            |b| decode_verify(b).is_some(),
+            is_candidate,
         )
-        .await;
-        self.select_freshest_candidate(key, candidates, decode_verify, freshness)
+        .await
     }
 
     /// Called only with the final verifier, including the current authorized
@@ -4778,25 +4816,29 @@ mod tests {
     // locally: freshest-wins must still give that replica its normal window.
     #[tokio::test(start_paused = true)]
     async fn family_walk_silent_replica_fits_the_ordinary_source_budget() {
-        let count = veil_proto::instance_registry::MAX_INSTANCES as u8;
-        let (resolver, doc, instances, _) = family_walk_fixture(count);
-        let _rx = wlock!(resolver.session_tx_registry).register([0x91; 32]);
-        let start = tokio::time::Instant::now();
-        let got = tokio::time::timeout(
-            Duration::from_secs(30),
-            resolver.fetch_verified_certs(doc.node_id),
-        )
-        .await;
-        assert!(lock!(resolver.pending_recursive).is_empty());
-        let got = got.expect("valid family must resolve before the source budget is spent");
-        assert_eq!(got.certs.len(), instances.len());
-        assert_eq!(got.unknown_devices, 0);
-        assert_eq!(got.expired_devices, 0);
-        // Two metadata windows + four waves of four certificate windows.
-        assert_eq!(start.elapsed(), Duration::from_secs(18));
-        for (cert, instance) in got.certs.iter().zip(instances) {
-            assert_eq!(cert.instance_id, instance.instance_id);
-            assert_eq!(cert.cert_version, 1);
+        for (count, seconds) in [
+            (1, 6),
+            (veil_proto::instance_registry::MAX_INSTANCES as u8, 15),
+        ] {
+            let (resolver, doc, instances, _) = family_walk_fixture(count);
+            let _rx = wlock!(resolver.session_tx_registry).register([0x91; 32]);
+            let start = tokio::time::Instant::now();
+            let got = tokio::time::timeout(
+                Duration::from_secs(30),
+                resolver.fetch_verified_certs(doc.node_id),
+            )
+            .await;
+            assert!(lock!(resolver.pending_recursive).is_empty());
+            let got = got.expect("valid family must resolve before the source budget is spent");
+            assert_eq!(got.certs.len(), instances.len());
+            assert_eq!(got.unknown_devices, 0);
+            assert_eq!(got.expired_devices, 0);
+            // One shared metadata window followed by the certificate waves.
+            assert_eq!(start.elapsed(), Duration::from_secs(seconds));
+            for (cert, instance) in got.certs.iter().zip(instances) {
+                assert_eq!(cert.instance_id, instance.instance_id);
+                assert_eq!(cert.cert_version, 1);
+            }
         }
     }
 
