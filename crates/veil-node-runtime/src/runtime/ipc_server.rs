@@ -18,6 +18,7 @@ use std::sync::Arc;
 
 use crate::builtin::PushTrigger;
 use veil_ipc::{IpcServer, path::default_ipc_socket_path};
+use veil_util::lock;
 
 use super::ipc_bridges::{MailboxIpcBridge, OutboxIpcBridge, RendezvousPushEnvelopeForwarder};
 use super::push_tasks::{
@@ -143,18 +144,19 @@ impl NodeRuntime {
             // In-network deposit WAKE sender: on a stored deposit, send a
             // tiny empty datagram to the receiver's wake endpoint over its
             // LIVE direct session with this relay (SessionTxRegistry is the
-            // liveness test — no session, no frame). Debounced per receiver
-            // so a backlog flush can't storm a client; a dropped wake only
-            // costs latency (the poll schedule still drains). No new
-            // linkage: the relay already stores deposits addressed to R's
-            // public node_id AND authenticates R's session; the timing
-            // profile equals the live-introduce forward it performs anyway.
-            let wake_sender = crate::builtin::mailbox::mailbox_wake_sender(Arc::new(
-                veil_session::glue::SessionTxBroadcaster::new(Arc::clone(
-                    &self.session_tx_registry,
-                ))
-                .with_sessions(Arc::clone(&self.session_registry)),
-            ));
+            // liveness test — no session, no frame). Wait briefly for a
+            // congested session's queue, coalesced per recipient device.
+            let sessions = Arc::clone(&self.session_registry);
+            let wake_sender = crate::builtin::mailbox::mailbox_wake_sender(
+                Arc::clone(&self.session_tx_registry),
+                move |identity| {
+                    lock!(sessions)
+                        .peer_ids_for_identity(&veil_cfg::NodeId::from(*identity))
+                        .into_iter()
+                        .map(|(_, peer)| peer)
+                        .collect()
+                },
+            );
             crate::builtin::spawn_mailbox_app_service(
                 host,
                 app_ctx,
