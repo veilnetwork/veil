@@ -48,7 +48,7 @@ int main() {
   };
   const auto select = [](Adm& adm, const char* id, int& remembered) {
     return veil_media::SelectAudioOutput(
-        &adm, id, remembered, [&] { return adm.SetDefault(); });
+        &adm, id, remembered, false, [&] { return adm.SetDefault(); });
   };
   {
     Adm adm; int remembered = 5;

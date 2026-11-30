@@ -4535,7 +4535,10 @@ int veil_media_engine_select_audio_output(VeilMediaEngine* engine,
   webrtc::AudioDeviceModule* adm = engine->ws->adm.get();
   bool ok = false;
   run_on_adm_thread([&] {
-    ok = veil_media::SelectAudioOutput(adm, id, g_chosen_playout, [&] {
+    const bool playout_requested =
+        engine->audio_running.load() && engine->playout_start_result >= 0;
+    ok = veil_media::SelectAudioOutput(adm, id, g_chosen_playout,
+                                      playout_requested, [&] {
 #if defined(_WIN32)
       auto rc = adm->SetPlayoutDevice(webrtc::AudioDeviceModule::kDefaultDevice);
       if (rc != 0) {

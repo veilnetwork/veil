@@ -22,11 +22,12 @@ with tempfile.TemporaryDirectory(prefix="veil-audio-output-", dir=os.environ.get
     start = engine.index("int veil_media_engine_select_audio_output(")
     end = engine.index("\nchar* veil_media_engine_get_stats(", start)
     (Path(tmp) / "selected_output.inc").write_text(engine[start:end])
-    binary = Path(tmp) / "audio-output-ffi-selection"
-    subprocess.run([
-        *shlex.split(os.environ.get("CXX", "c++")),
-        "-std=c++17", "-Wall", "-Wextra", "-Werror",
-        "-I" + str(root / "src"), "-I" + tmp,
-        str(root / "test/audio_output_ffi_selection_smoke.cc"), "-o", str(binary),
-    ], check=True)
-    subprocess.run([str(binary)], check=True)
+    for platform, flags in [("default", []), ("windows", ["-DVEIL_TEST_WINDOWS_OUTPUT"])]:
+        binary = Path(tmp) / f"audio-output-ffi-{platform}"
+        subprocess.run([
+            *shlex.split(os.environ.get("CXX", "c++")),
+            "-std=c++17", "-Wall", "-Wextra", "-Werror", *flags,
+            "-I" + str(root / "src"), "-I" + tmp,
+            str(root / "test/audio_output_ffi_selection_smoke.cc"), "-o", str(binary),
+        ], check=True)
+        subprocess.run([str(binary)], check=True)
