@@ -136,6 +136,11 @@ pub(crate) const STILLBORN_SESSION: Duration = Duration::from_secs(2);
 /// the next dial lands.
 pub(crate) const STILLBORN_BACKOFF_MAX: Duration = Duration::from_secs(8);
 
+/// An authenticated dial to this device can recur when two contacts share an
+/// advertised IP and port. Allow a network change or a new address to retry
+/// immediately, with a slow retry in case the address is reassigned in place.
+const LOCAL_CONTACT_ENDPOINT_RETRY: Duration = Duration::from_secs(60);
+
 /// After a session that lived `lived`: how long to wait before dialling
 /// again, and the pause to use if the next one is refused too.
 ///
@@ -1187,6 +1192,19 @@ pub(crate) fn spawn_outbound_peers_with_sessions(
                                 // only, no DHT seed work).
                             }
                             Err(NodeError::DiscoveryPeerTargetMet) => continue,
+                            Err(NodeError::ContactEndpointIsLocal) => {
+                                tokio::select! {
+                                    _ = shutdown_rx.changed() => break,
+                                    _ = forced.as_mut() => {},
+                                    _ = tokio::time::sleep(LOCAL_CONTACT_ENDPOINT_RETRY) => {},
+                                    changed = wait_for_dial_target_change(
+                                        &access, &peer, &primary, attempt, &mut refresh_rx,
+                                    ) => {
+                                        if changed.is_err() { break; }
+                                    }
+                                }
+                                continue;
+                            }
                             Err(err) => {
                                 // scale backoff when local battery is low.
                                 let battery = crate::runtime::local_battery_level();

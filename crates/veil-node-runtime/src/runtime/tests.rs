@@ -1323,6 +1323,101 @@ async fn bootstrap_identical_rejoin_still_wakes_idle_retry() {
     bootstrap_join_preserves_pending_dial_fixture(BootstrapJoinDialCase::IdleRetry).await;
 }
 
+#[tokio::test]
+async fn a_contact_endpoint_that_answers_as_this_device_waits_for_a_changed_address() {
+    use veil_ipc::{BootstrapJoinOutcome, BootstrapJoinSink};
+
+    let mut config = runtime_config_with_metrics();
+    config.peers.clear();
+    config.bootstrap_peers.clear();
+    config.global.meeting_points = veil_cfg::MeetingPoints::Only(Vec::new());
+    config.pex.enabled = false;
+    config.connection.reconnect_backoff_min_ms = 10_000;
+    config.identity.as_mut().unwrap().lazy_mining = false;
+    let path = save_test_config("contact-endpoint-reflects-to-self", config).unwrap();
+    let mut runtime = NodeRuntime::start(&path, true).await.unwrap();
+    let services = runtime.access();
+    let (queue, entries) = tokio::sync::mpsc::channel(8);
+    let (shutdown, _) = tokio::sync::watch::channel(false);
+    let drain =
+        crate::bootstrap_join::spawn_dial_drain(services.clone(), shutdown.clone(), entries);
+    let forwarder = crate::bootstrap_join::BootstrapJoinForwarder::new(
+        Arc::clone(&services.logger),
+        Arc::clone(&services.state),
+        Arc::clone(&services.dht),
+        queue,
+    );
+    let address = runtime.listens()[0].local_addr.clone().unwrap();
+    let mut contact = veil_cfg::BootstrapPeer {
+        transport: format!("tcp://{address}"),
+        public_key: test_support::ed25519_keypair().public_key,
+        nonce: veil_cfg::default_nonce_base64(),
+        algo: SignatureAlgorithm::Ed25519,
+        tls_cert: None,
+        tls_ca_cert: None,
+    };
+    let same_endpoint = veil_bootstrap::encode_bootstrap_uri(&contact).unwrap();
+    assert!(matches!(
+        forwarder.join_uri(&same_endpoint, None, None),
+        BootstrapJoinOutcome::Ok { .. }
+    ));
+    let metrics = services.metrics.as_ref().unwrap();
+    timeout(Duration::from_secs(8), async {
+        while metrics.snapshot().outbound_connect_failures_total == 0 {
+            sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("outbound handshake must verify that the endpoint is not the contact");
+    let attempts = metrics.snapshot().outbound_connect_attempts_total;
+    assert!(matches!(
+        forwarder.join_uri(&same_endpoint, None, None),
+        BootstrapJoinOutcome::AlreadyRegistered { .. }
+    ));
+    let retried_unchanged = timeout(Duration::from_millis(450), async {
+        while metrics.snapshot().outbound_connect_attempts_total == attempts {
+            sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .is_ok();
+
+    let failures = metrics.snapshot().outbound_connect_failures_total;
+    runtime.force_reconnect_all_peers();
+    let rechecked_on_network_change = timeout(Duration::from_secs(2), async {
+        while metrics.snapshot().outbound_connect_failures_total == failures {
+            sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .is_ok();
+
+    let new_endpoint = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    contact.transport = format!("tcp://{}", new_endpoint.local_addr().unwrap());
+    assert!(matches!(
+        forwarder.join_uri(
+            &veil_bootstrap::encode_bootstrap_uri(&contact).unwrap(),
+            None,
+            None,
+        ),
+        BootstrapJoinOutcome::AlreadyRegistered { .. }
+    ));
+    let reached_new_endpoint = timeout(Duration::from_secs(2), new_endpoint.accept())
+        .await
+        .is_ok_and(|accepted| accepted.is_ok());
+
+    let _ = shutdown.send(true);
+    drain.await.unwrap();
+    runtime.stop().await.unwrap();
+    let _ = fs::remove_dir_all(path.parent().unwrap());
+    assert!(!retried_unchanged, "unchanged advice redialled this device");
+    assert!(rechecked_on_network_change, "a network change did not wake the dial");
+    assert!(
+        reached_new_endpoint,
+        "a new contact address did not wake the dial",
+    );
+}
+
 fn provider_test_ad(tag: u8) -> veil_anonymity::rendezvous::RendezvousAd {
     veil_anonymity::rendezvous::RendezvousAd {
         receiver_node_id: [tag; 32],

@@ -30,6 +30,7 @@ use tokio::io::AsyncWriteExt;
 
 use crate::error::{NodeError, Result};
 use crate::state::NodeState;
+use crate::types::synthetic_peer_id::{APP_ADDED_BASE, HTTPS_SEEDS_BASE};
 use crate::types::{
     LinkId, ListenerHandle, PeerConfigEntry, PeerId, PeerSource, SessionInfo, SessionSource,
     SessionState,
@@ -1069,6 +1070,12 @@ pub async fn register_connection_session(
                 );
                 if let Some(metrics) = &runtime.metrics {
                     metrics.inc_outbound_connect_failures();
+                }
+                if remote_identity.node_id == runtime.identity.local_identity.node_id
+                    && (APP_ADDED_BASE..HTTPS_SEEDS_BASE).contains(&expected_peer.peer_id.get())
+                {
+                    let _ = stream.shutdown().await;
+                    return Err(NodeError::ContactEndpointIsLocal);
                 }
                 // A DISCOVERED record whose address now answers as a different
                 // node is a fossil: that identity is not there any more, and no
