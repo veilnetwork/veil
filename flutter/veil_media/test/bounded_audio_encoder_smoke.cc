@@ -93,19 +93,27 @@ static int check_framing_budget() {
   if (!encoder->EnableAudioNetworkAdaptor(veil_media::kFramingAudioAdaptorConfig)) return 29;
   uint32_t timestamp = 0;
   std::array<int16_t, 480> pcm{};
+  webrtc::BitrateAllocationUpdate update;
+  update.target_bitrate = webrtc::DataRate::BitsPerSec(160000);
   for (const auto& profile : std::array<std::array<int, 2>, 3>{{
            {209, 20}, {360, 40}, {209, 20}}}) {
     encoder->OnReceivedOverhead(profile[0] + rtp.headers_size());
+    // Prime the initial and expensive routes. Only the framing changes
+    // during recovery: the transport need not publish the same rate again.
+    if (timestamp == 0 || profile[0] == 360)
+      encoder->OnReceivedUplinkAllocation(update);
     int verified = 0;
     for (int block = 0; block < 600; ++block) {
-      webrtc::BitrateAllocationUpdate update;
-      update.target_bitrate = webrtc::DataRate::BitsPerSec(160000);
-      encoder->OnReceivedUplinkAllocation(update);
       webrtc::Buffer packet;
       const auto info = encoder->Encode(timestamp, pcm, &packet);
       if (encoder->GetTargetBitrate() < 24000 || encoder->GetTargetBitrate() > 32000) return 30;
       if (block >= 400 && info.encoded_bytes) {
-        if (opus_packet_get_nb_samples(packet.data(), packet.size(), 48000) / 48 != profile[1]) return 31;
+        const auto duration_ms = opus_packet_get_nb_samples(packet.data(), packet.size(), 48000) / 48;
+        if (duration_ms != profile[1]) {
+          std::fprintf(stderr, "live overhead=%d: actual=%d ms, expected=%d ms\n",
+                       profile[0], duration_ms, profile[1]);
+          return 31;
+        }
         ++verified;
       }
       timestamp += 480;

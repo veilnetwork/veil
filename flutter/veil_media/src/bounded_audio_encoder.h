@@ -5,6 +5,7 @@
 #include <array>
 #include <atomic>
 #include <memory>
+#include <optional>
 #include <utility>
 
 #include "api/audio_codecs/audio_encoder.h"
@@ -45,6 +46,7 @@ class BoundedAudioEncoder final : public webrtc::AudioEncoder {
   }
   int GetTargetBitrate() const override { return inner_->GetTargetBitrate(); }
   void Reset() override {
+    last_allocation_.reset();
     if (priority_) priority_->ResetAudio();
     inner_->Reset();
     ClampPayloadTarget();
@@ -58,8 +60,10 @@ class BoundedAudioEncoder final : public webrtc::AudioEncoder {
     const auto context = config == kFramingAudioAdaptorConfig ? priority_ : nullptr;
     AudioPacketPriorityScope scope(context);
     const bool enabled = inner_->EnableAudioNetworkAdaptor(config);
+    framing_enabled_ = enabled && config == kFramingAudioAdaptorConfig;
+    last_allocation_.reset();
     priority_enabled_ = enabled && context != nullptr;
-    if (enabled && config == kFramingAudioAdaptorConfig)
+    if (framing_enabled_)
       min_payload_bps_ = kFramingAudioMinPayloadBps;
     if (priority_) {
       if (priority_enabled_) priority_->Enable();
@@ -70,6 +74,8 @@ class BoundedAudioEncoder final : public webrtc::AudioEncoder {
     return enabled;
   }
   void DisableAudioNetworkAdaptor() override {
+    framing_enabled_ = false;
+    last_allocation_.reset();
     priority_enabled_ = false;
     if (priority_) priority_->Disable();
     inner_->DisableAudioNetworkAdaptor();
@@ -83,15 +89,23 @@ class BoundedAudioEncoder final : public webrtc::AudioEncoder {
     ClampPayloadTarget();
   }
   void OnReceivedOverhead(size_t bytes) override {
+    const bool changed = overhead_bytes_ != bytes;
     overhead_bytes_ = bytes;
     inner_->OnReceivedOverhead(bytes);
-    ClampPayloadTarget();
+    if (changed && last_allocation_) {
+      // ANA's last gross target was bounded for the old packet cost. The
+      // transport can keep the same allocation when the route cost changes.
+      OnReceivedUplinkAllocation(*last_allocation_);
+    } else {
+      ClampPayloadTarget();
+    }
   }
   void OnReceivedTargetAudioBitrate(int bps) override {
     inner_->OnReceivedTargetAudioBitrate(std::clamp(bps, min_payload_bps_, kMaxPayloadBps));
   }
   void SetTargetBitrate(int bps) override { OnReceivedTargetAudioBitrate(bps); }
   void OnReceivedUplinkAllocation(webrtc::BitrateAllocationUpdate update) override {
+    if (framing_enabled_) last_allocation_ = update;
     const int64_t raw_allocation_bps = update.target_bitrate.bps<int64_t>();
     // Target 25% headroom by reducing payload, but let minimum speech fund a
     // shorter packet while preserving at least 20% for transport/RTCP outside
@@ -193,6 +207,8 @@ class BoundedAudioEncoder final : public webrtc::AudioEncoder {
   AudioEncodeTiming timing_;
   std::shared_ptr<AudioPacketPriority> priority_;
   webrtc::Clock* clock_;
+  bool framing_enabled_ = false;
+  std::optional<webrtc::BitrateAllocationUpdate> last_allocation_;
   bool priority_enabled_ = false;
   std::optional<bool> last_long_allowed_;
 };
