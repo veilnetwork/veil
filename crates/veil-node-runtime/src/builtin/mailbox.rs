@@ -60,7 +60,7 @@ use veil_proto::{
     MAILBOX_PUT_CHUNK_DATA_BYTES, MAX_MAILBOX_FETCH_ENTRIES, MAX_MAILBOX_PUT_CHUNKS,
     MailboxBlobWire, MailboxFetchRespPayload, MailboxPutChunkPayload, MailboxPutPayload,
 };
-use veil_types::AnonOnionSender;
+use veil_types::{AnonOnionSender, FrameBroadcaster};
 
 use super::host::{BuiltinAppHost, BuiltinEndpoint, ServiceContext, ServiceSpec};
 
@@ -89,6 +89,64 @@ pub struct PushTrigger {
 /// as a closure so this module needs no `SessionTxRegistry` dependency; the
 /// runtime builds it where the registry lives.
 pub type MailboxWakeSender = Arc<dyn Fn(&[u8; 32]) -> bool + Send + Sync>;
+
+/// Coalesce deposits separately for each device that actually queued a wake.
+pub(crate) fn mailbox_wake_sender(tx: Arc<dyn FrameBroadcaster>) -> MailboxWakeSender {
+    const DEBOUNCE: std::time::Duration = std::time::Duration::from_secs(2);
+    const MAX_ENTRIES: usize = 1024;
+    let payload = veil_proto::AppSendPayload {
+        src_app_id: MAILBOX_APP_ID,
+        app_id: MAILBOX_APP_ID,
+        endpoint_id: veil_mailbox::MAILBOX_WAKE_ENDPOINT_ID,
+        data: veil_bufpool::pooled_shared_from_vec(Vec::new()),
+    };
+    let body = payload.encode();
+    let mut header = veil_proto::header::FrameHeader::new(
+        veil_proto::family::FrameFamily::App as u8,
+        veil_proto::family::AppMsg::AppSend as u16,
+    );
+    let priority = veil_proto::priority::INTERACTIVE;
+    header.body_len = body.len() as u32;
+    header.set_priority(priority);
+    let mut frame = veil_proto::codec::encode_header(&header).to_vec();
+    frame.extend_from_slice(&body);
+    let recent = std::sync::Mutex::new(std::collections::HashMap::new());
+
+    Arc::new(move |receiver| {
+        // A deposit may name a sovereign identity while its sessions use
+        // the individual device IDs. An exact device address remains valid.
+        let devices = tx.devices_of(receiver);
+        let targets = if devices.is_empty() {
+            std::slice::from_ref(receiver)
+        } else {
+            devices.as_slice()
+        };
+        let mut recent = recent.lock().unwrap_or_else(|p| p.into_inner());
+        let now = tokio::time::Instant::now();
+        if recent.len() >= MAX_ENTRIES {
+            recent.retain(|_, sent| now.duration_since(*sent) < DEBOUNCE);
+        }
+        let mut queued = false;
+        for peer in targets {
+            let address = (*receiver, *peer);
+            if recent
+                .get(&address)
+                .is_some_and(|sent| now.duration_since(*sent) < DEBOUNCE)
+            {
+                continue;
+            }
+            if tx.send_to(peer, priority, frame.clone()) {
+                queued = true;
+                // A disconnected or congested device must get another
+                // chance on the next deposit, even if a sibling accepted.
+                if recent.len() < MAX_ENTRIES {
+                    recent.insert(address, now);
+                }
+            }
+        }
+        queued
+    })
+}
 
 /// bound the push-trigger channel.
 /// Pre-fix the channel was `unbounded_channel`; an attacker spamming
@@ -1183,6 +1241,53 @@ mod tests {
     use super::*;
     use veil_app::AppEndpointRegistry;
     use veil_app::registry::SenderProvenance;
+
+    #[tokio::test(start_paused = true)]
+    async fn deposit_wake_retries_only_devices_that_did_not_queue_it() {
+        const IDENTITY: [u8; 32] = [1; 32];
+        const PHONE: [u8; 32] = [2; 32];
+        const DESKTOP: [u8; 32] = [3; 32];
+        #[derive(Default)]
+        struct Sessions {
+            attempts: std::sync::Mutex<Vec<[u8; 32]>>,
+            phone_writable: std::sync::atomic::AtomicBool,
+        }
+        impl FrameBroadcaster for Sessions {
+            fn send_to(&self, peer: &[u8; 32], priority: u8, _: Vec<u8>) -> bool {
+                use std::sync::atomic::Ordering::Relaxed;
+                assert_eq!(priority, veil_proto::priority::INTERACTIVE);
+                self.attempts.lock().unwrap().push(*peer);
+                *peer == DESKTOP || self.phone_writable.load(Relaxed)
+            }
+            fn send_to_all_with_priority(&self, _: u8, _: Arc<[u8]>) {
+                panic!("wake must target only the recipient's devices");
+            }
+            fn active_node_ids(&self) -> Vec<[u8; 32]> {
+                vec![PHONE, DESKTOP]
+            }
+            fn devices_of(&self, identity: &[u8; 32]) -> Vec<[u8; 32]> {
+                assert_eq!(*identity, IDENTITY);
+                vec![PHONE, DESKTOP]
+            }
+        }
+
+        let sessions = Arc::new(Sessions::default());
+        let sender = mailbox_wake_sender(sessions.clone());
+        assert!(sender(&IDENTITY)); // The desktop queued it, the phone did not.
+        sessions
+            .phone_writable
+            .store(true, std::sync::atomic::Ordering::Relaxed);
+        assert!(sender(&IDENTITY)); // The next deposit can reach the phone.
+        assert!(!sender(&IDENTITY));
+        assert_eq!(*sessions.attempts.lock().unwrap(), [PHONE, DESKTOP, PHONE]);
+
+        tokio::time::advance(std::time::Duration::from_secs(2)).await;
+        assert!(sender(&IDENTITY));
+        assert_eq!(
+            *sessions.attempts.lock().unwrap(),
+            [PHONE, DESKTOP, PHONE, PHONE, DESKTOP],
+        );
+    }
 
     fn fresh_mailbox() -> (Arc<Mailbox>, tempfile::TempDir) {
         let tmp = tempfile::tempdir().unwrap();
