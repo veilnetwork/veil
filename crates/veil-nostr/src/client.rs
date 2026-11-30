@@ -196,6 +196,7 @@ pub fn event_answers_query(event: &Event, kind: u16, label: &str) -> bool {
             .any(|t| t.len() >= 2 && t[0] == "d" && t[1] == label)
 }
 
+/// Ask one relay for the stored events matching a single label.
 pub async fn query(
     ctx: &TransportContext,
     url: &str,
@@ -204,90 +205,148 @@ pub async fn query(
     limit: usize,
     timeout: Duration,
 ) -> Result<Vec<Event>, RelayError> {
-    let work = async {
-        let mut socket = open(ctx, url).await?;
-        let sub = "veil";
-        let filter = serde_json::json!({
-            "kinds": [kind],
-            "#d": [label],
-            "limit": limit.min(MAX_EVENTS),
-        });
-        socket
-            .send(Message::Text(
-                serde_json::json!(["REQ", sub, filter]).to_string(),
-            ))
-            .await
-            .map_err(|e| RelayError::Connect(format!("{e}")))?;
-
-        // What the CALLER asked for, not what the relay is willing to send.
-        // The filter carried this number and the reader did not: a relay that
-        // ignores the filter — and a relay is a stranger's server — could hand
-        // back four times as many events as were asked for, and every one of
-        // them became a bootstrap dial attempt (report20 V20-M8).
-        let cap = limit.min(MAX_EVENTS);
-        let mut out = Vec::new();
-        while let Some(msg) = socket.next().await {
-            let Ok(Message::Text(text)) = msg else {
-                continue;
-            };
-            let Ok(value) = serde_json::from_str::<serde_json::Value>(&text) else {
-                continue;
-            };
-            match value.get(0).and_then(|v| v.as_str()) {
-                // End of stored events: everything after this is live traffic
-                // nobody asked for.
-                Some("EOSE") => break,
-                Some("EVENT") => {
-                    if value.get(1).and_then(|v| v.as_str()) != Some(sub) {
-                        continue;
-                    }
-                    let Some(raw) = value.get(2) else { continue };
-                    let Ok(event) = serde_json::from_value::<Event>(raw.clone()) else {
-                        continue;
-                    };
-                    if verify(&event).is_err() {
-                        log::debug!("nostr: {url} sent an event that does not verify");
-                        continue;
-                    }
-                    // A signature proves who wrote it, not that it answers
-                    // THIS question. The filter named a kind and a `d` tag;
-                    // the relay is free to send something else, and only the
-                    // asker can tell. Checked locally so a relay cannot widen
-                    // its own answer.
-                    if !event_answers_query(&event, kind, label) {
-                        log::debug!(
-                            "nostr: {url} sent kind {} for a {kind}/{label} query",
-                            event.kind
-                        );
-                        continue;
-                    }
-                    out.push(event);
-                    if out.len() >= cap {
-                        break;
-                    }
-                }
-                Some("CLOSED") | Some("NOTICE") => {
-                    let reason = value
-                        .get(2)
-                        .or_else(|| value.get(1))
-                        .and_then(|v| v.as_str())
-                        .unwrap_or("closed")
-                        .to_owned();
-                    let _ = socket.close(None).await;
-                    return Err(RelayError::Refused(reason));
-                }
-                _ => continue,
-            }
-        }
-        let _ = socket
-            .send(Message::Text(serde_json::json!(["CLOSE", sub]).to_string()))
-            .await;
-        let _ = socket.close(None).await;
-        Ok(out)
-    };
-    tokio::time::timeout(timeout, work)
+    query_labels(ctx, url, kind, &[label], limit, timeout)
         .await
-        .unwrap_or(Err(RelayError::Timeout))
+        .pop()
+        .expect("one result per label")
+}
+
+/// Query each label with its own limit and subscription, sharing the TLS
+/// connection for one relay. The returned results follow the label order.
+pub async fn query_labels(
+    ctx: &TransportContext,
+    url: &str,
+    kind: u16,
+    labels: &[impl AsRef<str>],
+    limit: usize,
+    timeout: Duration,
+) -> Vec<Result<Vec<Event>, RelayError>> {
+    query_labels_with(url, kind, labels, limit, timeout, || open(ctx, url)).await
+}
+
+async fn query_labels_with<S, F>(
+    url: &str,
+    kind: u16,
+    labels: &[impl AsRef<str>],
+    limit: usize,
+    timeout: Duration,
+    mut connect: impl FnMut() -> F,
+) -> Vec<Result<Vec<Event>, RelayError>>
+where
+    S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin,
+    F: Future<Output = Result<tokio_tungstenite::WebSocketStream<S>, RelayError>>,
+{
+    let mut socket = None;
+    let mut results = Vec::with_capacity(labels.len());
+    let cap = limit.min(MAX_EVENTS);
+    for (index, label) in labels.iter().enumerate() {
+        let sub = format!("veil-{index}");
+        let label = label.as_ref();
+        let work = async {
+            if let Some(mut connection) = socket.take() {
+                match query_subscription(&mut connection, url, &sub, kind, label, cap).await {
+                    Err(RelayError::Connect(_)) => {
+                        // A relay may close the socket after serving one
+                        // subscription. Try a fresh connection to this label
+                        // within the same deadline.
+                    }
+                    result => {
+                        if result.is_ok() {
+                            socket = Some(connection);
+                        }
+                        return result;
+                    }
+                }
+            }
+            let mut connection = connect().await?;
+            let result = query_subscription(&mut connection, url, &sub, kind, label, cap).await;
+            if result.is_ok() {
+                socket = Some(connection);
+            }
+            result
+        };
+        results.push(
+            tokio::time::timeout(timeout, work)
+                .await
+                .unwrap_or(Err(RelayError::Timeout)),
+        );
+    }
+    results
+}
+
+async fn query_subscription<S>(
+    socket: &mut tokio_tungstenite::WebSocketStream<S>,
+    url: &str,
+    sub: &str,
+    kind: u16,
+    label: &str,
+    cap: usize,
+) -> Result<Vec<Event>, RelayError>
+where
+    S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin,
+{
+    let request = serde_json::json!(["REQ", sub, {
+        "kinds": [kind],
+        "#d": [label],
+        "limit": cap,
+    }]);
+    socket
+        .send(Message::Text(request.to_string()))
+        .await
+        .map_err(|error| RelayError::Connect(error.to_string()))?;
+
+    let mut out = Vec::new();
+    loop {
+        let text = match socket.next().await {
+            Some(Ok(Message::Text(text))) => text,
+            Some(Ok(Message::Close(_))) | None if out.is_empty() => {
+                return Err(RelayError::Connect(
+                    "socket closed before the subscription answered".to_owned(),
+                ));
+            }
+            Some(Err(error)) if out.is_empty() => {
+                return Err(RelayError::Connect(error.to_string()));
+            }
+            Some(Err(_)) | Some(Ok(Message::Close(_))) | None => return Ok(out),
+            Some(Ok(_)) => continue,
+        };
+        let Ok(value) = serde_json::from_str::<serde_json::Value>(&text) else {
+            continue;
+        };
+        let for_subscription = value.get(1).and_then(|v| v.as_str()) == Some(sub);
+        match value.get(0).and_then(|v| v.as_str()) {
+            Some("EOSE") if for_subscription => break,
+            Some("EVENT") if for_subscription && cap > 0 => {
+                let Some(raw) = value.get(2) else { continue };
+                let Ok(event) = serde_json::from_value::<Event>(raw.clone()) else {
+                    continue;
+                };
+                if !event_answers_query(&event, kind, label) || verify(&event).is_err() {
+                    log::debug!("nostr: {url} sent an invalid event for the subscription");
+                    continue;
+                }
+                out.push(event);
+                if out.len() >= cap {
+                    break;
+                }
+            }
+            Some("CLOSED") if for_subscription => {
+                let reason = value.get(2).and_then(|v| v.as_str()).unwrap_or("closed");
+                return Err(RelayError::Refused(reason.to_owned()));
+            }
+            Some("NOTICE") => {
+                let reason = value.get(1).and_then(|v| v.as_str()).unwrap_or("closed");
+                return Err(RelayError::Refused(reason.to_owned()));
+            }
+            _ => {}
+        }
+    }
+    // A close failure leaves the socket unusable for the next subscription.
+    // The completed result still belongs to this one.
+    let _ = socket
+        .send(Message::Text(serde_json::json!(["CLOSE", sub]).to_string()))
+        .await;
+    Ok(out)
 }
 
 #[cfg(test)]
@@ -389,6 +448,78 @@ mod tests {
             "the reader counts to the relay ceiling again, so a relay that \
              ignores its filter decides how many events this node acts on"
         );
+    }
+
+    #[tokio::test]
+    async fn both_labels_share_a_connection_and_keep_independent_subscriptions() {
+        check_label_queries(false).await;
+    }
+
+    #[tokio::test]
+    async fn a_relay_that_disconnects_after_the_first_label_is_reopened() {
+        check_label_queries(true).await;
+    }
+
+    async fn check_label_queries(disconnect_first: bool) {
+        use tokio_tungstenite::{WebSocketStream, tungstenite::protocol::Role};
+
+        let mut connections = 0;
+        let mut servers = Vec::new();
+        let kind = 30078;
+        let results = query_labels_with(
+            "loopback fixture",
+            kind,
+            &["today", "yesterday"],
+            1,
+            Duration::from_secs(2),
+            || {
+                connections += 1;
+                let labels = match (disconnect_first, connections) {
+                    (false, 1) => &[("veil-0", "today"), ("veil-1", "yesterday")][..],
+                    (true, 1) => &[("veil-0", "today")][..],
+                    (true, 2) => &[("veil-1", "yesterday")][..],
+                    _ => panic!("unexpected connection"),
+                };
+                let (client, relay) = tokio::io::duplex(8192);
+                servers.push(tokio::spawn(async move {
+                    let mut socket = WebSocketStream::from_raw_socket(relay, Role::Server, None).await;
+                    let key = crate::rendezvous::identity_from_seed(b"fixture", 0);
+                    for &(sub, label) in labels {
+                        let req = socket.next().await.unwrap().unwrap().into_text().unwrap();
+                        assert_eq!(serde_json::from_str::<serde_json::Value>(&req).unwrap(),
+                            serde_json::json!(["REQ", sub, {"kinds": [kind], "#d": [label], "limit": 1}]));
+                        let event = crate::event::sign(&key, 1, kind, d(label), label);
+                        if label == "yesterday" {
+                            let wrong_label = crate::event::sign(&key, 1, kind, d("today"), "wrong");
+                            for stale in [
+                                serde_json::json!(["EOSE", "veil-0"]),
+                                serde_json::json!(["CLOSED", "veil-0", "closed"]),
+                                serde_json::json!(["EVENT", "veil-0", event]),
+                                serde_json::json!(["EVENT", sub, wrong_label]),
+                            ] {
+                                socket.send(Message::Text(stale.to_string())).await.unwrap();
+                            }
+                        }
+                        socket.send(Message::Text(serde_json::json!(["EVENT", sub, event]).to_string())).await.unwrap();
+                        let close = socket.next().await.unwrap().unwrap().into_text().unwrap();
+                        assert_eq!(serde_json::from_str::<serde_json::Value>(&close).unwrap(), serde_json::json!(["CLOSE", sub]));
+                    }
+                    // The client may have finished both queries and closed
+                    // the transport by the time the relay sends its close.
+                    let _ = socket.close(None).await;
+                }));
+                async move { Ok(WebSocketStream::from_raw_socket(client, Role::Client, None).await) }
+            },
+        ).await;
+        assert_eq!(connections, if disconnect_first { 2 } else { 1 });
+        for (result, label) in results.into_iter().zip(["today", "yesterday"]) {
+            let events = result.unwrap();
+            assert_eq!(events.len(), 1);
+            assert_eq!(events[0].content, label);
+        }
+        for server in servers {
+            server.await.unwrap();
+        }
     }
 
     #[test]

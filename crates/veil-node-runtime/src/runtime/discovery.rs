@@ -512,7 +512,7 @@ impl NodeRuntime {
             return;
         };
         let handle = supervised_spawn(Arc::clone(&self.logger), "nostr_discovery", async move {
-            use veil_nostr::client::{DEFAULT_TIMEOUT, PUBLIC_RELAYS, publish, query};
+            use veil_nostr::client::{DEFAULT_TIMEOUT, PUBLIC_RELAYS, publish, query_labels};
             use veil_nostr::event::{KIND_APP_DATA, hex_lower, sign};
             use veil_nostr::rendezvous::{current_labels, epoch_of, identity_from_seed};
 
@@ -613,18 +613,18 @@ impl NodeRuntime {
                 // the draw has to run over the whole rendezvous, not over
                 // whichever relay answered first.
                 let mut candidates: Vec<String> = Vec::new();
-                for label in &labels {
-                    for relay in PUBLIC_RELAYS {
-                        let events = match query(
-                            &ctx,
-                            relay,
-                            KIND_APP_DATA,
-                            label,
-                            MAX_RENDEZVOUS_PEERS * 4,
-                            DEFAULT_TIMEOUT,
-                        )
-                        .await
-                        {
+                for relay in PUBLIC_RELAYS {
+                    let answers = query_labels(
+                        &ctx,
+                        relay,
+                        KIND_APP_DATA,
+                        &labels,
+                        MAX_RENDEZVOUS_PEERS * 4,
+                        DEFAULT_TIMEOUT,
+                    )
+                    .await;
+                    for answer in answers {
+                        let events = match answer {
                             Ok(events) => events,
                             Err(e) => {
                                 logger.debug("nostr.query_failed", format!("{relay}: {e}"));
