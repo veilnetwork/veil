@@ -276,34 +276,27 @@ fn replication_targets(
         );
     }
 
-    // The cold-table fallback must respect the same handshake preference as
-    // closest-peer selection. Otherwise filling spare slots immediately puts
-    // NO_DHT_SERVICE peers back into the publication set. Snapshot before the
-    // TX-registry lock: never acquire the DHT lock while holding that lock.
-    // Peers without capabilities are still eligible.
-    let declined: std::collections::HashSet<_> = dht
-        .routing_table_contacts()
-        .into_iter()
-        .filter(|contact| !contact.dht_service())
-        .map(|contact| contact.node_id)
-        .collect();
-    {
+    let (mut candidates, peers) = {
         let guard = tx_reg.read().unwrap_or_else(|p| p.into_inner());
-        let mut candidates: Vec<[u8; 32]> = candidates_with_uri
+        let live: Vec<[u8; 32]> = candidates_with_uri
             .into_iter()
-            .map(|(n, _)| n)
-            .filter(|n| !declined.contains(n) && guard.has_session(n))
+            .map(|(peer, _)| peer)
+            .filter(|peer| guard.has_session(peer))
             .collect();
-        for peer in guard.peer_ids() {
-            if candidates.len() >= veil_proto::budget::DHT_REPLICATION_K {
-                break;
-            }
-            if peer != local_node_id && !declined.contains(&peer) && !candidates.contains(&peer) {
-                candidates.push(peer);
-            }
+        (live, guard.peer_ids())
+    };
+    // Check the remembered refusal after releasing the TX-registry lock.
+    // A live fallback peer can be absent from the DHT routing buckets.
+    candidates.retain(|peer| dht.peer_serves_dht(peer));
+    for peer in peers {
+        if candidates.len() >= veil_proto::budget::DHT_REPLICATION_K {
+            break;
         }
-        candidates
+        if peer != local_node_id && !candidates.contains(&peer) && dht.peer_serves_dht(&peer) {
+            candidates.push(peer);
+        }
     }
+    candidates
 }
 
 fn encode_replication(local_node_id: [u8; 32], dht_key: [u8; 32], value: Vec<u8>) -> Vec<u8> {
@@ -606,6 +599,8 @@ mod tests {
             veil_types::DiscoveryMode::Public,
             true,
         ));
+        dht.remove_contact(&quiet);
+        assert!(!dht.routing_table_node_ids().contains(&quiet));
         let mut registry = SessionTxRegistry::new();
         let receivers: Vec<_> = [quiet, serving, unknown]
             .into_iter()
