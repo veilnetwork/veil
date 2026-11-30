@@ -1092,14 +1092,13 @@ fn rendezvous_recipient_recheck(
     if same_relays || registrations.is_empty() {
         return;
     }
-    let published = super::NodeRuntime::tick_publish_rendezvous_ads(
-        &anonymity.rendezvous_publisher_entries,
-        anonymity.x25519_sk.as_ref(),
+    let published = super::NodeRuntime::publish_live_rendezvous_ads(
+        anonymity,
         local_identity,
         sovereign,
         dht,
         logger,
-        Some(session_tx_registry),
+        session_tx_registry,
     );
     if published > 0 {
         logger.info(

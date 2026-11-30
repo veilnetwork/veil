@@ -1925,14 +1925,13 @@ impl NodeServices {
                  not be published",
             );
         }
-        let published = NodeRuntime::tick_publish_rendezvous_ads(
-            &self.anonymity.rendezvous_publisher_entries,
-            self.anonymity.x25519_sk.as_ref(),
+        let published = NodeRuntime::publish_live_rendezvous_ads(
+            &self.anonymity,
             self.identity.local_identity.as_ref(),
             &self.identity.sovereign_identity,
             &self.dht,
             &self.logger,
-            Some(&self.session_tx_registry),
+            &self.session_tx_registry,
         );
         if published > 0 {
             self.logger.info(

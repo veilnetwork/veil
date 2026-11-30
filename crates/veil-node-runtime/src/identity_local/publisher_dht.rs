@@ -210,8 +210,8 @@ pub(crate) fn replicate_latest_dht_value(
     dht_key: [u8; 32],
     value: Vec<u8>,
     generation: u64,
-) {
-    queue_dht_value(dht, tx_reg, local_node_id, dht_key, value, Some(generation));
+) -> usize {
+    queue_dht_value(dht, tx_reg, local_node_id, dht_key, value, Some(generation))
 }
 
 fn queue_dht_value(
@@ -221,27 +221,30 @@ fn queue_dht_value(
     dht_key: [u8; 32],
     value: Vec<u8>,
     generation: Option<u64>,
-) {
+) -> usize {
     let candidates = replication_targets(dht, tx_reg, local_node_id, dht_key);
     if candidates.is_empty() {
-        return;
+        return 0;
     }
     let frame = encode_replication(local_node_id, dht_key, value);
     // Own best-effort records retain the same aggregate paced BACKGROUND
     // queue; interactive resolves and opaque relay transit are untouched.
+    let mut admitted = 0;
     for peer in candidates {
-        if let Some(generation) = generation {
+        let queued = if let Some(generation) = generation {
             SessionTxRegistry::send_latest_local_replication(
                 tx_reg,
                 peer,
                 dht_key,
                 generation,
                 frame.clone(),
-            );
+            )
         } else {
-            SessionTxRegistry::send_local_replication(tx_reg, peer, frame.clone());
-        }
+            SessionTxRegistry::send_local_replication(tx_reg, peer, frame.clone())
+        };
+        admitted += usize::from(queued);
     }
+    admitted
 }
 
 fn replication_targets(
