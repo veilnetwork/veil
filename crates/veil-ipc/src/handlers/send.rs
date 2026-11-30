@@ -2978,9 +2978,16 @@ async fn handle_ipc_send_inner(
                 let diverse_primary = relay_media_sealed
                     && local_priority == veil_proto::priority::REALTIME
                     && send.data.len() <= 512;
+                // A locally requested small retry for an exact delegated
+                // device can take two relay hops after the direct leg misses.
+                // Its single ratchet seal and recipient instance stay intact.
+                let diverse_device_retry = retry_via_relay
+                    && delegated_device
+                    && sealed_for.is_some()
+                    && send.data.len() <= 512;
                 let fanout_limit = if relay_control_compat {
                     3
-                } else if diverse_primary {
+                } else if diverse_primary || diverse_device_retry {
                     2
                 } else {
                     1
@@ -3079,9 +3086,8 @@ async fn handle_ipc_send_inner(
                         );
                     }
                     if relayed {
-                        // Bounded origin fan-out for lifecycle controls and
-                        // small primary cells. ACK-mode keeps its existing
-                        // single-hop tracker semantics.
+                        // Bounded origin fan-out. Transport ACK-mode keeps
+                        // its existing single-hop tracker semantics.
                         if fanout_limit > 1 && !send.require_ack {
                             accepted_copies += 1;
                             accepted_datagram_copy |= datagram_hop;
@@ -7053,6 +7059,57 @@ mod ratchet_send_tests {
                 .plaintext,
             b"targeted relay reply"
         );
+    }
+
+    #[tokio::test]
+    async fn a_small_targeted_retry_reuses_one_device_seal_across_two_relays() {
+        const DEVICE: [u8; 32] = [0xB7; 32];
+        const EXTRA: [u8; 32] = [0xE1; 32];
+        const SPARE: [u8; 32] = [0xE2; 32];
+        for (retry, size, count) in [(true, 57, 2), (false, 57, 1), (true, 513, 1)] {
+            let mut fx = fixture(vec![RELAY, EXTRA, SPARE]);
+            let cert = fx.certs.resolve_cert_cached(PEER).unwrap();
+            fx.certs = Arc::new(ColdDeviceDirectory {
+                device: DEVICE,
+                certs: vec![(DEVICE, cert)],
+            });
+            let plaintext = vec![0xA1; size];
+            let mut body = payload_to(DEVICE, &plaintext);
+            if retry {
+                let flags = veil_proto::ipc::IPC_SEND_FLAG_LOCAL_BOUNDED_RELIABLE
+                    | veil_proto::ipc::IPC_SEND_FLAG_LOCAL_RETRY_VIA_RELAY;
+                body[AppIpcSendPayload::FLAGS_RANGE].copy_from_slice(&flags.to_be_bytes());
+            }
+            let mut wh = sink().await;
+            handle_ipc_send(&mut SendReply::Inline(&mut wh), &body, &fx.ctx(true))
+                .await
+                .unwrap();
+
+            let sent = fx.taken();
+            assert_eq!(sent.len(), count);
+            let decode = |bytes: &[u8]| {
+                veil_proto::delivery::ForwardPayload::decode(&bytes[veil_proto::HEADER_SIZE..])
+                    .unwrap()
+            };
+            let first = decode(&sent[0].1).envelope;
+            if count == 2 {
+                assert_ne!(sent[0].0, sent[1].0);
+                let second = decode(&sent[1].1).envelope;
+                assert_eq!(first.content_id, second.content_id);
+                assert_eq!(first.recipient, second.recipient);
+                assert_eq!(first.payload, second.payload);
+            }
+            assert_eq!(
+                first.recipient,
+                veil_proto::recipient::Recipient::specific(DEVICE, PEER_INSTANCE)
+            );
+            let opened = fx
+                .peer
+                .open_payload(&ME, &first.payload, veil_util::unix_secs_now_u64())
+                .unwrap();
+            assert!(opened.authenticated);
+            assert_eq!(opened.plaintext, plaintext);
+        }
     }
 
     #[tokio::test]
