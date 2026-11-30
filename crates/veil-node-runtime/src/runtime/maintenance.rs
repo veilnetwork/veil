@@ -61,6 +61,7 @@ struct LiveAdBatch {
     generation: u64,
     slots: usize,
     replicas: Vec<(NodeIdBytes, u64)>,
+    appendable: bool,
 }
 
 struct LiveAdPlan<'a> {
@@ -76,7 +77,6 @@ fn live_ad_replicas(
 ) -> Vec<(NodeIdBytes, u64)> {
     let mut replicas = rlock!(registry).live_registration_snapshot();
     replicas.retain(|(peer, _)| *peer != receiver && dht.peer_serves_dht(peer));
-    replicas.sort_unstable();
     replicas
 }
 
@@ -1353,6 +1353,9 @@ impl NodeRuntime {
             .map(|(idx, entry)| slot_fresh_stamp(idx, entry))
             .collect();
         let previous = live.as_ref().and_then(|plan| plan.batch.as_ref());
+        let same_placement = live.as_ref().zip(previous).is_some_and(|(plan, batch)| {
+            plain && !plan.replicas.is_empty() && plan.replicas == batch.replicas
+        });
         // Only append to an exact prefix we published on these same sessions.
         // A different signed record, a reused slot, a lost session, or a
         // changed key goes through the complete publication immediately.
@@ -1360,9 +1363,8 @@ impl NodeRuntime {
             let batch = plan.batch.as_ref()?;
             let from = batch.generation;
             let prefix = batch.slots;
-            let same_scope = plain
-                && !plan.replicas.is_empty()
-                && plan.replicas == batch.replicas
+            let same_scope = same_placement
+                && batch.appendable
                 && prefix < snapshot.len()
                 && now_unix.saturating_sub(from) <= 60;
             (same_scope
@@ -1392,6 +1394,9 @@ impl NodeRuntime {
         });
         let retained = extension.map_or(0, |batch| batch.slots);
         let plain_generation = extension.map_or(now_unix, |batch| batch.generation);
+        let offered_slots = previous
+            .filter(|batch| same_placement && batch.generation == plain_generation)
+            .map_or(0, |batch| batch.slots);
         let shrank = previous.is_some_and(|batch| {
             plain && batch.slots > snapshot.len() && batch.generation < now_unix
         });
@@ -1405,6 +1410,7 @@ impl NodeRuntime {
                 && plan.replicas.len() <= veil_proto::budget::DHT_REPLICATION_K
         });
         let mut published = 0usize;
+        let mut reused = 0usize;
         for (idx, entry) in snapshot.iter().enumerate() {
             // A location-anonymous entry's ad is keyed and signed under its own
             // PSEUDO identity, which has nothing to do with the address this
@@ -1443,13 +1449,22 @@ impl NodeRuntime {
                 ),
             };
             let dht_key = namespace.key(&ad_node_id, idx as u8);
+            // Several confirmations can arrive in the same Unix second.
+            // Even a general re-publication would use the same generation
+            // then. Reuse identical slots offered on the same registrations.
+            if idx < retained
+                || (idx < offered_slots && stamps[idx] == Some((plain_generation, true)))
+            {
+                reused += 1;
+                continue;
+            }
             // Freshness: plain slots are generation-batched (all fresh AND
             // sharing one valid_from stamp, see `plain_batch_fresh`) so the
             // send path can identify the current relay set by the newest
             // stamp; ephemeral slots keep independent per-slot freshness.
             let fresh = match &entry.ephemeral_ad_identity {
                 Some(_) => slot_fresh_stamp(idx, entry).is_some(),
-                None => plain_batch_fresh || idx < retained,
+                None => plain_batch_fresh,
             };
             if fresh {
                 continue;
@@ -1562,7 +1577,7 @@ impl NodeRuntime {
         let previous = previous.map(|batch| (batch.generation, batch.slots));
         if let Some(plan) = live {
             if plain && published > 0 {
-                let complete = all_admitted && retained + published == snapshot.len();
+                let complete = all_admitted && reused + published == snapshot.len();
                 // A set replacement in the same Unix second can still have
                 // old sibling slots under this stamp at a remote replica.
                 let reusable = complete
@@ -1574,11 +1589,12 @@ impl NodeRuntime {
                 *plan.batch = Some(LiveAdBatch {
                     generation: plain_generation,
                     slots,
-                    replicas: if reusable {
+                    replicas: if complete {
                         plan.replicas.to_vec()
                     } else {
                         Vec::new()
                     },
+                    appendable: reusable,
                 });
             } else if !plain && let Some(batch) = plan.batch.as_mut() {
                 batch.replicas.clear();
@@ -2325,7 +2341,17 @@ mod tests {
         let bytes = |slot| dht.get_local(&Live.key(&receiver, slot)).unwrap();
         let stamp = |slot| decode_rendezvous_ad(&bytes(slot)).unwrap().valid_from_unix;
 
-        let mut entries = vec![entry(11), entry(12)];
+        // The startup clock can still be in its first second. An identical
+        // publication at that stamp would not change the remote generation.
+        let mut entries = vec![entry(10)];
+        assert_eq!(publish(&entries, 80), 1);
+        let first_ad = bytes(0);
+        entries.push(entry(12));
+        assert_eq!(publish(&entries, 80), 1);
+        assert_eq!(bytes(0), first_ad);
+        assert_eq!(stamp(1), 80);
+
+        entries[0] = entry(11);
         assert_eq!(publish(&entries, 100), 2);
         let kept = [bytes(0), bytes(1)];
         entries.push(entry(13));
@@ -2743,21 +2769,19 @@ mod ad_window_tests {
     /// The tick has to ASK. A helper nothing calls is a decision that is not
     /// being made, and this file is 1400 lines long.
     ///
-    /// It names `publish_rendezvous_ads_at`, which is where an ad is actually
-    /// signed; `tick_publish_rendezvous_ads` above it only walks the addresses
-    /// the receiver answers at. A guard that names a function goes stale in
-    /// silence when the function is split — this one did, on exactly that
-    /// split, which is the whole reason it is written as a guard.
+    /// Check the signing path shared by the live and mailbox publishers.
+    /// The append planner also consults `ad_valid_until`, so match the call
+    /// that actually supplies the end of the signed window.
     #[test]
     fn the_publish_tick_uses_it() {
         let source = include_str!("maintenance.rs");
         let at = source
-            .find("fn publish_rendezvous_ads_at")
+            .find("fn publish_rendezvous_ads_with_plan")
             .expect("the publishing function moved");
         let body = &source[at..];
         let end = body.find("\n    }\n").expect("no end of function");
         assert!(
-            body[..end].contains("ad_valid_until("),
+            body[..end].contains("let Some(valid_until) = ad_valid_until("),
             "the tick publishes an ad window nothing clipped"
         );
     }
