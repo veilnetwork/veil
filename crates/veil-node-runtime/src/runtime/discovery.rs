@@ -80,9 +80,10 @@ pub(crate) fn mobile_fallback_target_met(
     registry: &veil_session::SessionTxRegistry,
     registered: &std::collections::HashMap<[u8; 32], u64>,
     target: usize,
+    economy: bool,
 ) -> bool {
     registry.has_at_least_live_peers(target)
-        || target == veil_cfg::GlobalConfig::default_meeting_min_peers() as usize
+        || economy && target == veil_cfg::GlobalConfig::default_meeting_min_peers() as usize
             && registered
                 .iter()
                 .filter(|(relay, registration)| {
@@ -101,6 +102,7 @@ impl super::NodeServices {
                 &rlock!(self.session_tx_registry),
                 &self.anonymity.recipient_registrations.borrow(),
                 target,
+                *self.mobile.discovery_economy.borrow(),
             )
         })
     }
@@ -217,6 +219,7 @@ impl NodeRuntime {
         let policy = config.global.meeting_policy;
         let want_peers = config.global.meeting_min_peers;
         let peer_target = mobile_fallback_peer_target(config);
+        let mut economy = self.mobile.discovery_economy.subscribe();
         let live_sessions = Arc::clone(&self.live_sessions);
         let dial_scheme = rendezvous_dial_scheme(config);
 
@@ -265,7 +268,12 @@ impl NodeRuntime {
             let mut ticker = tokio::time::interval(RENDEZVOUS_INTERVAL);
             ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
             loop {
-                ticker.tick().await;
+                tokio::select! {
+                    _ = ticker.tick() => {}
+                    _ = economy.changed(), if peer_target.is_some() => {
+                        if *economy.borrow_and_update() { continue; }
+                    }
+                }
                 // WHERE, asked once per pass for the same reason WHEN is: the
                 // listener a stranger could dial is a fact about now, not about
                 // startup.
@@ -499,6 +507,7 @@ impl NodeRuntime {
         let policy = config.global.meeting_policy;
         let want_peers = config.global.meeting_min_peers;
         let peer_target = mobile_fallback_peer_target(config);
+        let mut economy = self.mobile.discovery_economy.subscribe();
         let live_sessions = Arc::clone(&self.live_sessions);
         let dial_scheme = rendezvous_dial_scheme(config);
         let secret = self.identity.local_identity.private_key.clone();
@@ -519,7 +528,12 @@ impl NodeRuntime {
             let mut ticker = tokio::time::interval(RENDEZVOUS_INTERVAL);
             ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
             loop {
-                ticker.tick().await;
+                tokio::select! {
+                    _ = ticker.tick() => {}
+                    _ = economy.changed(), if peer_target.is_some() => {
+                        if *economy.borrow_and_update() { continue; }
+                    }
+                }
                 // The listener a stranger could dial, as it is now.
                 let (_, my_address) =
                     current_announcement(&state, &announce_config, &my_pubkey, &my_nonce);
@@ -828,6 +842,7 @@ impl NodeRuntime {
         let policy = config.global.meeting_policy;
         let want_peers = config.global.meeting_min_peers;
         let peer_target = mobile_fallback_peer_target(config);
+        let mut economy = self.mobile.discovery_economy.subscribe();
         let live_sessions = Arc::clone(&self.live_sessions);
         let announce_config = config.clone();
         // Whether anybody could dial US — the same fact the meeting-point
@@ -851,7 +866,12 @@ impl NodeRuntime {
             let mut first = true;
             loop {
                 if !first {
-                    tokio::time::sleep(remembered_retry_after(failing_passes)).await;
+                    tokio::select! {
+                        _ = tokio::time::sleep(remembered_retry_after(failing_passes)) => {}
+                        _ = economy.changed(), if peer_target.is_some() => {
+                            if *economy.borrow_and_update() { continue; }
+                        }
+                    }
                 }
                 first = false;
                 let live_peers = lock!(live_sessions).len();
@@ -1210,24 +1230,28 @@ mod tests {
         }
         // Asking for a reduced feed does not advertise the ability to offer one.
         assert!(registry.set_route_gossip_owned(&relays[2], &owner, true, false));
-        assert!(!mobile_fallback_target_met(&registry, &published, target));
+        assert!(!mobile_fallback_target_met(&registry, &published, target, true));
         assert!(registry.set_route_gossip_owned(&relays[2], &owner, false, true));
-        assert!(mobile_fallback_target_met(&registry, &published, target));
+        assert!(mobile_fallback_target_met(&registry, &published, target, true));
+        assert!(!mobile_fallback_target_met(&registry, &published, target, false));
         assert!(!mobile_fallback_target_met(
             &registry,
             &published,
-            target + 1
+            target + 1,
+            true,
         ));
 
         drop(third);
-        assert!(!mobile_fallback_target_met(&registry, &published, target));
+        assert!(!mobile_fallback_target_met(&registry, &published, target, true));
         let new_owner = [6; 32];
         let _replacement = registry.register_owned(relays[2], new_owner);
         assert!(!registry.set_route_gossip_owned(&relays[2], &owner, false, true));
         assert!(registry.set_route_gossip_owned(&relays[2], &new_owner, false, true));
-        assert!(!mobile_fallback_target_met(&registry, &published, target));
+        assert!(!mobile_fallback_target_met(&registry, &published, target, true));
         published.insert(relays[2], registry.live_registration(&relays[2]).unwrap());
-        assert!(mobile_fallback_target_met(&registry, &published, target));
+        assert!(mobile_fallback_target_met(&registry, &published, target, true));
+        let _fifth = registry.register([7; 32]);
+        assert!(mobile_fallback_target_met(&registry, &published, target, false));
     }
 
     #[tokio::test]

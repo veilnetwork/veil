@@ -2240,6 +2240,15 @@ async fn fallback_dial_rechecks_target_at_admission_and_can_refill_it() {
 
 #[tokio::test(flavor = "current_thread")]
 async fn fallback_admission_honors_reduced_feed_registrations_and_recovers_after_loss() {
+    exercise_fallback_discovery_economy(false).await;
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn fallback_discovery_can_return_to_normal_without_closing_sessions() {
+    exercise_fallback_discovery_economy(true).await;
+}
+
+async fn exercise_fallback_discovery_economy(disable_economy: bool) {
     let identity = resumption_leaf_identity();
     let mut config = runtime_config_with_listen();
     config.peers.clear();
@@ -2248,7 +2257,11 @@ async fn fallback_admission_honors_reduced_feed_registrations_and_recovers_after
     config.global.meeting_points = veil_cfg::MeetingPoints::Only(Vec::new());
     config.pex.enabled = false;
     config.identity.as_mut().unwrap().lazy_mining = false;
-    let path = save_test_config("fallback-reduced-feed-admission", config).unwrap();
+    let path = save_test_config(
+        &format!("fallback-reduced-feed-admission-{disable_economy}"),
+        config,
+    )
+    .unwrap();
     let mut runtime = NodeRuntime::start(&path, true).await.unwrap();
     let access = runtime.access();
     let (shutdown, _) = tokio::sync::watch::channel(false);
@@ -2317,7 +2330,11 @@ async fn fallback_admission_honors_reduced_feed_registrations_and_recovers_after
         Ok(None)
     ));
 
-    drop(held_receivers.pop());
+    if disable_economy {
+        runtime.set_mobile_discovery_economy(false);
+    } else {
+        drop(held_receivers.pop());
+    }
     let (refilled, _connected) = timeout(Duration::from_secs(5), async {
         tokio::join!(dial(), async {
             let (stream, _) = listener.accept().await.unwrap();
@@ -2327,6 +2344,10 @@ async fn fallback_admission_honors_reduced_feed_registrations_and_recovers_after
     .await
     .unwrap();
     assert!(matches!(refilled, Ok(Some(_))), "{refilled:?}");
+    if disable_economy {
+        runtime.set_mobile_discovery_economy(true);
+        assert!(access.mobile_fallback_is_satisfied(Some(target)));
+    }
     assert_eq!(runtime.sessions().len(), 1);
     assert!(
         rlock!(access.session_tx_registry)

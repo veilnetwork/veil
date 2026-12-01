@@ -620,10 +620,13 @@ pub(crate) fn spawn_outbound_peers_with_sessions(
                     // between that check and the task going to sleep.
                     let mut changes = access.event_bus.subscribe();
                     let mut relays = access.anonymity.recipient_registrations.subscribe();
+                    let mut economy = access.mobile.discovery_economy.subscribe();
+                    let use_economy = *economy.borrow_and_update();
                     if mobile_fallback_target_met(
                         &rlock!(access.session_tx_registry),
                         &relays.borrow(),
                         target,
+                        use_economy,
                     ) {
                         tokio::select! {
                             _ = shutdown_rx.changed() => break,
@@ -632,6 +635,7 @@ pub(crate) fn spawn_outbound_peers_with_sessions(
                             changed = relays.changed() => {
                                 if changed.is_err() { break; }
                             }
+                            _ = economy.changed() => {}
                             changed = refresh_rx.changed() => {
                                 if changed.is_err() { break; }
                             }
@@ -642,7 +646,7 @@ pub(crate) fn spawn_outbound_peers_with_sessions(
                         // Wait only while enough other live relays still own
                         // our recipient registrations. A loss wakes the dial
                         // immediately instead of waiting out the pause.
-                        if enough_live_rendezvous_relays(
+                        if use_economy && enough_live_rendezvous_relays(
                             &rlock!(access.session_tx_registry),
                             &relays.borrow(),
                         ) {
@@ -654,6 +658,7 @@ pub(crate) fn spawn_outbound_peers_with_sessions(
                                 changed = relays.changed() => {
                                     if changed.is_err() { break; }
                                 }
+                                _ = economy.changed() => {}
                                 changed = refresh_rx.changed() => {
                                     if changed.is_err() { break; }
                                 }

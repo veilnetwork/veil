@@ -3347,6 +3347,7 @@ fn mobile_recipient_keeps_working_relays_and_repairs_changed_sessions() {
         &rlock!(registry),
         &registrations,
         configured_target,
+        true,
     ));
 
     // A mobile network change retires every session before dialing again.

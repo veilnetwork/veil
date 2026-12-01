@@ -1398,6 +1398,7 @@ pub async fn register_connection_session(
                     &reg,
                     &runtime.anonymity.recipient_registrations.borrow(),
                     count,
+                    *runtime.mobile.discovery_economy.borrow(),
                 )
             }) {
                 return Err(NodeError::DiscoveryPeerTargetMet);

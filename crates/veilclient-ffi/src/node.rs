@@ -1184,6 +1184,58 @@ pub unsafe extern "C" fn veil_node_reload_identity(
     }
 }
 
+/// Change the target for optional mobile discovery without restarting the node.
+/// Returns 0 on success or -1 with an error freed by `veil_free_string`.
+///
+/// # Safety
+/// `node` must be a live deferred node. `err_out`, when non-null, must be
+/// writable.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn veil_node_set_mobile_discovery_economy(
+    node: *const VeilNode,
+    enabled: bool,
+    err_out: *mut *mut c_char,
+) -> c_int {
+    let result = (|| {
+        let live = crate::HandleTable::get(crate::node_table(), node as usize)
+            .ok_or_else(|| "node handle is not live".to_owned())?;
+        let socket = live
+            .admin_socket
+            .as_ref()
+            .ok_or_else(|| "node was not started in deferred mode".to_owned())?;
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .map_err(|error| error.to_string())?;
+        runtime.block_on(async {
+            let response = tokio::time::timeout(
+                Duration::from_secs(1),
+                veil_node_runtime::admin::send_request(
+                    socket,
+                    veil_node_runtime::admin::AdminCommand::SetMobileDiscoveryEconomy { enabled },
+                ),
+            )
+            .await
+            .map_err(|_| "timed out setting the discovery economy policy".to_owned())?
+            .map_err(|error| error.to_string())?;
+            if let Some(error) = response.error {
+                return Err(error);
+            }
+            match response.result {
+                Some(veil_node_runtime::admin::AdminResult::Ack { .. }) => Ok(()),
+                _ => Err("unexpected discovery economy response".to_owned()),
+            }
+        })
+    })();
+    match result {
+        Ok(()) => 0,
+        Err(error) => {
+            unsafe { set_err(err_out, &error) };
+            -1
+        }
+    }
+}
+
 /// Whether the node's own thread has already exited.
 ///
 /// `true` also when the handle no longer holds a thread — a node that was

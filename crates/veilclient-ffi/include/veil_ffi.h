@@ -3455,6 +3455,16 @@ int veil_node_apply_config(const VeilNode *node,
 
 #if defined(VEIL_FFI_NODE_EMBEDDED)
 /**
+ * Change the target for optional mobile discovery without restarting the node.
+ * Returns 0 on success or -1 with an error freed by `veil_free_string`.
+ */
+int veil_node_set_mobile_discovery_economy(const VeilNode *node,
+                                           bool enabled,
+                                           char **err_out);
+#endif
+
+#if defined(VEIL_FFI_NODE_EMBEDDED)
+/**
  * Stop the embedded node with a BOUND on the wait, and say which happened.
  *
  * Returns `0` when the node's thread finished and everything it held was
