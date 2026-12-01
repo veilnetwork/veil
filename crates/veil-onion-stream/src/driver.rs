@@ -60,6 +60,7 @@ pub trait CellDuplex: Send {
     /// accepts a FIFO prefix. A striped carrier may accept a non-prefix subset;
     /// retained cells keep their relative order. Carriers can override this
     /// method to amortize per-cell route/pacing/lock overhead.
+    /// The driver can drop this future on stream abort, abandoning the burst.
     fn send_cells(
         &mut self,
         cells: &mut std::collections::VecDeque<Vec<u8>>,
@@ -361,7 +362,7 @@ impl OnionAbort {
     /// Wake readers and request a best-effort wire reset without waiting for
     /// the writer mutex or a backpressured application-data queue. Only the
     /// first reset is retained; repeated requests cannot grow a control queue.
-    /// The driver consumes it when the current carrier operation returns.
+    /// The driver checks this even during a pending carrier send.
     pub fn reset(&self, reason: u8) {
         self.abort(reason);
         self.reset_tx.send_if_modified(|pending| {
@@ -493,6 +494,8 @@ const DELIVER_CHUNK: usize = 256 * 1024;
 /// not enter the next bounded queue, so keep the exact encoded cell and retry it
 /// instead of turning local queue pressure into end-to-end packet loss.
 const SEND_WOULD_BLOCK_RETRY_MS: u64 = 1;
+/// Give a trailing control cell a bounded best-effort handoff during teardown.
+const TERMINAL_SEND_TIMEOUT: Duration = Duration::from_secs(1);
 /// Upper bound on cells pulled out of the engine into the local outbound
 /// burst before handing it to the carrier. The engine's own pacing budget
 /// already bounds one poll pass (<= max_pacing_batch); this is a backstop so
@@ -580,7 +583,6 @@ async fn drive<D: CellDuplex>(
     let debug_summary_period_ms = debug_summary_period_ms(engine.debug_summary_period_ms());
     let mut next_debug_summary_ms = debug_summary_period_ms.unwrap_or(0);
     let mut cmd_open = true;
-    let mut reset_open = true;
     let mut cell = Vec::with_capacity(crate::wire::MAX_CELL);
     // Inbound burst buffer for `recv_cells` — reused across loop turns.
     let mut rx_cells: Vec<Vec<u8>> = Vec::new();
@@ -595,7 +597,7 @@ async fn drive<D: CellDuplex>(
     let mut would_block_retries: u64 = 0;
     let mut would_block_recovered: u64 = 0;
     let mut local_transmits = std::collections::HashMap::<LocalTransmit, usize>::new();
-    loop {
+    'drive: loop {
         let now = now_ms(&base);
         if let Some(period_ms) = debug_summary_period_ms
             && now >= next_debug_summary_ms
@@ -735,7 +737,14 @@ async fn drive<D: CellDuplex>(
                     *local_transmits.entry(token).or_default() += 1;
                 }
             }
-            let send_result = duplex.send_cells(&mut outbound).await;
+            let send_result = tokio::select! {
+                biased;
+                reason = requested_reset(&mut reset_rx) => {
+                    engine.reset(reason);
+                    break 'drive;
+                }
+                result = duplex.send_cells(&mut outbound) => result,
+            };
             for cell in &outbound {
                 if let Some(token) = LocalTransmit::from_cell(cell)
                     && let Some(count) = local_transmits.get_mut(&token)
@@ -807,15 +816,9 @@ async fn drive<D: CellDuplex>(
         }
         tokio::select! {
             biased;
-            changed = reset_rx.changed(), if reset_open => {
-                if changed.is_err() {
-                    reset_open = false;
-                } else if let Some(reason) = *reset_rx.borrow_and_update() {
-                    // Never put cancellation behind DATA's high-water guard.
-                    // Leave retained DATA unsent and use the final RST flush.
-                    engine.reset(reason);
-                    break;
-                }
+            reason = requested_reset(&mut reset_rx) => {
+                engine.reset(reason);
+                break;
             }
             inbound = duplex.recv_cells(&mut rx_cells, MAX_RX_BURST) => {
                 match inbound {
@@ -872,12 +875,10 @@ async fn drive<D: CellDuplex>(
         }
     }
 
-    // Final flush of anything already delivered, then settle the end state.
+    // Take an actual trailing RST/ACK and settle locally before trying to send
+    // it. A blocked carrier must not keep application readers or writers.
     let now = now_ms(&base);
-    let _ = engine.poll_transmit(now, &mut cell); // best-effort: push a trailing RST/ACK
-    if engine.is_closed() {
-        let _ = duplex.send_cell(&cell).await;
-    }
+    let flush_terminal_cell = engine.poll_transmit(now, &mut cell) && engine.is_closed();
     let _ = set_end_if_open(
         &end,
         if engine.is_eof() {
@@ -908,6 +909,9 @@ async fn drive<D: CellDuplex>(
     drop(outbound);
     drop(rx_cells);
     drop(local_transmits);
+    if flush_terminal_cell {
+        let _ = tokio::time::timeout(TERMINAL_SEND_TIMEOUT, duplex.send_cell(&cell)).await;
+    }
     drop(cell);
     if btl_bw > 0 {
         duplex
@@ -921,6 +925,18 @@ async fn drive<D: CellDuplex>(
     duplex.on_stream_closed(stream_id, end_of(&end)).await;
     if debug_summary_period_ms.is_some() {
         debug_summary_log(stream_id, format!("now={} retired=true", now_ms(&base)));
+    }
+}
+
+async fn requested_reset(reset_rx: &mut watch::Receiver<Option<u8>>) -> u8 {
+    let reason = reset_rx
+        .wait_for(Option::is_some)
+        .await
+        .ok()
+        .and_then(|v| *v);
+    match reason {
+        Some(reason) => reason,
+        None => std::future::pending().await,
     }
 }
 
