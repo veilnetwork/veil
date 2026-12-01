@@ -48,6 +48,7 @@ import android.os.PowerManager
 import android.provider.Settings
 import android.util.Log
 import androidx.core.app.NotificationCompat
+import androidx.core.app.NotificationManagerCompat
 import java.util.UUID
 
 class VeilDaemonService : Service() {
@@ -82,6 +83,50 @@ class VeilDaemonService : Service() {
         private val instances = mutableSetOf<VeilDaemonService>()
         private val nodeStopListeners = mutableSetOf<() -> Unit>()
         private val retirement = DaemonRetirementGate { UUID.randomUUID().toString() }
+
+        /** Report the policy for the same channel used to post incoming calls. */
+        fun incomingNotificationStatus(context: Context): String? {
+            return try {
+                if (!NotificationManagerCompat.from(context).areNotificationsEnabled()) {
+                    return "appBlocked"
+                }
+                if (Build.VERSION.SDK_INT < Build.VERSION_CODES.O) return "enabled"
+                val manager = context.getSystemService(NotificationManager::class.java) ?: return null
+                // Before the first call, ensureChannel will create it with HIGH importance.
+                val importance = manager.getNotificationChannel(CALL_INCOMING_CHANNEL_ID)?.importance
+                    ?: return "enabled"
+                when {
+                    importance == NotificationManager.IMPORTANCE_NONE -> "channelBlocked"
+                    importance < NotificationManager.IMPORTANCE_HIGH -> "channelReduced"
+                    else -> "enabled"
+                }
+            } catch (_: RuntimeException) {
+                null
+            }
+        }
+
+        fun incomingNotificationSettings(context: Context): Intent {
+            if (Build.VERSION.SDK_INT < Build.VERSION_CODES.O) {
+                return Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS,
+                    android.net.Uri.parse("package:${context.packageName}"))
+            }
+            val channelExists = try {
+                NotificationManagerCompat.from(context).areNotificationsEnabled() &&
+                    context.getSystemService(NotificationManager::class.java)
+                        ?.getNotificationChannel(CALL_INCOMING_CHANNEL_ID) != null
+            } catch (_: RuntimeException) {
+                false
+            }
+            return if (channelExists) {
+                Intent(Settings.ACTION_CHANNEL_NOTIFICATION_SETTINGS)
+                    .putExtra(Settings.EXTRA_APP_PACKAGE, context.packageName)
+                    .putExtra(Settings.EXTRA_CHANNEL_ID, CALL_INCOMING_CHANNEL_ID)
+            } else {
+                Intent(Settings.ACTION_APP_NOTIFICATION_SETTINGS)
+                    .putExtra(Settings.EXTRA_APP_PACKAGE, context.packageName)
+            }
+        }
+
         fun diagnosticState(): Map<String, Boolean> = mapOf(
             "serviceForeground" to instances.any { it.foregroundActive || it.foregroundUncertain },
             "wakeLockHeld" to instances.any { it.wakeLock?.isHeld == true },
