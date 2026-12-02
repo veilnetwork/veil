@@ -53,7 +53,7 @@ int main() {
     // entire missed interval by charging all measured damage to the probe.
     for (const auto gap : {3'750'000, 6'000'000}) {
       for (const auto [added, fresh] : {std::pair{0, false}, std::pair{48, true},
-                                      std::pair{60*48, true}, std::pair{48, false}}) {
+                                      std::pair{300*48, true}, std::pair{48, false}}) {
         AudioSoftLossWindow damage;
         damage.Observe(Kind::Concealment, 1, 1, 0, true, false, 1'000'000);
         damage.Observe(Kind::Catchup, 1, 1, 0, true, false, 1'000'000);
@@ -84,28 +84,28 @@ int main() {
     require(damage.Samples(3'000'000) == 38*48 && damage.FreshReportUs(3'000'000) == 0,
             "two short events became significant damage");
     damage.Observe(Kind::Catchup, 1, 1, 0, true, false, 3'000'000);
-    damage.Observe(Kind::Catchup, 1, 2, 85*48, true, true, 5'000'000);
-    require(damage.Samples(5'000'000) == 123*48 &&
+    damage.Observe(Kind::Catchup, 1, 2, 565*48, true, true, 5'000'000);
+    require(damage.Samples(5'000'000) == 603*48 &&
                 damage.FreshReportUs(5'000'321) == 5'000'000,
             "combined discarded speech and concealment did not qualify");
     damage.Observe(Kind::Catchup, 1, 2, 5000*48, true, true, 5'100'000);
     damage.Observe(Kind::Catchup, 1, 3, 1, true, true, 5'200'000);
-    damage.Observe(Kind::Catchup, 1, 4, 85*48, true, true, 5'300'000);
-    require(damage.Samples(5'300'000) == 123*48 &&
+    damage.Observe(Kind::Catchup, 1, 4, 565*48, true, true, 5'300'000);
+    require(damage.Samples(5'300'000) == 603*48 &&
                 damage.FreshReportUs(5'300'000) == 5'000'000,
             "replay/rollback/cached counters renewed damage");
-    require(damage.Samples(8'000'000) == 112*48 && damage.FreshReportUs(8'000'000) == 0,
+    require(damage.Samples(8'000'000) == 592*48 && damage.FreshReportUs(8'000'000) == 0,
             "expired contributions kept qualifying pressure");
     damage.Observe(Kind::Concealment, 2, 1, 900000, true, true, 8'100'000);
     require(damage.Samples(8'100'000) == 0, "new origin inherited damage history");
     damage.Observe(Kind::Concealment, 1, 999, 990000, true, true, 8'200'000);
     damage.Observe(Kind::Concealment, 2, 999, 0, false, true, 8'300'000);
-    damage.Observe(Kind::Concealment, 2, 2, 900000 + 119*48, true, true, 8'400'000);
+    damage.Observe(Kind::Concealment, 2, 2, 900000 + 300*48, true, true, 8'400'000);
     require(damage.FreshReportUs(8'400'000) == 0, "old/unknown report poisoned a new origin");
-    damage.Observe(Kind::Concealment, 2, 3, 900000 + 120*48, true, true, 8'500'000);
-    require(damage.FreshReportUs(8'500'000) == 0, "short 120ms burst cut video");
-    damage.Observe(Kind::Concealment, 2, 4, 900000 + 121*48, true, true, 11'400'000);
-    require(damage.FreshReportUs(11'400'000) == 11'400'000,
+    damage.Observe(Kind::Concealment, 2, 3, 900000 + 599*48, true, true, 11'400'000);
+    require(damage.FreshReportUs(11'400'000) == 0, "sustained damage below 10% cut video");
+    damage.Observe(Kind::Concealment, 2, 4, 900000 + 600*48, true, true, 11'500'000);
+    require(damage.FreshReportUs(11'500'000) == 11'500'000,
             "sustained moderate damage did not qualify");
     damage.Observe(Kind::Concealment, 2, 5, 9999999, true, true, 18'000'000);
     require(damage.Samples(18'000'000) == 0, "observation gap became fresh damage");
@@ -119,21 +119,21 @@ int main() {
     using Kind = AudioSoftLossWindow::Kind;
     AudioSoftLossWindow burst;
     burst.Observe(Kind::Concealment, 3, 1, 0, true, true, 1'000'000);
-    burst.Observe(Kind::Concealment, 3, 2, 28*48, true, true, 2'000'000);
-    burst.Observe(Kind::Concealment, 3, 3, 142*48, true, true, 3'000'000);
-    require(burst.Samples(3'000'000) == 142*48 && burst.FreshReportUs(3'000'000) == 0,
-            "captured 28ms then 114ms burst immediately cut video");
-    burst.Observe(Kind::Concealment, 3, 4, 142*48, true, true, 6'000'000);
+    burst.Observe(Kind::Concealment, 3, 2, 140*48, true, true, 2'000'000);
+    burst.Observe(Kind::Concealment, 3, 3, 710*48, true, true, 3'000'000);
+    require(burst.Samples(3'000'000) == 710*48 && burst.FreshReportUs(3'000'000) == 0,
+            "two short bursts immediately cut video");
+    burst.Observe(Kind::Concealment, 3, 4, 710*48, true, true, 6'000'000);
     require(burst.FreshReportUs(6'000'000) == 0,
             "time or a cached counter manufactured sustained loss");
-    burst.Observe(Kind::Concealment, 3, 5, 143*48, true, true, 6'000'001);
+    burst.Observe(Kind::Concealment, 3, 5, 715*48, true, true, 6'000'001);
     require(burst.FreshReportUs(6'000'001) == 6'000'001,
             "new moderate loss across three seconds failed to protect audio");
     AudioSoftLossWindow severe;
     severe.Observe(Kind::Concealment, 4, 1, 0, true, true, 1'000'000);
-    severe.Observe(Kind::Concealment, 4, 2, 239*48, true, true, 1'000'001);
+    severe.Observe(Kind::Concealment, 4, 2, 1199*48, true, true, 1'000'001);
     require(severe.FreshReportUs(1'000'001) == 0, "sub-limit burst cut video");
-    severe.Observe(Kind::Concealment, 4, 3, 240*48, true, true, 1'000'002);
+    severe.Observe(Kind::Concealment, 4, 3, 1200*48, true, true, 1'000'002);
     require(severe.FreshReportUs(1'000'002) == 1'000'002,
             "large burst did not protect audio immediately");
     require(severe.FreshReportUs(7'000'002) == 0, "large burst never expired");
@@ -143,18 +143,18 @@ int main() {
     AudioSoftLossWindow damage;
     damage.Observe(Kind::Concealment, 1, 1, 0, true, true, 1'000'000);
     damage.Observe(Kind::Catchup, 1, 1, 0, true, true, 1'000'000);
-    damage.Observe(Kind::Concealment, 1, 2, 483*48, true, true, 2'000'000);
+    damage.Observe(Kind::Concealment, 1, 2, 2415*48, true, true, 2'000'000);
     require(damage.FreshReportUs(2'000'000) == 2'000'000, "startup outage did not qualify");
-    damage.Observe(Kind::Concealment, 1, 3, 511*48, true, true, 3'000'000);
-    damage.Observe(Kind::Catchup, 1, 2, 10*48, true, true, 5'000'000);
-    damage.Observe(Kind::Catchup, 1, 3, 30*48, true, true, 6'000'000);
-    require(damage.Samples(6'000'000) == 541*48 &&
+    damage.Observe(Kind::Concealment, 1, 3, 2555*48, true, true, 3'000'000);
+    damage.Observe(Kind::Catchup, 1, 2, 50*48, true, true, 5'000'000);
+    damage.Observe(Kind::Catchup, 1, 3, 150*48, true, true, 6'000'000);
+    require(damage.Samples(6'000'000) == 2705*48 &&
                 damage.FreshReportUs(6'000'000) == 2'000'000,
             "already reported outage made small follow-up damage significant again");
-    damage.Observe(Kind::Concealment, 1, 4, 573*48, true, true, 7'000'000);
+    damage.Observe(Kind::Concealment, 1, 4, 2865*48, true, true, 7'000'000);
     require(damage.FreshReportUs(7'000'000) == 7'000'000,
             "fresh moderate damage over three seconds did not qualify separately");
-    damage.Observe(Kind::Catchup, 1, 4, 270*48, true, true, 7'100'000);
+    damage.Observe(Kind::Catchup, 1, 4, 1350*48, true, true, 7'100'000);
     require(damage.FreshReportUs(7'100'000) == 7'100'000,
             "another severe burst did not qualify immediately");
   }
