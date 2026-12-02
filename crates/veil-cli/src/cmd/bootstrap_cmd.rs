@@ -9,7 +9,7 @@ use veil_cfg::{self, BootstrapPeer};
 
 use super::{
     cli::{BootstrapArgs, BootstrapCommand},
-    handlers::{CommandContext, ConfigOps},
+    handlers::{CommandContext, ConfigMutation, ConfigOps},
     output::{CommandIo, OutputEvent},
 };
 
@@ -251,26 +251,25 @@ fn bootstrap_join<I: CommandIo, O: ConfigOps>(
         ));
     }
     let peer = decode_any_uri(uri, password, verify_issuer)?;
-    let (path, mut loaded) = context.config().load_existing()?;
-    if loaded
-        .bootstrap_peers
-        .iter()
-        .any(|p| p.public_key == peer.public_key)
-    {
-        context.io.emit(OutputEvent::message(format!(
-            "bootstrap peer with public_key={} already in [[bootstrap_peers]] — no-op",
-            short_pk(&peer.public_key),
-        )));
-        return Ok(());
-    }
-    let pk_short = short_pk(&peer.public_key);
-    let transport = peer.transport.clone();
-    loaded.bootstrap_peers.push(peer);
-    context.config().save(&path, &loaded)?;
-    context.io.emit(OutputEvent::message(format!(
-        "added bootstrap peer pk={pk_short} transport={transport} → {}",
-        path.display(),
-    )));
+    let message = context.config().update_existing(|path, loaded| {
+        let pk_short = short_pk(&peer.public_key);
+        if loaded
+            .bootstrap_peers
+            .iter()
+            .any(|p| p.public_key == peer.public_key)
+        {
+            return Ok(ConfigMutation::keep(format!(
+                "bootstrap peer with public_key={pk_short} already in [[bootstrap_peers]] — no-op",
+            )));
+        }
+        let transport = peer.transport.clone();
+        loaded.bootstrap_peers.push(peer);
+        Ok(ConfigMutation::save(format!(
+            "added bootstrap peer pk={pk_short} transport={transport} → {}",
+            path.display(),
+        )))
+    })?;
+    context.io.emit(OutputEvent::message(message));
     Ok(())
 }
 

@@ -19,6 +19,18 @@ pub trait ConfigOps {
     fn read_raw_config(&self, path: &Path) -> veil_cfg::Result<String>;
     fn load_config(&self, path: &Path) -> veil_cfg::Result<veil_cfg::Config>;
     fn save_config(&self, path: &Path, config: &veil_cfg::Config) -> veil_cfg::Result<()>;
+    /// Hold the config update lock from the read through publication.
+    /// In-memory adapters can execute the mutation directly.
+    fn with_update_lock<T>(
+        &self,
+        _path: &Path,
+        update: impl FnOnce() -> veil_cfg::Result<T>,
+    ) -> veil_cfg::Result<T>
+    where
+        Self: Sized,
+    {
+        update()
+    }
     /// Write a FRESH, fully-rendered config — never the comment-preserving
     /// patch path that drops profile sections an authoritative writer set
     /// (`[mesh]`/`[mobile]`/`[session]`/`[abuse]`/transport scalars). `init`
@@ -132,14 +144,17 @@ where
         &self,
         action: impl FnOnce(&Path, &mut veil_cfg::Config) -> veil_cfg::Result<ConfigMutation<T>>,
     ) -> veil_cfg::Result<T> {
-        let (path, mut config) = self.load_existing()?;
-        match action(&path, &mut config)? {
-            ConfigMutation::Save(result) => {
-                self.save(&path, &config)?;
-                Ok(result)
+        let path = self.locate()?;
+        self.ops.with_update_lock(&path, || {
+            let mut config = self.load(&path)?;
+            match action(&path, &mut config)? {
+                ConfigMutation::Save(result) => {
+                    self.save(&path, &config)?;
+                    Ok(result)
+                }
+                ConfigMutation::Keep(result) => Ok(result),
             }
-            ConfigMutation::Keep(result) => Ok(result),
-        }
+        })
     }
 }
 
