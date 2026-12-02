@@ -1994,20 +1994,31 @@ mod tests {
     }
 
     fn wait_for_socket(socket: &Path) {
-        // For Unix endpoints `socket` is the socket file itself. For TCP
-        // endpoints (Windows default) it's a synthetic anchor path that
-        // never exists on disk — but the server writes the `admin.port`
-        // sidecar to the same parent directory once the listener is bound
-        // so polling for either is a portable readiness check.
-        let port_sidecar = socket
-            .parent()
-            .map(|p| p.join("admin.port"))
-            .unwrap_or_default();
-        let start = std::time::Instant::now();
-        while !socket.exists() && !port_sidecar.exists() {
-            assert!(start.elapsed() < std::time::Duration::from_secs(2));
-            std::thread::sleep(std::time::Duration::from_millis(10));
-        }
+        use std::time::Duration;
+
+        // A socket or sidecar can appear before the admin server accepts
+        // requests. Exercise the same authenticated transport as the test.
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("admin probe runtime");
+        runtime
+            .block_on(async {
+                tokio::time::timeout(Duration::from_secs(2), async {
+                    loop {
+                        let attempt = tokio::time::timeout(
+                            Duration::from_millis(100),
+                            node::send_request(socket, node::AdminCommand::Show),
+                        );
+                        if matches!(attempt.await, Ok(Ok(response)) if response.error.is_none()) {
+                            break;
+                        }
+                        tokio::time::sleep(Duration::from_millis(10)).await;
+                    }
+                })
+                .await
+            })
+            .expect("admin socket answered an authenticated status request");
     }
 
     fn config_with_admin() -> Config {
@@ -2182,6 +2193,24 @@ mod tests {
             ctx.io.output,
         );
 
+        // A non-dry-run fetch merges into the current file, retaining changes
+        // made after publication, and a duplicate fetch leaves the bytes alone.
+        let mut local = veil_cfg::load_config(&path).expect("config reload");
+        local.bootstrap_peers.clear();
+        local.ipc.enabled = true;
+        veil_cfg::save_config(&path, &local).expect("update local config");
+        ConfigCommandService::fetch_bundle(&mut ctx, false).expect("merge succeeds");
+        let merged = veil_cfg::load_config(&path).expect("merged config loads");
+        assert!(merged.ipc.enabled);
+        assert_eq!(merged.bootstrap_peers.len(), 1);
+        assert_eq!(merged.bootstrap_peers[0].public_key, id.public_key);
+        let before_duplicate = fs::read(&path).expect("read merged bytes");
+        ConfigCommandService::fetch_bundle(&mut ctx, false).expect("duplicate succeeds");
+        assert_eq!(
+            fs::read(&path).expect("read after duplicate"),
+            before_duplicate
+        );
+
         // follow-up: rewrite the config with a `trusted_bundle_issuer_pubkey`
         // pin set to a DIFFERENT key from the one that signed the bundle. Fetch
         // must now FAIL LOUDLY — proves the runtime-level rejection wires through
@@ -2197,7 +2226,7 @@ mod tests {
         veil_cfg::save_config(&path, &pinned_cfg).expect("config save");
 
         ctx.io.output.clear();
-        let pinned_result = ConfigCommandService::fetch_bundle(&mut ctx, true);
+        let pinned_result = ConfigCommandService::fetch_bundle(&mut ctx, false);
         assert!(
             pinned_result.is_err(),
             "fetch with mismatched pin must FAIL — \

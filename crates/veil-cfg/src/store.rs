@@ -60,8 +60,32 @@ fn load_config_with_policy(
 ) -> Result<Config> {
     let format = FileFormat::from_path(path)?;
     let content = fs::read_to_string(path)?;
+    parse_config_file_with_policy(&content, path, format, pinned, external_require)
+}
+
+/// Parse the exact contents read from a config file, using its format and
+/// normal signature policy.
+pub fn parse_config_file_contents(content: &str, path: &Path) -> Result<Config> {
+    let format = FileFormat::from_path(path)?;
+    let pinned = std::env::var(TRUSTED_CONFIG_ISSUER_PUBKEY_ENV).ok();
+    parse_config_file_with_policy(
+        content,
+        path,
+        format,
+        pinned.as_deref(),
+        external_require_signed_config(),
+    )
+}
+
+fn parse_config_file_with_policy(
+    content: &str,
+    path: &Path,
+    format: FileFormat,
+    pinned: Option<&str>,
+    external_require: bool,
+) -> Result<Config> {
     let (toml_body, sig_status) =
-        preprocess_signed_config_with_pin(&content, path, pinned, external_min_issued_at());
+        preprocess_signed_config_with_pin(content, path, pinned, external_min_issued_at());
     let mut parsed = format::backend(format).load(&toml_body)?;
     // Phase-2 enforcement check: enforcement is demanded by EITHER the in-body
     // `global.require_signed_config = true` OR the external, tamper-proof
