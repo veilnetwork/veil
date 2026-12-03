@@ -11,7 +11,7 @@ use std::{
     task::{Context, Poll},
     time::Duration,
 };
-use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, ReadBuf};
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, ReadBuf};
 
 async fn poll_once<F: std::future::Future>(mut future: Pin<&mut F>) -> Poll<F::Output> {
     std::future::poll_fn(|cx| Poll::Ready(future.as_mut().poll(cx))).await
@@ -184,6 +184,53 @@ async fn terminal_keepalive_does_not_pay_the_dead_writers_drain_grace() {
         !reconnect_still_gated,
         "closed runner still gates the reconnect presence check"
     );
+}
+
+#[tokio::test(start_paused = true)]
+async fn quiet_authenticated_session_survives_the_liveness_ceiling() {
+    use super::super::{apply_tx_cipher, ordered_reader};
+    use veil_crypto::session_cipher::SessionCipher;
+    use veil_proto::{
+        ControlMsg,
+        codec::{encode_header, frame_aad},
+        family::FrameFamily,
+        header::FrameHeader,
+    };
+
+    let (wire, mut peer) = tokio::io::duplex(8192);
+    let mut registry = crate::SessionTxRegistry::new();
+    let mut runner = make_runner(Box::new(wire), registry.register([0xB1; 32]), None);
+    runner.keepalive_interval = Duration::from_secs(1);
+    runner.idle_timeout = Duration::from_secs(5);
+    runner.mobile.base_keepalive_interval = Duration::from_secs(1);
+    let run = tokio::spawn(async move { runner.run().await });
+
+    let start = tokio::time::Instant::now();
+    let mut incoming = ordered_reader::Reader::default();
+    let mut decrypt = SessionCipher::new(&[0x51; 32], true);
+    let mut encrypt = SessionCipher::new(&[0x52; 32], true);
+    let mut replies = 0;
+    while start.elapsed() < Duration::from_secs(21) {
+        let frame = tokio::time::timeout(Duration::from_secs(8), incoming.read(&mut peer, 65536))
+            .await
+            .expect("keepalives stopped while the peer was responding")
+            .expect("the healthy quiet session was closed");
+        decrypt
+            .open(&frame.body, &frame_aad(&frame.header))
+            .expect("invalid fixture ciphertext");
+        if frame.header.family == FrameFamily::Control as u8
+            && frame.header.msg_type == ControlMsg::Keepalive as u16
+        {
+            let ack = FrameHeader::new(FrameFamily::Control as u8, ControlMsg::KeepaliveAck as u16);
+            let ack = apply_tx_cipher(&encode_header(&ack), &mut encrypt).unwrap();
+            peer.write_all(ack.as_slice()).await.unwrap();
+            replies += 1;
+        }
+    }
+    assert!(replies > 5);
+    assert!(registry.has_session(&[0xB1; 32]));
+    drop(peer);
+    run.await.unwrap();
 }
 
 #[tokio::test(start_paused = true)]

@@ -18,6 +18,7 @@ use std::sync::Arc;
 
 use crate::builtin::PushTrigger;
 use veil_ipc::{IpcServer, path::default_ipc_socket_path};
+use veil_util::lock;
 
 use super::ipc_bridges::{MailboxIpcBridge, OutboxIpcBridge, RendezvousPushEnvelopeForwarder};
 use super::push_tasks::{
@@ -143,74 +144,19 @@ impl NodeRuntime {
             // In-network deposit WAKE sender: on a stored deposit, send a
             // tiny empty datagram to the receiver's wake endpoint over its
             // LIVE direct session with this relay (SessionTxRegistry is the
-            // liveness test — no session, no frame). Debounced per receiver
-            // so a backlog flush can't storm a client; a dropped wake only
-            // costs latency (the poll schedule still drains). No new
-            // linkage: the relay already stores deposits addressed to R's
-            // public node_id AND authenticates R's session; the timing
-            // profile equals the live-introduce forward it performs anyway.
-            let wake_sender: crate::builtin::MailboxWakeSender = {
-                const WAKE_DEBOUNCE: std::time::Duration = std::time::Duration::from_secs(2);
-                const MAX_WAKE_DEBOUNCE_ENTRIES: usize = 1024;
-                // THE BROADCASTER, not the raw tx registry.
-                //
-                // A deposit is addressed to the receiver's IDENTITY, and
-                // the receiver's session with this relay is registered
-                // under a DEVICE of it — so `send_to(receiver)` on the raw
-                // registry found nothing and the wake was never sent, for
-                // every deposit, to every sovereign client. Measured on the
-                // stand 2026-09-19: receiver holding a live session with
-                // the very relay that stored the blob, zero wakes in its
-                // log, mail collected 103 s later on the cold poll.
-                //
-                // The broadcaster resolves the identity and offers the
-                // frame to EVERY live device — which is what a wake wants:
-                // any of them may be the instance about to poll.
-                let tx_registry: Arc<dyn veil_types::FrameBroadcaster> = Arc::new(
-                    veil_session::glue::SessionTxBroadcaster::new(Arc::clone(
-                        &self.session_tx_registry,
-                    ))
-                    .with_sessions(Arc::clone(&self.session_registry)),
-                );
-                let last_wake: std::sync::Mutex<
-                    std::collections::HashMap<[u8; 32], std::time::Instant>,
-                > = std::sync::Mutex::new(std::collections::HashMap::new());
-                Arc::new(move |receiver: &[u8; 32]| -> bool {
-                    {
-                        let mut m = last_wake.lock().unwrap_or_else(|p| p.into_inner());
-                        let now = std::time::Instant::now();
-                        if m.get(receiver)
-                            .is_some_and(|t| now.duration_since(*t) < WAKE_DEBOUNCE)
-                        {
-                            return false;
-                        }
-                        if m.len() >= MAX_WAKE_DEBOUNCE_ENTRIES {
-                            m.retain(|_, t| now.duration_since(*t) < WAKE_DEBOUNCE);
-                        }
-                        m.insert(*receiver, now);
-                    }
-                    let payload = veil_proto::AppSendPayload {
-                        src_app_id: veil_mailbox::MAILBOX_APP_ID,
-                        app_id: veil_mailbox::MAILBOX_APP_ID,
-                        endpoint_id: veil_mailbox::MAILBOX_WAKE_ENDPOINT_ID,
-                        data: veil_bufpool::pooled_shared_from_vec(Vec::new()),
-                    };
-                    let body = payload.encode();
-                    let mut hdr = veil_proto::header::FrameHeader::new(
-                        veil_proto::family::FrameFamily::App as u8,
-                        veil_proto::family::AppMsg::AppSend as u16,
-                    );
-                    hdr.body_len = body.len() as u32;
-                    hdr.set_priority(veil_proto::priority::INTERACTIVE);
-                    let mut frame = veil_proto::codec::encode_header(&hdr).to_vec();
-                    frame.extend_from_slice(&body);
-                    tx_registry.send_to_peer_or_identity(
-                        receiver,
-                        veil_proto::priority::INTERACTIVE,
-                        frame,
-                    )
-                })
-            };
+            // liveness test — no session, no frame). Wait briefly for a
+            // congested session's queue, coalesced per recipient device.
+            let sessions = Arc::clone(&self.session_registry);
+            let wake_sender = crate::builtin::mailbox::mailbox_wake_sender(
+                Arc::clone(&self.session_tx_registry),
+                move |identity| {
+                    lock!(sessions)
+                        .peer_ids_for_identity(&veil_cfg::NodeId::from(*identity))
+                        .into_iter()
+                        .map(|(_, peer)| peer)
+                        .collect()
+                },
+            );
             crate::builtin::spawn_mailbox_app_service(
                 host,
                 app_ctx,

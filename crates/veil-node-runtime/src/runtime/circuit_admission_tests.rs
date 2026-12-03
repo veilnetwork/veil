@@ -98,6 +98,55 @@ fn receive_seq(rx: &mut veil_session::FrameOutbox) -> u32 {
 }
 
 #[tokio::test]
+async fn published_heartbeat_uses_compact_proof_only_on_the_negotiated_direct_session() {
+    use veil_anonymity::circuit_wire::CircuitKeepalivePayload;
+    let (_dir, mut runtime, mut circuit, mut legacy) = fixture().await;
+    let services = runtime.access();
+    let recv = |rx: &mut veil_session::FrameOutbox, kind: RelayChainMsg| {
+        let (_, bytes) = rx.try_recv().unwrap();
+        let header = veil_proto::codec::decode_header(&bytes[..HEADER_SIZE]).unwrap();
+        assert_eq!(header.msg_type, kind as u16);
+        bytes
+    };
+    services.keep_published_receive_circuit_alive(&circuit);
+    recv(&mut legacy, RelayChainMsg::CircuitData);
+    let mut upgraded = {
+        let mut registry = services.session_tx_registry.write().unwrap();
+        registry.unregister(&circuit.first_hop);
+        let owner = [0x66; 32];
+        let rx = registry
+            .try_register_directional(circuit.first_hop, &[0x11; 32], true, true, false, owner)
+            .unwrap();
+        assert!(registry.set_compact_circuit_keepalive_owned(&circuit.first_hop, &owner, true));
+        rx
+    };
+    services.keep_published_receive_circuit_alive(&circuit);
+    assert!(
+        upgraded.try_recv().is_err(),
+        "replacing the session invalidates the old circuit"
+    );
+    circuit.first_hop_registration = services
+        .session_tx_registry
+        .read()
+        .unwrap()
+        .live_registration(&circuit.first_hop)
+        .unwrap();
+    services.keep_published_receive_circuit_alive(&circuit);
+    let bytes = recv(&mut upgraded, RelayChainMsg::CircuitKeepalive);
+    let proof = CircuitKeepalivePayload::decode(&bytes[HEADER_SIZE..]).unwrap();
+    assert_eq!(proof.circuit_id, circuit.origin_circuit_id);
+    assert_eq!(
+        proof.seq, 2,
+        "both heartbeat formats share the forward replay window"
+    );
+    assert!(proof.verify(&circuit.keys[0]));
+    circuit.keys.push([0x26; 32]);
+    services.keep_published_receive_circuit_alive(&circuit);
+    recv(&mut upgraded, RelayChainMsg::CircuitData);
+    runtime.stop().await.unwrap();
+}
+
+#[tokio::test]
 async fn rejected_recoverable_cells_do_not_push_fresh_cells_out_of_replay_window() {
     let (_dir, mut runtime, circuit, mut rx) = fixture().await;
     let services = runtime.access();

@@ -230,6 +230,7 @@ class VeilFlutterPlugin : FlutterPlugin, MethodCallHandler, ActivityAware,
                 val ringing = call.argument<Boolean>("ringing") ?: false
                 val microphone = call.argument<Boolean>("microphone") ?: false
                 val camera = call.argument<Boolean>("camera") ?: false
+                val keepNodeAlive = call.argument<Boolean>("keepNodeAlive") == true
                 CallScreenActivity.prepare(if (hangupAction) callSession else null)
                 val intent = Intent(ctx, VeilDaemonService::class.java).apply {
                     action = VeilDaemonService.ACTION_START
@@ -241,6 +242,7 @@ class VeilFlutterPlugin : FlutterPlugin, MethodCallHandler, ActivityAware,
                     putExtra(VeilDaemonService.EXTRA_RINGING, ringing)
                     putExtra(VeilDaemonService.EXTRA_MICROPHONE, microphone)
                     putExtra(VeilDaemonService.EXTRA_CAMERA, camera)
+                    putExtra(VeilDaemonService.EXTRA_KEEP_NODE_ALIVE, keepNodeAlive)
                 }
                 if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
                     ctx.startForegroundService(intent)

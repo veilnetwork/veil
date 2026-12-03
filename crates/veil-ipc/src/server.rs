@@ -2870,10 +2870,11 @@ async fn handle_ipc_client(
                                         .map(u32::from_be_bytes)
                                         .unwrap_or_default();
                                     let bounded_flag = veil_proto::ipc::IPC_SEND_FLAG_LOCAL_BOUNDED_RELIABLE;
-                                    let deadline = if flags & bounded_flag != 0 {
+                                    let relay_retry_flag = veil_proto::ipc::IPC_SEND_FLAG_LOCAL_RETRY_VIA_RELAY;
+                                    let deadline = if flags & (bounded_flag | relay_retry_flag) != 0 {
                                         // The host owns retries. Exclude reply blocks, peer ACKs,
                                         // source batches and any change to the ordinary wire path.
-                                        if flags != bounded_flag || work.is_some() ||
+                                        if flags & !relay_retry_flag != bounded_flag || work.is_some() ||
                                             !decoded.as_ref().is_ok_and(|send| send.data.len()
                                                 <= veil_proto::ipc::LOCAL_BOUNDED_RELIABLE_MAX_BYTES)
                                         {

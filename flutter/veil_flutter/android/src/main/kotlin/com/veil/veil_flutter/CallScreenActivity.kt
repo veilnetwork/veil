@@ -65,9 +65,14 @@ class CallScreenActivity : Activity() {
             if (host.get() === owner) { host.clear(); clear() }
         }
 
-        fun fullScreenAllowed(context: Context): Boolean =
-            Build.VERSION.SDK_INT < 34 ||
-                context.getSystemService(NotificationManager::class.java).canUseFullScreenIntent()
+        fun fullScreenPermission(context: Context): Boolean? =
+            if (Build.VERSION.SDK_INT < 34) true else try {
+                context.getSystemService(NotificationManager::class.java)?.canUseFullScreenIntent()
+            } catch (_: RuntimeException) {
+                null
+            }
+
+        fun fullScreenAllowed(context: Context): Boolean = fullScreenPermission(context) == true
 
         /** Prepare before asynchronous Service delivery so a fast contact read
          * can arrive first. At most one session's presentation is retained. */

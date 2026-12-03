@@ -49,7 +49,7 @@ use veil_identity::mlkem_fanout::{VerifiedMlkemCert, verify_mlkem_cert, verify_r
 use veil_identity::verify::verify_identity_document;
 use veil_observability::NodeLogger;
 use veil_proto::header::FrameHeader;
-use veil_proto::identity_document::IdentityDocument;
+use veil_proto::identity_document::{IdentityDocument, document_cache_query};
 use veil_proto::instance_registry::{INSTANCE_REGISTRY_SIG_CONTEXT, InstanceRegistry};
 use veil_proto::mlkem_cert::MlKemKeyCert;
 use veil_proto::relay_key::RelayKeyRecord;
@@ -265,12 +265,9 @@ pub struct DhtMlKemEkResolver {
     checked_documents: Mutex<std::collections::HashMap<NodeIdBytes, CheckedDocument>>,
     /// Successful signature checks for the current local registry bytes.
     checked_registries: Mutex<PeerLruCache<CheckedRegistry>>,
-    /// Only overlapping full-document requests share a replica walk. Every
-    /// caller independently verifies the candidates and its durable host floor.
-    document_walks: Mutex<ReplicaWalks>,
-    /// Registry and certificate lookups share structurally decoded bytes
-    /// while a replica walk is active. Verification is per caller.
-    record_walks: Mutex<ReplicaWalks>,
+    /// Overlapping document or instance-registry requests for one DHT key
+    /// share a replica walk. Each caller still verifies the candidates.
+    record_walks: Mutex<RecordWalks>,
     /// One walk per device at a time: callers asking for the same device while
     /// a walk is running wait for it and read what it found.
     instance_walk_gates: Arc<Mutex<InstanceWalkGates>>,
@@ -303,10 +300,10 @@ struct CheckedRegistry {
 type InstanceKey = ([u8; 32], Option<[u8; 16]>);
 type InstanceWalkGates = std::collections::HashMap<InstanceKey, Arc<tokio::sync::Mutex<()>>>;
 
-const MAX_SHARED_REPLICA_WALKS: usize = 64;
-type ReplicaWalks = std::collections::HashMap<NodeIdBytes, Arc<ReplicaWalk>>;
+const MAX_RECORD_WALKS: usize = 64;
+type RecordWalks = std::collections::HashMap<[u8; 32], Arc<RecordWalk>>;
 
-struct ReplicaWalk {
+struct RecordWalk {
     deadline: tokio::time::Instant,
     candidates: tokio::sync::OnceCell<Vec<Vec<u8>>>,
 }
@@ -314,50 +311,65 @@ struct ReplicaWalk {
 /// Keep the wave alive through authorization, then discard the last result.
 /// OnceCell cancellation lets a remaining caller replace the initializer;
 /// retries retain the first wave's deadline, never restart its replica window.
-struct ReplicaWalkLease<'a> {
-    walks: &'a Mutex<ReplicaWalks>,
-    target: NodeIdBytes,
-    walk: Arc<ReplicaWalk>,
+struct RecordWalkLease<'a> {
+    walks: &'a Mutex<RecordWalks>,
+    key: [u8; 32],
+    walk: Arc<RecordWalk>,
 }
 
-impl<'a> ReplicaWalkLease<'a> {
-    fn try_new(
-        walks: &'a Mutex<ReplicaWalks>,
-        target: NodeIdBytes,
-        timeout: Duration,
-    ) -> Option<Self> {
+impl<'a> RecordWalkLease<'a> {
+    fn try_new(walks: &'a Mutex<RecordWalks>, key: [u8; 32], timeout: Duration) -> Option<Self> {
         let mut entries = lock!(walks);
-        let walk = if let Some(walk) = entries.get(&target) {
+        let walk = if let Some(walk) = entries.get(&key) {
             Arc::clone(walk)
         } else {
             // Saturation only disables coalescing for a new key, never lookup.
-            if entries.len() >= MAX_SHARED_REPLICA_WALKS {
+            if entries.len() >= MAX_RECORD_WALKS {
                 return None;
             }
-            let walk = Arc::new(ReplicaWalk {
+            let walk = Arc::new(RecordWalk {
                 deadline: tokio::time::Instant::now() + timeout,
                 candidates: tokio::sync::OnceCell::new(),
             });
-            entries.insert(target, Arc::clone(&walk));
+            entries.insert(key, Arc::clone(&walk));
             walk
         };
-        Some(Self {
-            walks,
-            target,
-            walk,
-        })
+        Some(Self { walks, key, walk })
+    }
+
+    async fn collect<F: std::future::Future<Output = Vec<Vec<u8>>>>(
+        lease: Option<&Self>,
+        timeout: Duration,
+        fetch: impl FnOnce(Duration) -> F,
+    ) -> Vec<Vec<u8>> {
+        match lease {
+            Some(lease) => lease
+                .walk
+                .candidates
+                .get_or_init(|| {
+                    fetch(
+                        lease
+                            .walk
+                            .deadline
+                            .saturating_duration_since(tokio::time::Instant::now()),
+                    )
+                })
+                .await
+                .clone(),
+            None => fetch(timeout).await,
+        }
     }
 }
 
-impl Drop for ReplicaWalkLease<'_> {
+impl Drop for RecordWalkLease<'_> {
     fn drop(&mut self) {
         let mut entries = lock!(self.walks);
         if Arc::strong_count(&self.walk) == 2
             && entries
-                .get(&self.target)
+                .get(&self.key)
                 .is_some_and(|walk| Arc::ptr_eq(walk, &self.walk))
         {
-            entries.remove(&self.target);
+            entries.remove(&self.key);
         }
     }
 }
@@ -656,8 +668,7 @@ impl DhtMlKemEkResolver {
             checked_registries: Mutex::new(PeerLruCache::with_capacity(
                 veil_proto::budget::MAX_PEER_MLKEM_CACHE,
             )),
-            document_walks: Mutex::new(ReplicaWalks::new()),
-            record_walks: Mutex::new(ReplicaWalks::new()),
+            record_walks: Mutex::new(RecordWalks::new()),
             instance_walk_gates: Arc::new(Mutex::new(std::collections::HashMap::new())),
             instance_walk_misses: Arc::new(RwLock::new(std::collections::HashMap::new())),
             instance_miss_ttl: INSTANCE_MISS_TTL,
@@ -819,28 +830,12 @@ impl DhtMlKemEkResolver {
         // resolves), so the single steered walk stays.
         if direct_peer.is_none() {
             let started = veil_session::rt_trace::rt_trace_enabled().then(std::time::Instant::now);
-            let wave =
-                ReplicaWalkLease::try_new(&self.document_walks, target_node_id, self.step_timeout);
-            let mut candidates = if let Some(wave) = &wave {
-                wave.walk
-                    .candidates
-                    .get_or_init(|| {
-                        self.collect_replica_candidates(
-                            doc_key,
-                            wave.walk
-                                .deadline
-                                .saturating_duration_since(tokio::time::Instant::now()),
-                            |bytes| IdentityDocument::decode(bytes).is_ok(),
-                        )
-                    })
-                    .await
-                    .clone()
-            } else {
-                self.collect_replica_candidates(doc_key, self.step_timeout, |bytes| {
-                    IdentityDocument::decode(bytes).is_ok()
+            let wave = RecordWalkLease::try_new(&self.record_walks, doc_key, self.step_timeout);
+            let mut candidates =
+                RecordWalkLease::collect(wave.as_ref(), self.step_timeout, |timeout| {
+                    self.collect_document_candidates(target_node_id, timeout)
                 })
-                .await
-            };
+                .await;
             // Shared bytes are candidates only. No caller may repair the mirror
             // or authorize from another caller's decode, clock or host barrier.
             // A caller joining during the checkpoint must also compare evidence
@@ -936,23 +931,32 @@ impl DhtMlKemEkResolver {
         self.observe_document_ready(&doc).await.then_some(doc)
     }
 
-    async fn collect_replica_candidates(
+    async fn collect_document_candidates(
         &self,
-        key: [u8; 32],
+        node_id: [u8; 32],
         timeout: Duration,
-        decodes: impl Fn(&[u8]) -> bool,
     ) -> Vec<Vec<u8>> {
+        let key = IdentityDocument::dht_key(&node_id);
         if timeout.is_zero() {
             // A replacement initializer inherits an already-expired wave.
             // Preserve its local candidate without issuing already-late queries.
             return self
                 .dht
                 .get_local(&key)
-                .filter(|bytes| decodes(bytes))
+                .filter(|bytes| IdentityDocument::decode(bytes).is_ok())
                 .into_iter()
                 .collect();
         }
-        recursive_key_material_candidates(
+        // Keep the bytes used for the hint even if another lookup changes the
+        // floor while this wave awaits network responses. Every caller still
+        // compares the current floor and checks freshness and authorization.
+        let floor = &self.cert_store.document_floor;
+        let known = floor
+            .current(&node_id)
+            .filter(|doc| doc.valid_until_unix >= unix_now() && floor.is_durable(&node_id))
+            .map(|doc| doc.encode());
+        let digest = known.as_deref().map(blake3::hash);
+        let mut candidates = recursive_dht_get_candidates(
             &self.dht,
             &self.session_tx_registry,
             &self.pending_recursive,
@@ -960,9 +964,17 @@ impl DhtMlKemEkResolver {
             key,
             timeout,
             veil_proto::budget::DHT_REPLICATION_K,
-            decodes,
+            Some(CandidateRetry::staggered(0, None)),
+            digest.as_ref(),
+            |b| IdentityDocument::decode(b).is_ok(),
         )
-        .await
+        .await;
+        if let Some(known) = known
+            && !candidates.contains(&known)
+        {
+            candidates.push(known);
+        }
+        candidates
     }
 
     async fn shared_record_candidates(
@@ -970,25 +982,11 @@ impl DhtMlKemEkResolver {
         key: [u8; 32],
         decodes: impl Fn(&[u8]) -> bool,
     ) -> Vec<Vec<u8>> {
-        let wave = ReplicaWalkLease::try_new(&self.record_walks, key, self.step_timeout);
-        if let Some(wave) = &wave {
-            wave.walk
-                .candidates
-                .get_or_init(|| {
-                    self.collect_replica_candidates(
-                        key,
-                        wave.walk
-                            .deadline
-                            .saturating_duration_since(tokio::time::Instant::now()),
-                        &decodes,
-                    )
-                })
-                .await
-                .clone()
-        } else {
-            self.collect_replica_candidates(key, self.step_timeout, &decodes)
-                .await
-        }
+        let lease = RecordWalkLease::try_new(&self.record_walks, key, self.step_timeout);
+        RecordWalkLease::collect(lease.as_ref(), self.step_timeout, |timeout| {
+            self.collect_key_material_candidates(key, timeout, &decodes)
+        })
+        .await
     }
 
     /// Resolve + verify the recipient's current ML-KEM cert — the full
@@ -1571,10 +1569,16 @@ impl DhtMlKemEkResolver {
         };
         let registry = async {
             let started = veil_session::rt_trace::rt_trace_enabled().then(std::time::Instant::now);
-            let candidates = self
-                .shared_record_candidates(reg_key, |bytes| InstanceRegistry::decode(bytes).is_ok())
+            let lease = RecordWalkLease::try_new(&self.record_walks, reg_key, self.step_timeout);
+            let candidates =
+                RecordWalkLease::collect(lease.as_ref(), self.step_timeout, |timeout| {
+                    self.collect_key_material_candidates(reg_key, timeout, |bytes| {
+                        InstanceRegistry::decode(bytes)
+                            .is_ok_and(|reg| reg.node_id == target_node_id)
+                    })
+                })
                 .await;
-            Ok((started, candidates))
+            Ok((started, candidates, lease))
         };
         // Only a live recipient can start both walks. A lookup for an
         // arbitrary identity must establish a verified document before it
@@ -1588,20 +1592,27 @@ impl DhtMlKemEkResolver {
                 Err(()) => Err(()),
             }
         };
-        let Ok((doc, (registry_started, registry_candidates))) = resolved else {
+        let Ok((doc, (registry_started, mut registries, registry_wave))) = resolved else {
             return ResolvedCerts::stopped_at(ResolveStage::DocumentUnresolved);
         };
         let Ok(now) = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH) else {
             return ResolvedCerts::default();
         };
         let now_unix = now.as_secs();
+
+        // Verify, store and follow registry rows only after the document is
+        // authorized. The mirror may have received a newer copy in the interim.
+        if let Some(local) = self.dht.get_local(&reg_key)
+            && !registries.contains(&local)
+        {
+            registries.push(local);
+        }
         let Some(reg) = self.select_freshest_candidate(
             reg_key,
-            registry_candidates,
-            |bytes| {
-                InstanceRegistry::decode(bytes).ok().filter(|registry| {
-                    registry.node_id == target_node_id
-                        && verify_instance_registry_sig(registry, &doc)
+            registries,
+            |b| {
+                InstanceRegistry::decode(b).ok().filter(|r| {
+                    r.node_id == target_node_id && verify_instance_registry_sig(r, &doc)
                 })
             },
             registry_freshness,
@@ -1616,6 +1627,7 @@ impl DhtMlKemEkResolver {
             self.log_dbg("mlkem_resolver.registry.dht_miss", &target_node_id, "");
             return ResolvedCerts::stopped_at(ResolveStage::RegistryUnresolved);
         };
+        drop(registry_wave);
         self.trace_resolve_stage(
             &target_node_id,
             "family_registry",
@@ -1862,18 +1874,31 @@ impl DhtMlKemEkResolver {
         decode_verify: impl Fn(&[u8]) -> Option<T>,
         freshness: impl Fn(&T) -> (u64, u64),
     ) -> Option<T> {
-        let candidates = recursive_key_material_candidates(
+        let candidates = self
+            .collect_key_material_candidates(key, self.step_timeout, |bytes| {
+                decode_verify(bytes).is_some()
+            })
+            .await;
+        self.select_freshest_candidate(key, candidates, decode_verify, freshness)
+    }
+
+    async fn collect_key_material_candidates(
+        &self,
+        key: [u8; 32],
+        timeout: Duration,
+        is_candidate: impl Fn(&[u8]) -> bool,
+    ) -> Vec<Vec<u8>> {
+        recursive_key_material_candidates(
             &self.dht,
             &self.session_tx_registry,
             &self.pending_recursive,
             self.local_node_id,
             key,
-            self.step_timeout,
+            timeout,
             veil_proto::budget::DHT_REPLICATION_K,
-            |b| decode_verify(b).is_some(),
+            is_candidate,
         )
-        .await;
-        self.select_freshest_candidate(key, candidates, decode_verify, freshness)
+        .await
     }
 
     /// Called only with the final verifier, including the current authorized
@@ -2169,6 +2194,7 @@ where
         timeout,
         max_peers,
         Some(CandidateRetry::staggered(0, None)),
+        None,
         is_valid,
     )
     .await
@@ -2203,6 +2229,7 @@ pub(crate) async fn recursive_dht_get_candidates<F>(
     timeout: Duration,
     max_peers: usize,
     retry: Option<CandidateRetry<'_>>,
+    known_document: Option<&blake3::Hash>,
     is_valid: F,
 ) -> Vec<Vec<u8>>
 where
@@ -2240,7 +2267,9 @@ where
             ttl: 40,
             query_type: recursive_query_type::FIND_VALUE,
             reply_port: 0,
-            payload: vec![],
+            payload: known_document
+                .map(|digest| document_cache_query(&query_id, digest))
+                .unwrap_or_default(),
         };
         let q_bytes = q.encode();
         let mut hdr = FrameHeader::new(
@@ -2979,6 +3008,7 @@ mod tests {
                 std::time::Duration::from_secs(60),
                 1,
                 None,
+                None,
                 |_| true,
             ));
             assert!(futures::poll!(lookup.as_mut()).is_pending());
@@ -3544,7 +3574,7 @@ mod tests {
                     .current(&target)
                     .is_none()
             );
-            assert!(lock!(resolver.document_walks).is_empty());
+            assert!(lock!(resolver.record_walks).is_empty());
             assert!(rlock!(resolver.peer_ratchet_keys).is_empty());
         }
     }
@@ -3618,7 +3648,7 @@ mod tests {
         let accepted = late.await.unwrap();
         assert_eq!(accepted.issued_at_unix, fresh.issued_at_unix);
         assert_eq!(accepted.revoked_devices.len(), 1);
-        assert!(lock!(resolver.document_walks).is_empty());
+        assert!(lock!(resolver.record_walks).is_empty());
         assert!(lock!(resolver.pending_recursive).is_empty());
     }
 
@@ -3685,7 +3715,7 @@ mod tests {
                 .len(),
             1
         );
-        assert!(lock!(resolver.document_walks).is_empty());
+        assert!(lock!(resolver.record_walks).is_empty());
     }
 
     #[tokio::test]
@@ -3699,20 +3729,20 @@ mod tests {
             assert!(poll_family_to_stall(future.as_mut()).is_pending());
         }
         assert_eq!(lock!(resolver.pending_recursive).len(), 2);
-        assert_eq!(lock!(resolver.document_walks).len(), 2);
+        assert_eq!(lock!(resolver.record_walks).len(), 2);
         assert!(rx.try_recv().is_ok());
         assert!(rx.try_recv().is_ok());
         assert!(rx.try_recv().is_err());
         drop(one);
         assert_eq!(
-            lock!(resolver.document_walks).len(),
+            lock!(resolver.record_walks).len(),
             2,
             "the waiter keeps its wave"
         );
         drop(two);
-        assert_eq!(lock!(resolver.document_walks).len(), 1);
+        assert_eq!(lock!(resolver.record_walks).len(), 1);
         drop(other);
-        assert!(lock!(resolver.document_walks).is_empty());
+        assert!(lock!(resolver.record_walks).is_empty());
         assert!(lock!(resolver.pending_recursive).is_empty());
     }
 
@@ -3721,21 +3751,18 @@ mod tests {
         let resolver = make_test_resolver(Arc::new(KademliaService::new([1; 32])));
         let _rx = wlock!(resolver.session_tx_registry).register([2; 32]);
         let mut lookups = Vec::new();
-        for index in 0..=MAX_SHARED_REPLICA_WALKS {
+        for index in 0..=MAX_RECORD_WALKS {
             let mut future = Box::pin(resolver.fetch_verified_document([index as u8; 32], None));
             assert!(poll_family_to_stall(future.as_mut()).is_pending());
             lookups.push(future);
         }
-        assert_eq!(
-            lock!(resolver.document_walks).len(),
-            MAX_SHARED_REPLICA_WALKS
-        );
+        assert_eq!(lock!(resolver.record_walks).len(), MAX_RECORD_WALKS);
         assert_eq!(
             lock!(resolver.pending_recursive).len(),
-            MAX_SHARED_REPLICA_WALKS + 1
+            MAX_RECORD_WALKS + 1
         );
         drop(lookups);
-        assert!(lock!(resolver.document_walks).is_empty());
+        assert!(lock!(resolver.record_walks).is_empty());
         assert!(lock!(resolver.pending_recursive).is_empty());
     }
 
@@ -3752,6 +3779,7 @@ mod tests {
             [3; 32],
             Duration::from_secs(3),
             1,
+            None,
             None,
             |_| false,
         ));
@@ -3859,6 +3887,76 @@ mod tests {
         assert!(lock!(resolver.pending_recursive).is_empty());
     }
 
+    #[tokio::test]
+    async fn document_cache_reply_preserves_known_and_newer_candidates() {
+        use ed25519_dalek::{Signer as _, SigningKey};
+        use veil_proto::identity_document::{DOC_SIG_CONTEXT, document_matches_cache_query};
+
+        let signer = current_cert_signer(0x7b);
+        let target = signer.doc.node_id;
+        let known = signer.doc.encode();
+        let mut fresh = signer.doc.clone();
+        fresh.issued_at_unix += 1;
+        let mut message = DOC_SIG_CONTEXT.to_vec();
+        message.extend_from_slice(&fresh.canonical_signing_bytes());
+        fresh.document_sig = SigningKey::from_bytes(&[0x7b ^ 0xff; 32])
+            .sign(&message)
+            .to_bytes()
+            .to_vec();
+        let dht = Arc::new(KademliaService::new([1; 32]));
+        dht.store_local(IdentityDocument::dht_key(&target), known.clone());
+        let resolver = make_test_resolver(Arc::clone(&dht));
+        assert_eq!(
+            resolver.fetch_verified_document(target, None).await,
+            Some(signer.doc)
+        );
+        let (mut a, mut b) = {
+            let mut reg = wlock!(resolver.session_tx_registry);
+            (reg.register([2; 32]), reg.register([3; 32]))
+        };
+
+        // Compact responses leave the verified document usable. A newer
+        // replica subsequently updates it even after the first empty answer.
+        let updated = fresh.encode();
+        for (response, expected) in [
+            (vec![], known.as_slice()),
+            (updated.clone(), updated.as_slice()),
+        ] {
+            dht.delete_local(&IdentityDocument::dht_key(&target));
+            let mut lookup = Box::pin(resolver.fetch_verified_document(target, None));
+            assert!(poll_family_to_stall(lookup.as_mut()).is_pending());
+            let (_, frame) = a.try_recv().unwrap();
+            let qa = RecursiveQueryPayload::decode(&frame[veil_proto::HEADER_SIZE..]).unwrap();
+            let (_, frame) = b.try_recv().unwrap();
+            let qb = RecursiveQueryPayload::decode(&frame[veil_proto::HEADER_SIZE..]).unwrap();
+            assert!(document_matches_cache_query(
+                &known,
+                &qa.query_id,
+                &qa.payload
+            ));
+            assert!(document_matches_cache_query(
+                &known,
+                &qb.query_id,
+                &qb.payload
+            ));
+            assert_ne!(qa.payload, qb.payload);
+            lock!(resolver.pending_recursive)
+                .remove(&qa.query_id)
+                .unwrap()
+                .tx
+                .send(vec![])
+                .unwrap();
+            assert!(poll_family_to_stall(lookup.as_mut()).is_pending());
+            lock!(resolver.pending_recursive)
+                .remove(&qb.query_id)
+                .unwrap()
+                .tx
+                .send(response)
+                .unwrap();
+            assert_eq!(lookup.await.unwrap().encode(), expected);
+        }
+    }
+
     #[tokio::test(start_paused = true)]
     async fn candidate_retry_is_once_only_and_never_extends_the_deadline() {
         let resolver = make_test_resolver(Arc::new(KademliaService::new([1; 32])));
@@ -3905,6 +4003,7 @@ mod tests {
             Duration::from_secs(3),
             1,
             Some(CandidateRetry::staggered(0, Some(&seen))),
+            None,
             |value| value == [4],
         ));
         assert!(poll_family_to_stall(lookup.as_mut()).is_pending());
@@ -4748,7 +4847,7 @@ mod tests {
     #[tokio::test]
     async fn family_walk_overlaps_bounded_requests_and_keeps_registry_order() {
         let (resolver, doc, instances, certs) = family_walk_fixture(6);
-        let mut rx = wlock!(resolver.session_tx_registry).register([0x91; 32]);
+        let mut rx = wlock!(resolver.session_tx_registry).register(doc.node_id);
         let mut lookup =
             Box::pin(resolver.certs_for_instances(doc.node_id, &doc, &instances, unix_now()));
         for batch_size in [4, 2] {
@@ -4789,6 +4888,132 @@ mod tests {
             assert_eq!(resolver.dht.get_local(&key), Some(expected.encode()));
         }
         assert!(lock!(resolver.pending_recursive).is_empty());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn unconnected_family_registry_waits_for_verified_document() {
+        let next_request = |outbox: &mut veil_session::FrameOutbox| {
+            let (_, frame) = outbox.try_recv().expect("expected one metadata request");
+            assert!(outbox.try_recv().is_err());
+            RecursiveQueryPayload::decode(&frame[veil_proto::HEADER_SIZE..]).unwrap()
+        };
+        for scenario in ["missing", "verified", "slow"] {
+            let signer = current_cert_signer(0x67);
+            let target = signer.doc.node_id;
+            let resolver = make_test_resolver(Arc::new(KademliaService::new([1; 32])));
+            let mut outbox = wlock!(resolver.session_tx_registry).register([0x91; 32]);
+            let mut lookup = Box::pin(resolver.fetch_verified_certs(target));
+            let start = tokio::time::Instant::now();
+            assert!(poll_family_to_stall(lookup.as_mut()).is_pending());
+            let document = next_request(&mut outbox);
+            assert_eq!(document.target_key, IdentityDocument::dht_key(&target));
+            let reply = |request: &RecursiveQueryPayload, bytes: Vec<u8>| {
+                lock!(resolver.pending_recursive)
+                    .remove(&request.query_id)
+                    .unwrap()
+                    .tx
+                    .send(bytes)
+                    .unwrap();
+            };
+
+            if scenario == "missing" {
+                reply(&document, Vec::new());
+                let result = lookup.await;
+                assert_eq!(result.stage, ResolveStage::DocumentUnresolved);
+                assert!(outbox.try_recv().is_err());
+            } else {
+                if scenario == "slow" {
+                    tokio::time::advance(Duration::from_millis(120)).await;
+                    assert!(poll_family_to_stall(lookup.as_mut()).is_pending());
+                    assert!(outbox.try_recv().is_err());
+                }
+                reply(&document, signer.doc.encode());
+                assert!(poll_family_to_stall(lookup.as_mut()).is_pending());
+                let registry = next_request(&mut outbox);
+                assert_eq!(registry.target_key, InstanceRegistry::dht_key(&target));
+                reply(&registry, Vec::new());
+                let result = lookup.await;
+                assert_eq!(result.stage, ResolveStage::RegistryUnresolved);
+            }
+            assert_eq!(
+                start.elapsed(),
+                if scenario == "slow" {
+                    Duration::from_millis(120)
+                } else {
+                    Duration::ZERO
+                }
+            );
+            assert!(lock!(resolver.pending_recursive).is_empty());
+            assert!(lock!(resolver.record_walks).is_empty());
+        }
+    }
+
+    #[tokio::test]
+    async fn concurrent_family_lookups_share_document_and_registry_requests() {
+        let (resolver, doc, _, certs) = family_walk_fixture(1);
+        let (mut a, mut b) = {
+            let mut registry = wlock!(resolver.session_tx_registry);
+            (
+                registry.register(doc.node_id),
+                registry.register([0x92; 32]),
+            )
+        };
+        let doc_key = IdentityDocument::dht_key(&doc.node_id);
+        let registry_key = InstanceRegistry::dht_key(&doc.node_id);
+        let mut one = Box::pin(resolver.fetch_verified_certs(doc.node_id));
+        let mut two = Box::pin(resolver.fetch_verified_certs(doc.node_id));
+        assert!(poll_family_to_stall(one.as_mut()).is_pending());
+        assert!(poll_family_to_stall(two.as_mut()).is_pending());
+        for outbox in [&mut a, &mut b] {
+            let mut requests = instance_requests(outbox);
+            requests.sort_by_key(|query| query.target_key);
+            let mut expected = [doc_key, registry_key];
+            expected.sort();
+            assert_eq!(
+                requests.iter().map(|q| q.target_key).collect::<Vec<_>>(),
+                expected
+            );
+            assert!(outbox.try_recv().is_err(), "metadata walks must be shared");
+            for query in requests {
+                let bytes = resolver.dht.get_local(&query.target_key).unwrap();
+                lock!(resolver.pending_recursive)
+                    .remove(&query.query_id)
+                    .unwrap()
+                    .tx
+                    .send(bytes)
+                    .unwrap();
+            }
+        }
+        assert!(poll_family_to_stall(one.as_mut()).is_pending());
+        assert!(poll_family_to_stall(two.as_mut()).is_pending());
+        for outbox in [&mut a, &mut b] {
+            let (_, frame) = outbox.try_recv().expect("one shared certificate request");
+            assert!(outbox.try_recv().is_err());
+            let query = RecursiveQueryPayload::decode(&frame[veil_proto::HEADER_SIZE..]).unwrap();
+            assert_eq!(
+                query.target_key,
+                MlKemKeyCert::dht_key(&doc.node_id, &certs[0].instance_id),
+            );
+            lock!(resolver.pending_recursive)
+                .remove(&query.query_id)
+                .unwrap()
+                .tx
+                .send(certs[0].encode())
+                .unwrap();
+        }
+        for found in [one.await, two.await] {
+            assert_eq!(found.certs.len(), 1);
+            assert_eq!(found.certs[0].cert_version, 2);
+        }
+        assert!(lock!(resolver.record_walks).is_empty());
+        let mut next = Box::pin(resolver.fetch_verified_certs(doc.node_id));
+        assert!(poll_family_to_stall(next.as_mut()).is_pending());
+        for outbox in [&mut a, &mut b] {
+            assert_eq!(instance_requests(outbox).len(), 2);
+        }
+        drop(next);
+        assert!(lock!(resolver.pending_recursive).is_empty());
+        assert!(lock!(resolver.record_walks).is_empty());
     }
 
     #[tokio::test]
@@ -4933,25 +5158,29 @@ mod tests {
     // locally: freshest-wins must still give that replica its normal window.
     #[tokio::test(start_paused = true)]
     async fn family_walk_silent_replica_fits_the_ordinary_source_budget() {
-        let count = veil_proto::instance_registry::MAX_INSTANCES as u8;
-        let (resolver, doc, instances, _) = family_walk_fixture(count);
-        let _rx = wlock!(resolver.session_tx_registry).register(doc.node_id);
-        let start = tokio::time::Instant::now();
-        let got = tokio::time::timeout(
-            Duration::from_secs(30),
-            resolver.fetch_verified_certs(doc.node_id),
-        )
-        .await;
-        assert!(lock!(resolver.pending_recursive).is_empty());
-        let got = got.expect("valid family must resolve before the source budget is spent");
-        assert_eq!(got.certs.len(), instances.len());
-        assert_eq!(got.unknown_devices, 0);
-        assert_eq!(got.expired_devices, 0);
-        // One overlapping metadata window + four waves of certificate windows.
-        assert_eq!(start.elapsed(), Duration::from_secs(15));
-        for (cert, instance) in got.certs.iter().zip(instances) {
-            assert_eq!(cert.instance_id, instance.instance_id);
-            assert_eq!(cert.cert_version, 1);
+        for (count, seconds) in [
+            (1, 6),
+            (veil_proto::instance_registry::MAX_INSTANCES as u8, 15),
+        ] {
+            let (resolver, doc, instances, _) = family_walk_fixture(count);
+            let _rx = wlock!(resolver.session_tx_registry).register(doc.node_id);
+            let start = tokio::time::Instant::now();
+            let got = tokio::time::timeout(
+                Duration::from_secs(30),
+                resolver.fetch_verified_certs(doc.node_id),
+            )
+            .await;
+            assert!(lock!(resolver.pending_recursive).is_empty());
+            let got = got.expect("valid family must resolve before the source budget is spent");
+            assert_eq!(got.certs.len(), instances.len());
+            assert_eq!(got.unknown_devices, 0);
+            assert_eq!(got.expired_devices, 0);
+            // One shared metadata window followed by the certificate waves.
+            assert_eq!(start.elapsed(), Duration::from_secs(seconds));
+            for (cert, instance) in got.certs.iter().zip(instances) {
+                assert_eq!(cert.instance_id, instance.instance_id);
+                assert_eq!(cert.cert_version, 1);
+            }
         }
     }
 
@@ -6030,6 +6259,7 @@ mod tests {
             key,
             Duration::from_secs(1),
             2,
+            None,
             None,
             |_| true,
         )

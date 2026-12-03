@@ -25,7 +25,7 @@
 
 use futures::{StreamExt, stream::FuturesUnordered};
 use std::sync::Arc;
-use veil_util::lock;
+use veil_util::{lock, rlock};
 
 use crate::types::{PeerConfigEntry, PeerId};
 
@@ -58,6 +58,55 @@ use super::{
 /// pass met two neighbours and lost all three seeds — so it counted as a
 /// success and the seeds still waited fifteen minutes.
 const REMEMBERED_RETRY_FLOOR: std::time::Duration = std::time::Duration::from_secs(30);
+
+/// Restrict optional fallback dials on a mobile consumer to the already
+/// configured target. Pinned peers and dialling a known peer are separate.
+pub(super) fn mobile_fallback_peer_target(config: &veil_cfg::Config) -> Option<usize> {
+    (cfg!(any(target_os = "android", target_os = "ios"))
+        && config
+            .identity
+            .as_ref()
+            .is_some_and(|id| id.role == veil_cfg::NodeRole::Leaf)
+        && !config.dht.participate
+        && !config.global.bootstrap
+        && config.global.meeting_policy == veil_cfg::MeetingPolicy::Fallback)
+        .then_some(config.global.meeting_min_peers as usize)
+}
+
+/// Three relays with authenticated support for a reduced feed and current
+/// receive registrations suffice for automatic discovery at its default
+/// target. A legacy peer or a replaced registration cannot fill these slots.
+pub(crate) fn mobile_fallback_target_met(
+    registry: &veil_session::SessionTxRegistry,
+    registered: &std::collections::HashMap<[u8; 32], u64>,
+    target: usize,
+    economy: bool,
+) -> bool {
+    registry.has_at_least_live_peers(target)
+        || economy && target == veil_cfg::GlobalConfig::default_meeting_min_peers() as usize
+            && registered
+                .iter()
+                .filter(|(relay, registration)| {
+                    registry.live_registration(relay) == Some(**registration)
+                        && registry.supports_reduced_route_gossip(relay)
+                })
+                .take(super::service_tasks::MIN_MOBILE_RECIPIENT_RELAYS)
+                .count()
+                == super::service_tasks::MIN_MOBILE_RECIPIENT_RELAYS
+}
+
+impl super::NodeServices {
+    pub(super) fn mobile_fallback_is_satisfied(&self, target: Option<usize>) -> bool {
+        target.is_some_and(|target| {
+            mobile_fallback_target_met(
+                &rlock!(self.session_tx_registry),
+                &self.anonymity.recipient_registrations.borrow(),
+                target,
+                *self.mobile.discovery_economy.borrow(),
+            )
+        })
+    }
+}
 
 /// How long until the next remembered-peers pass.
 ///
@@ -100,15 +149,19 @@ async fn dial_remembered_concurrently<F, Fut>(
 ) -> (usize, usize)
 where
     F: FnMut(String) -> Option<Fut>,
-    Fut: std::future::Future<Output = bool>,
+    Fut: std::future::Future<Output = Option<bool>>,
 {
     let mut candidates = candidates.into_iter();
     let mut seen = std::collections::HashSet::new();
     let mut pending = FuturesUnordered::new();
     let mut tried = 0;
     let mut taken = 0;
+    let mut target_met = false;
     loop {
-        while taken + pending.len() < MAX_RENDEZVOUS_PEERS && tried < MAX_RENDEZVOUS_ATTEMPTS {
+        while !target_met
+            && taken + pending.len() < MAX_RENDEZVOUS_PEERS
+            && tried < MAX_RENDEZVOUS_ATTEMPTS
+        {
             let Some(transport) = candidates.next() else {
                 break;
             };
@@ -123,7 +176,13 @@ where
         let Some(met) = pending.next().await else {
             break;
         };
-        taken += usize::from(met);
+        if let Some(met) = met {
+            taken += usize::from(met);
+        } else {
+            // Give existing handshakes their ordinary completion path.
+            target_met = true;
+            tried -= 1;
+        }
     }
     (tried, taken)
 }
@@ -159,6 +218,8 @@ impl NodeRuntime {
         let announce_schedule = config.global.announce_schedule;
         let policy = config.global.meeting_policy;
         let want_peers = config.global.meeting_min_peers;
+        let peer_target = mobile_fallback_peer_target(config);
+        let mut economy = self.mobile.discovery_economy.subscribe();
         let live_sessions = Arc::clone(&self.live_sessions);
         let dial_scheme = rendezvous_dial_scheme(config);
 
@@ -207,7 +268,12 @@ impl NodeRuntime {
             let mut ticker = tokio::time::interval(RENDEZVOUS_INTERVAL);
             ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
             loop {
-                ticker.tick().await;
+                tokio::select! {
+                    _ = ticker.tick() => {}
+                    _ = economy.changed(), if peer_target.is_some() => {
+                        if *economy.borrow_and_update() { continue; }
+                    }
+                }
                 // WHERE, asked once per pass for the same reason WHEN is: the
                 // listener a stranger could dial is a fact about now, not about
                 // startup.
@@ -218,7 +284,9 @@ impl NodeRuntime {
                 // check would always read "nobody" and `fallback` would mean
                 // nothing at all.
                 let live_peers = lock!(live_sessions).len();
-                if !policy.permits_looking(live_peers, want_peers, announce_self) {
+                if !policy.permits_looking(live_peers, want_peers, announce_self)
+                    || access.mobile_fallback_is_satisfied(peer_target)
+                {
                     // NEXT pass, not never. A node that has peers now may have
                     // none in fifteen minutes, and that is exactly the case
                     // `fallback` exists for.
@@ -237,6 +305,7 @@ impl NodeRuntime {
                 // Every dial spends budget, success or not. See MAX_RENDEZVOUS_ATTEMPTS.
                 let mut tried = 0usize;
                 let mut already_had = 0usize;
+                let mut target_met = false;
                 let now = std::time::SystemTime::now()
                     .duration_since(std::time::UNIX_EPOCH)
                     .map(|d| d.as_secs())
@@ -348,16 +417,25 @@ impl NodeRuntime {
                         );
                         continue;
                     }
-                    tried += 1;
-                    match dial_and_learn(&access, &state, transport, &shutdown_tx).await {
-                        Ok(node) => {
+                    match dial_and_learn(&access, &state, transport, &shutdown_tx, peer_target)
+                        .await
+                    {
+                        Ok(Some(node)) => {
+                            tried += 1;
                             taken += 1;
                             logger.info(
                                 "mainline.met",
                                 format!("met {node} at {transport}, learned from the rendezvous"),
                             );
                         }
-                        Err(e) => logger.debug("mainline.unreachable", format!("{transport}: {e}")),
+                        Ok(None) => {
+                            target_met = true;
+                            break;
+                        }
+                        Err(e) => {
+                            tried += 1;
+                            logger.debug("mainline.unreachable", format!("{transport}: {e}"));
+                        }
                     }
                 }
                 logger.debug(
@@ -368,7 +446,7 @@ impl NodeRuntime {
                     ),
                 );
 
-                if taken == 0 {
+                if taken == 0 && !target_met {
                     // Two different facts, and the old message told the wrong one:
                     // a node already in session with everybody at the rendezvous
                     // was reported as unable to reach anyone.
@@ -428,6 +506,8 @@ impl NodeRuntime {
         let announce_schedule = config.global.announce_schedule;
         let policy = config.global.meeting_policy;
         let want_peers = config.global.meeting_min_peers;
+        let peer_target = mobile_fallback_peer_target(config);
+        let mut economy = self.mobile.discovery_economy.subscribe();
         let live_sessions = Arc::clone(&self.live_sessions);
         let dial_scheme = rendezvous_dial_scheme(config);
         let secret = self.identity.local_identity.private_key.clone();
@@ -441,21 +521,28 @@ impl NodeRuntime {
             return;
         };
         let handle = supervised_spawn(Arc::clone(&self.logger), "nostr_discovery", async move {
-            use veil_nostr::client::{DEFAULT_TIMEOUT, PUBLIC_RELAYS, publish, query};
+            use veil_nostr::client::{DEFAULT_TIMEOUT, PUBLIC_RELAYS, publish, query_labels};
             use veil_nostr::event::{KIND_APP_DATA, hex_lower, sign};
             use veil_nostr::rendezvous::{current_labels, epoch_of, identity_from_seed};
 
             let mut ticker = tokio::time::interval(RENDEZVOUS_INTERVAL);
             ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
             loop {
-                ticker.tick().await;
+                tokio::select! {
+                    _ = ticker.tick() => {}
+                    _ = economy.changed(), if peer_target.is_some() => {
+                        if *economy.borrow_and_update() { continue; }
+                    }
+                }
                 // The listener a stranger could dial, as it is now.
                 let (_, my_address) =
                     current_announcement(&state, &announce_config, &my_pubkey, &my_nonce);
                 // Per pass, not at spawn: at spawn there are no sessions yet,
                 // so `fallback` would read "nobody" every time and mean nothing.
                 let live_peers = lock!(live_sessions).len();
-                if !policy.permits_looking(live_peers, want_peers, announce_self) {
+                if !policy.permits_looking(live_peers, want_peers, announce_self)
+                    || access.mobile_fallback_is_satisfied(peer_target)
+                {
                     logger.debug(
                         "nostr.not_needed",
                         format!(
@@ -534,23 +621,24 @@ impl NodeRuntime {
                 // Every dial spends budget, success or not. See MAX_RENDEZVOUS_ATTEMPTS.
                 let mut tried = 0usize;
                 let mut already_had = 0usize;
+                let mut target_met = false;
                 let mut seen = std::collections::HashSet::new();
                 // Every relay and both labels, gathered before a single dial:
                 // the draw has to run over the whole rendezvous, not over
                 // whichever relay answered first.
                 let mut candidates: Vec<String> = Vec::new();
-                for label in &labels {
-                    for relay in PUBLIC_RELAYS {
-                        let events = match query(
-                            &ctx,
-                            relay,
-                            KIND_APP_DATA,
-                            label,
-                            MAX_RENDEZVOUS_PEERS * 4,
-                            DEFAULT_TIMEOUT,
-                        )
-                        .await
-                        {
+                for relay in PUBLIC_RELAYS {
+                    let answers = query_labels(
+                        &ctx,
+                        relay,
+                        KIND_APP_DATA,
+                        &labels,
+                        MAX_RENDEZVOUS_PEERS * 4,
+                        DEFAULT_TIMEOUT,
+                    )
+                    .await;
+                    for answer in answers {
+                        let events = match answer {
                             Ok(events) => events,
                             Err(e) => {
                                 logger.debug("nostr.query_failed", format!("{relay}: {e}"));
@@ -660,16 +748,25 @@ impl NodeRuntime {
                         );
                         continue;
                     }
-                    tried += 1;
-                    match dial_and_learn(&access, &state, transport, &shutdown_tx).await {
-                        Ok(node) => {
+                    match dial_and_learn(&access, &state, transport, &shutdown_tx, peer_target)
+                        .await
+                    {
+                        Ok(Some(node)) => {
+                            tried += 1;
                             taken += 1;
                             logger.info(
                                 "nostr.met",
                                 format!("met {node} at {transport}, learned from a relay"),
                             );
                         }
-                        Err(e) => logger.debug("nostr.unreachable", format!("{transport}: {e}")),
+                        Ok(None) => {
+                            target_met = true;
+                            break;
+                        }
+                        Err(e) => {
+                            tried += 1;
+                            logger.debug("nostr.unreachable", format!("{transport}: {e}"));
+                        }
                     }
                 }
 
@@ -681,7 +778,7 @@ impl NodeRuntime {
                     ),
                 );
 
-                if taken == 0 {
+                if taken == 0 && !target_met {
                     if already_had > 0 {
                         logger.info(
                             "nostr.already_connected",
@@ -744,6 +841,8 @@ impl NodeRuntime {
         }
         let policy = config.global.meeting_policy;
         let want_peers = config.global.meeting_min_peers;
+        let peer_target = mobile_fallback_peer_target(config);
+        let mut economy = self.mobile.discovery_economy.subscribe();
         let live_sessions = Arc::clone(&self.live_sessions);
         let announce_config = config.clone();
         // Whether anybody could dial US — the same fact the meeting-point
@@ -767,14 +866,21 @@ impl NodeRuntime {
             let mut first = true;
             loop {
                 if !first {
-                    tokio::time::sleep(remembered_retry_after(failing_passes)).await;
+                    tokio::select! {
+                        _ = tokio::time::sleep(remembered_retry_after(failing_passes)) => {}
+                        _ = economy.changed(), if peer_target.is_some() => {
+                            if *economy.borrow_and_update() { continue; }
+                        }
+                    }
                 }
                 first = false;
                 let live_peers = lock!(live_sessions).len();
                 // `announce_self: false` — remembering costs nothing to anyone
                 // else and offers nothing, so the fallback policy asks only
                 // whether this node still needs peers.
-                if !policy.permits_looking(live_peers, want_peers, false) {
+                if !policy.permits_looking(live_peers, want_peers, false)
+                    || access.mobile_fallback_is_satisfied(peer_target)
+                {
                     failing_passes = 0;
                     continue;
                 }
@@ -805,17 +911,20 @@ impl NodeRuntime {
                     let shutdown_tx = &shutdown_tx;
                     let logger = &logger;
                     Some(async move {
-                        match dial_and_learn(access, state, &transport, shutdown_tx).await {
-                            Ok(node) => {
+                        match dial_and_learn(access, state, &transport, shutdown_tx, peer_target)
+                            .await
+                        {
+                            Ok(Some(node)) => {
                                 logger.info(
                                     "remembered.met",
                                     format!("met {node} at {transport}, remembered from before"),
                                 );
-                                true
+                                Some(true)
                             }
+                            Ok(None) => None,
                             Err(e) => {
                                 logger.debug("remembered.unreachable", format!("{transport}: {e}"));
-                                false
+                                Some(false)
                             }
                         }
                     })
@@ -1097,8 +1206,53 @@ impl NodeRuntime {
 mod tests {
     use super::{
         MAX_RENDEZVOUS_ATTEMPTS, MAX_RENDEZVOUS_PEERS, RENDEZVOUS_INTERVAL,
-        dial_remembered_concurrently, next_failing_passes, remembered_retry_after,
+        dial_remembered_concurrently, mobile_fallback_target_met, next_failing_passes,
+        remembered_retry_after,
     };
+
+    #[test]
+    fn default_fallback_stops_after_three_current_reduced_feed_receive_registrations() {
+        let mut registry = veil_session::SessionTxRegistry::new();
+        let relays = [[1; 32], [2; 32], [3; 32]];
+        let owner = [4; 32];
+        let _first = registry.register_owned(relays[0], owner);
+        let _second = registry.register_owned(relays[1], owner);
+        let third = registry.register_owned(relays[2], owner);
+        let _extra = registry.register([5; 32]);
+        let target = veil_cfg::GlobalConfig::default_meeting_min_peers() as usize;
+        let mut published: std::collections::HashMap<_, _> = relays
+            .into_iter()
+            .map(|relay| (relay, registry.live_registration(&relay).unwrap()))
+            .collect();
+
+        for relay in &relays[..2] {
+            assert!(registry.set_route_gossip_owned(relay, &owner, false, true));
+        }
+        // Asking for a reduced feed does not advertise the ability to offer one.
+        assert!(registry.set_route_gossip_owned(&relays[2], &owner, true, false));
+        assert!(!mobile_fallback_target_met(&registry, &published, target, true));
+        assert!(registry.set_route_gossip_owned(&relays[2], &owner, false, true));
+        assert!(mobile_fallback_target_met(&registry, &published, target, true));
+        assert!(!mobile_fallback_target_met(&registry, &published, target, false));
+        assert!(!mobile_fallback_target_met(
+            &registry,
+            &published,
+            target + 1,
+            true,
+        ));
+
+        drop(third);
+        assert!(!mobile_fallback_target_met(&registry, &published, target, true));
+        let new_owner = [6; 32];
+        let _replacement = registry.register_owned(relays[2], new_owner);
+        assert!(!registry.set_route_gossip_owned(&relays[2], &owner, false, true));
+        assert!(registry.set_route_gossip_owned(&relays[2], &new_owner, false, true));
+        assert!(!mobile_fallback_target_met(&registry, &published, target, true));
+        published.insert(relays[2], registry.live_registration(&relays[2]).unwrap());
+        assert!(mobile_fallback_target_met(&registry, &published, target, true));
+        let _fifth = registry.register([7; 32]);
+        assert!(mobile_fallback_target_met(&registry, &published, target, false));
+    }
 
     #[tokio::test]
     async fn a_reachable_remembered_relay_does_not_wait_for_stale_udp_addresses() {
@@ -1114,12 +1268,12 @@ mod tests {
                 Some(async move {
                     if address == "relay" {
                         met.send(true).unwrap();
-                        true
+                        Some(true)
                     } else {
                         // These dials cannot finish until the relay is probed.
                         // A serial scheduler therefore never reaches the relay.
                         wait_for_relay.wait_for(|ready| *ready).await.unwrap();
-                        false
+                        Some(false)
                     }
                 })
             },
@@ -1141,7 +1295,7 @@ mod tests {
                         return None; // A known/self address consumes no budget.
                     }
                     started += 1;
-                    Some(std::future::ready(succeeds))
+                    Some(std::future::ready(Some(succeeds)))
                 },
             )
             .await;

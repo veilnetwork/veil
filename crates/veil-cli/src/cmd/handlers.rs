@@ -19,6 +19,18 @@ pub trait ConfigOps {
     fn read_raw_config(&self, path: &Path) -> veil_cfg::Result<String>;
     fn load_config(&self, path: &Path) -> veil_cfg::Result<veil_cfg::Config>;
     fn save_config(&self, path: &Path, config: &veil_cfg::Config) -> veil_cfg::Result<()>;
+    /// Hold the config update lock from the read through publication.
+    /// In-memory adapters can execute the mutation directly.
+    fn with_update_lock<T>(
+        &self,
+        _path: &Path,
+        update: impl FnOnce() -> veil_cfg::Result<T>,
+    ) -> veil_cfg::Result<T>
+    where
+        Self: Sized,
+    {
+        update()
+    }
     /// Write a FRESH, fully-rendered config — never the comment-preserving
     /// patch path that drops profile sections an authoritative writer set
     /// (`[mesh]`/`[mobile]`/`[session]`/`[abuse]`/transport scalars). `init`
@@ -132,14 +144,17 @@ where
         &self,
         action: impl FnOnce(&Path, &mut veil_cfg::Config) -> veil_cfg::Result<ConfigMutation<T>>,
     ) -> veil_cfg::Result<T> {
-        let (path, mut config) = self.load_existing()?;
-        match action(&path, &mut config)? {
-            ConfigMutation::Save(result) => {
-                self.save(&path, &config)?;
-                Ok(result)
+        let path = self.locate()?;
+        self.ops.with_update_lock(&path, || {
+            let mut config = self.load(&path)?;
+            match action(&path, &mut config)? {
+                ConfigMutation::Save(result) => {
+                    self.save(&path, &config)?;
+                    Ok(result)
+                }
+                ConfigMutation::Keep(result) => Ok(result),
             }
-            ConfigMutation::Keep(result) => Ok(result),
-        }
+        })
     }
 }
 
@@ -660,61 +675,51 @@ impl ConfigCommandService {
         issued_at_override: Option<u64>,
         to_stdout: bool,
     ) -> veil_cfg::Result<()> {
-        // Step 1 — load the signer keypair from OUTSIDE the config.
         let signer = veil_cfg::signed_config::read_signer_key(signer_key_path)
             .map_err(|e| veil_cfg::ConfigError::CommandFailed(format!("{e}")))?;
+        let config_path = context.config().locate()?;
+        let sign_snapshot = || {
+            // Validate and sign the same bytes, even if an external editor
+            // replaces the file while read-only signing is in progress.
+            let raw = context.ops.read_raw_config(&config_path)?;
+            let loaded = veil_cfg::parse_config_file_contents(&raw, &config_path)?;
+            if let Some(identity) = loaded.identity.as_ref()
+                && !identity.public_key.is_empty()
+                && identity.public_key == signer.public_key
+            {
+                return Err(veil_cfg::ConfigError::CommandFailed(format!(
+                    "refusing to sign {} with the key from its own [identity]. \
+                     Mint a separate offline key with `veil-cli config signer-key <path>`.",
+                    config_path.display()
+                )));
+            }
 
-        // Step 2 — load the parsed config. This implicitly verifies any
-        // existing signature (warn-only), so operators see "current signature
-        // is OK" before re-signing.
-        let (config_path, loaded) = context.config().load_existing()?;
+            let issued_at = issued_at_override.unwrap_or_else(|| {
+                std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .map(|d| d.as_secs())
+                    .unwrap_or(0)
+            });
+            let signed = veil_cfg::signed_config::sign_config(
+                &raw,
+                &signer.public_key,
+                &signer.private_key,
+                signer.algo,
+                issued_at,
+            )
+            .map_err(|e| veil_cfg::ConfigError::CommandFailed(format!("sign config: {e}")))?;
+            Ok((signed, issued_at))
+        };
 
-        // Step 3 — refuse to sign with the node's own key even if the operator
-        // copied it into the signer file. The check is on the KEY, not on where
-        // it was read from, because the hole is the key being present on the
-        // node — the file path is just how it usually gets there.
-        if let Some(identity) = loaded.identity.as_ref()
-            && !identity.public_key.is_empty()
-            && identity.public_key == signer.public_key
-        {
-            return Err(veil_cfg::ConfigError::CommandFailed(format!(
-                "refusing to sign {} with the key from its own [identity]. That key \
-                 sits in the file being signed, so anyone who can rewrite the config \
-                 can re-sign it and the signature proves nothing. Mint a separate \
-                 offline key with `veil-cli config signer-key <path>` and keep the \
-                 private half off this host.",
-                config_path.display()
-            )));
-        }
-
-        // Step 4 — read the raw file content (preserves any existing
-        // signature header so the sign helper can strip + replace it).
-        let raw = context.ops.read_raw_config(&config_path)?;
-
-        // Step 5 — derive issued_at (now() if override is None).
-        let issued_at = issued_at_override.unwrap_or_else(|| {
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .map(|d| d.as_secs())
-                .unwrap_or(0)
-        });
-
-        // Step 6 — sign.  Fails fast on key-pair / algorithm mismatch
-        // before any write happens.
-        let signed = veil_cfg::signed_config::sign_config(
-            &raw,
-            &signer.public_key,
-            &signer.private_key,
-            signer.algo,
-            issued_at,
-        )
-        .map_err(|e| veil_cfg::ConfigError::CommandFailed(format!("sign config: {e}")))?;
-
-        // Step 7 — emit OR write atomically back to the file.
         if to_stdout {
+            let (signed, _) = sign_snapshot()?;
             context.io.emit(OutputEvent::config_contents(signed));
         } else {
-            context.ops.write_raw_config(&config_path, &signed)?;
+            let issued_at = context.ops.with_update_lock(&config_path, || {
+                let (signed, issued_at) = sign_snapshot()?;
+                context.ops.write_raw_config(&config_path, &signed)?;
+                Ok(issued_at)
+            })?;
             context.io.emit(OutputEvent::message(format!(
                 "signed config at {} (algo={:?}, issued_at_unix={issued_at}, \
                  issuer_pk={}…). Pin it with \
@@ -747,7 +752,7 @@ impl ConfigCommandService {
         use veil_bootstrap as bootstrap;
         use veil_node_runtime::admin as node;
 
-        let (config_path, mut loaded) = context.config().load_existing()?;
+        let (config_path, loaded) = context.config().load_existing()?;
         let socket =
             node::admin_socket_path(&loaded, config_path.parent()).map_err(map_node_err)?;
         if !node::admin_anchor_reachable_sync(&socket) {
@@ -786,84 +791,13 @@ impl ConfigCommandService {
         let envelope_bytes =
             parse_hex_bytes(&hex).map_err(veil_cfg::ConfigError::ValidationFailed)?;
 
-        // decode + verify the signed envelope before
-        // touching any of the inner peers. Pinning the issuer pubkey
-        // is operator policy. Priority order (strict-pin first):
-        //
-        // 1. `global.trusted_bundle_issuer_pubkey` set →
-        // strict pin against that pubkey; reject mismatch loudly.
-        // This is the production downstream-user path: operator
-        // distributes their pubkey out-of-band (paper, website
-        // on another jurisdiction, friend), user pins it.
-        //
-        // 2. Running node has `[identity]` matching the envelope's
-        // claimed issuer → self-published bundle path (operator
-        // fetching their own bundle for verification).
-        //
-        // 3. Otherwise → no anchor (`None`) — verify internal
-        // consistency only, surface issuer pubkey to operator
-        // for OOB spot-check. Useful for first-time setup and
-        // development; production deployments should set
-        // `trusted_bundle_issuer_pubkey` explicitly.
         let signed = bootstrap::decode_signed_bundle(&envelope_bytes).map_err(|e| {
             veil_cfg::ConfigError::ValidationFailed(format!("decode signed bundle: {e}",))
-        })?;
-        // Fail closed on a broken clock: `unwrap_or(0)` would set `now = 0`, and
-        // the bundle-expiry check (`now > issued_at + MAX_BUNDLE_AGE`) would then
-        // always be false — silently disabling freshness and accepting an
-        // arbitrarily-old (replayed) signed bundle. The runtime HTTPS path already
-        // fails closed here; mirror it. (audit M-1.)
-        let now = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map(|d| d.as_secs())
-            .map_err(|_| {
-                veil_cfg::ConfigError::ValidationFailed(
-                    "system clock is before UNIX_EPOCH — refusing to verify \
-                     bootstrap-bundle freshness"
-                        .to_owned(),
-                )
-            })?;
-        let pinned_issuer = loaded.global.trusted_bundle_issuer_pubkey.as_deref();
-        let expected: Option<&str> = if let Some(pinned) = pinned_issuer {
-            // Strict pin: reject mismatch BEFORE running the crypto
-            // check (saves CPU, but mostly: gives the operator a
-            // clearer error message than the underlying
-            // `IssuerMismatch` from `verify_signed_bundle`).
-            if pinned != signed.issuer_pk {
-                return Err(veil_cfg::ConfigError::CommandFailed(format!(
-                    "bootstrap fetch: bundle issuer {} does not match \
-                     pinned `trusted_bundle_issuer_pubkey` {} — refusing \
-                     to merge attacker-controlled peers.  Either update \
-                     the pin to the new operator pubkey, or remove \
-                     `trusted_bundle_issuer_pubkey` to fall back to \
-                     no-anchor mode.",
-                    &signed.issuer_pk[..signed.issuer_pk.len().min(16)],
-                    &pinned[..pinned.len().min(16)],
-                )));
-            }
-            Some(pinned)
-        } else {
-            // No pin set → fall back to "self-published" mode if the
-            // running node's identity matches the envelope, else
-            // accept any internally-consistent signature.
-            loaded
-                .identity
-                .as_ref()
-                .filter(|i| i.public_key == signed.issuer_pk)
-                .map(|i| i.public_key.as_str())
-        };
-        // H-2: when `expected` is None (no pin AND the envelope issuer is not
-        // this node's own identity), `verify_signed_bundle` only checks internal
-        // consistency — ANY attacker keypair passes. Capture that here; we refuse
-        // to MERGE such an unauthenticated bundle below unless the operator has
-        // explicitly opted into unsigned bootstrap.
-        let is_no_anchor = expected.is_none();
-        let peers = bootstrap::verify_signed_bundle(&signed, expected, now).map_err(|e| {
-            veil_cfg::ConfigError::ValidationFailed(format!("verify signed bundle: {e}",))
         })?;
         let issuer_short: String = signed.issuer_pk.chars().take(16).collect();
 
         if dry_run {
+            let peers = verify_fetched_bundle(&loaded, &signed, true)?;
             context.io.emit(OutputEvent::message(format!(
                 "fetched + verified {} bootstrap peer(s) from DHT \
                  (issuer={issuer_short}…, dry-run, not writing to config):\n{}",
@@ -873,7 +807,7 @@ impl ConfigCommandService {
                     .map(|p| format!(
                         "  - {} ({}...)",
                         p.transport,
-                        &p.public_key[..p.public_key.len().min(16)]
+                        p.public_key.chars().take(16).collect::<String>()
                     ))
                     .collect::<Vec<_>>()
                     .join("\n"),
@@ -881,51 +815,94 @@ impl ConfigCommandService {
             return Ok(());
         }
 
-        // H-2: refuse to persist unauthenticated peers (no pin, issuer != our
-        // identity) — mirrors the runtime BootstrapHttpsPolicy gate
-        // (service_tasks.rs). Dry-run already returned above, so inspection
-        // still works: an operator can dry-run to read the issuer, then pin it.
-        if is_no_anchor {
-            return Err(veil_cfg::ConfigError::CommandFailed(format!(
-                "bootstrap fetch: bundle issuer {issuer_short}… is not pinned and \
-                 does not match this node's identity — refusing to merge \
-                 unauthenticated bootstrap peers. Set `trusted_bundle_issuer_pubkey` \
-                 to pin the operator's pubkey.",
-            )));
-        }
-
-        // MERGE (union) with the operator-curated peers, deduped by public_key —
-        // the prior `loaded.bootstrap_peers = peers` REPLACED them, silently
-        // discarding hand-pinned entries despite the "merged" wording (diff-audit
-        // M21). Existing entries win on a public_key clash (operator intent).
-        let mut existing_keys: std::collections::HashSet<String> = loaded
-            .bootstrap_peers
-            .iter()
-            .map(|p| p.public_key.clone())
-            .collect();
-        let mut count = 0usize;
-        for p in peers {
-            if existing_keys.insert(p.public_key.clone()) {
-                loaded.bootstrap_peers.push(p);
-                count += 1;
+        // The DHT request may take seconds. Reload under the same lock used by
+        // other CLI writers so the merge uses the current peers and trust pin.
+        let config = ConfigHandle::new(Some(&config_path), &context.ops);
+        let count = config.update_existing(|_, current| {
+            let peers = verify_fetched_bundle(current, &signed, false)?;
+            let mut existing_keys: std::collections::HashSet<String> = current
+                .bootstrap_peers
+                .iter()
+                .map(|p| p.public_key.clone())
+                .collect();
+            let mut count = 0;
+            for peer in peers {
+                // A manually configured entry wins over the fetched copy.
+                if existing_keys.insert(peer.public_key.clone()) {
+                    current.bootstrap_peers.push(peer);
+                    count += 1;
+                }
             }
-        }
-        // Never persist a config that would fail to load: validate the merged
-        // result (e.g. malformed peer transports from a crafted bundle) before
-        // writing it to disk.
-        let report = veil_cfg::validate(&loaded);
-        if !report.is_valid() {
-            return Err(veil_cfg::ConfigError::ValidationFailed(
-                report.format_issues(),
-            ));
-        }
-        context.config().save(&config_path, &loaded)?;
+            let report = veil_cfg::validate(current);
+            if !report.is_valid() {
+                return Err(veil_cfg::ConfigError::ValidationFailed(
+                    report.format_issues(),
+                ));
+            }
+            Ok(if count == 0 {
+                ConfigMutation::keep(count)
+            } else {
+                ConfigMutation::save(count)
+            })
+        })?;
         context.io.emit(OutputEvent::message(format!(
             "merged {count} signed bootstrap peer(s) (issuer={issuer_short}…) into {}",
             config_path.display(),
         )));
         Ok(())
     }
+}
+
+fn verify_fetched_bundle(
+    loaded: &veil_cfg::Config,
+    signed: &veil_bootstrap::SignedBootstrapBundle,
+    for_inspection: bool,
+) -> veil_cfg::Result<Vec<veil_cfg::BootstrapPeer>> {
+    // Fail closed on a broken clock: `unwrap_or(0)` would set `now = 0`, and
+    // the bundle-expiry check (`now > issued_at + MAX_BUNDLE_AGE`) would then
+    // always be false — silently disabling freshness and accepting an
+    // arbitrarily-old (replayed) signed bundle. The runtime HTTPS path already
+    // fails closed here; mirror it. (audit M-1.)
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .map_err(|_| {
+            veil_cfg::ConfigError::ValidationFailed(
+                "system clock is before UNIX_EPOCH — refusing to verify \
+                 bootstrap-bundle freshness"
+                    .to_owned(),
+            )
+        })?;
+    let issuer_short: String = signed.issuer_pk.chars().take(16).collect();
+    let expected = if let Some(pinned) = loaded.global.trusted_bundle_issuer_pubkey.as_deref() {
+        if pinned != signed.issuer_pk {
+            let pinned_short: String = pinned.chars().take(16).collect();
+            return Err(veil_cfg::ConfigError::CommandFailed(format!(
+                "bootstrap fetch: bundle issuer {issuer_short}… does not match pinned \
+                 `trusted_bundle_issuer_pubkey` {pinned_short}… — refusing to merge.",
+            )));
+        }
+        Some(pinned)
+    } else {
+        loaded
+            .identity
+            .as_ref()
+            .filter(|identity| identity.public_key == signed.issuer_pk)
+            .map(|identity| identity.public_key.as_str())
+    };
+    let peers = veil_bootstrap::verify_signed_bundle(signed, expected, now).map_err(|error| {
+        veil_cfg::ConfigError::ValidationFailed(format!("verify signed bundle: {error}"))
+    })?;
+    if expected.is_none() && !for_inspection {
+        return Err(veil_cfg::ConfigError::CommandFailed(format!(
+            "bootstrap fetch: bundle issuer {issuer_short}… is not pinned and \
+             does not match this node's identity — refusing to merge \
+             unauthenticated bootstrap peers. Set `trusted_bundle_issuer_pubkey` \
+             to pin the operator's pubkey.",
+        )));
+    }
+
+    Ok(peers)
 }
 
 fn map_node_err(err: veil_node_runtime::NodeError) -> veil_cfg::ConfigError {
@@ -1886,8 +1863,8 @@ mod tests {
             io: BufferIo::default(),
             ops: MockConfigOps {
                 locate_path: std::path::PathBuf::from("/tmp/config.toml"),
-                raw_config: "[global]\n".to_owned(),
-                loaded_config: loaded,
+                raw_config: veil_cfg::render_config_to_string(&loaded).expect("render fixture"),
+                loaded_config: veil_cfg::Config::default(),
             },
         };
 

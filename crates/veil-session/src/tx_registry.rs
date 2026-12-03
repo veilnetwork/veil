@@ -36,14 +36,15 @@
 //! `peer_ids`, `active_node_ids`) filter closed channels inline so callers
 //! never observe a stale entry.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::{
-    Arc, Mutex,
+    Arc, Mutex, RwLock,
     atomic::{AtomicBool, AtomicU64, Ordering},
 };
-use std::time::{Instant, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use tokio::sync::{mpsc, watch};
+use tokio::time::Instant;
 
 use veil_cfg::NodeId;
 use veil_types::{NodeIdBytes, RelayOrder};
@@ -84,6 +85,108 @@ pub const DEFAULT_TX_QUEUE_DEPTH: usize = 4096;
 /// late teardown prove it is stale instead of deleting the replacement.
 pub type SessionTxOwner = [u8; 32];
 
+/// The recipients of an announcement or withdrawal.
+#[derive(Clone, Copy)]
+pub enum RouteUpdateAudience {
+    FullFeedAndRequesters,
+    Requesters,
+}
+
+#[derive(Clone, Copy)]
+pub enum RouteUpdateKind {
+    Announcement,
+    Withdrawal,
+}
+
+const NEIGHBOR_OFFER_REPEAT_INTERVAL: Duration = Duration::from_secs(30);
+const MAX_RECENT_NEIGHBOR_OFFERS: usize = 32;
+const MAX_REQUESTED_ROUTES: usize = 256;
+const ROUTE_HISTORY_CAPACITY: usize = 8192;
+const ROUTE_REQUEST_INTEREST_TTL: Duration =
+    Duration::from_secs(veil_proto::budget::POW_CHALLENGE_TTL_SECS);
+
+#[derive(Debug)]
+enum DeliveredRoutes {
+    Exact(HashSet<NodeIdBytes>),
+    History(veil_bloom::BloomFilter),
+}
+
+impl Default for DeliveredRoutes {
+    fn default() -> Self {
+        Self::Exact(HashSet::new())
+    }
+}
+
+impl DeliveredRoutes {
+    fn contains(&self, target: &NodeIdBytes) -> bool {
+        match self {
+            Self::Exact(routes) => routes.contains(target),
+            Self::History(routes) => routes.contains(target),
+        }
+    }
+
+    fn insert(&mut self, target: NodeIdBytes) {
+        match self {
+            Self::History(routes) => routes.insert(&target),
+            Self::Exact(routes) => {
+                if routes.len() < MAX_REQUESTED_ROUTES || routes.contains(&target) {
+                    routes.insert(target);
+                    return;
+                }
+                // Keep withdrawals for every route sent on this session.
+                // A local Bloom filter can admit extra gossip on a collision,
+                // while a known route always retains its updates.
+                let mut history =
+                    veil_bloom::BloomFilter::for_capacity(ROUTE_HISTORY_CAPACITY, 0.01);
+                for route in routes.iter() {
+                    history.insert(route);
+                }
+                history.insert(&target);
+                *self = Self::History(history);
+            }
+        }
+    }
+}
+
+#[derive(Debug, Default)]
+struct RouteInterests {
+    delivered: DeliveredRoutes,
+    pending: HashMap<NodeIdBytes, Instant>,
+}
+
+impl RouteInterests {
+    fn note_request(&mut self, target: NodeIdBytes, now: Instant) {
+        if self.delivered.contains(&target) {
+            return;
+        }
+        self.pending.retain(|_, expires| *expires > now);
+        if self.pending.len() < MAX_REQUESTED_ROUTES || self.pending.contains_key(&target) {
+            self.pending
+                .insert(target, now + ROUTE_REQUEST_INTEREST_TTL);
+        }
+    }
+
+    fn tracks(&self, target: &NodeIdBytes, now: Instant) -> bool {
+        self.delivered.contains(target)
+            || self
+                .pending
+                .get(target)
+                .is_some_and(|expires| *expires > now)
+    }
+
+    fn note_delivery(&mut self, target: NodeIdBytes) {
+        self.pending.remove(&target);
+        self.delivered.insert(target);
+    }
+}
+
+#[derive(Debug)]
+struct NeighborOfferStamp {
+    node: NodeIdBytes,
+    transport: blake3::Hash,
+    sent_at: Instant,
+}
+
 #[derive(Debug)]
 struct SessionTxEntry {
     // Explicit retirement is independent of a producer retaining its sender.
@@ -93,8 +196,13 @@ struct SessionTxEntry {
     direct_app_chunks: bool,
     ordinary_queue_pressured: AtomicBool,
     route_pressure: Option<Box<Mutex<RoutePressure>>>,
+    reduced_route_gossip: bool,
+    supports_reduced_route_gossip: bool,
+    compact_circuit_keepalive: bool,
+    requested_routes: Mutex<RouteInterests>,
     /// Local registration witness, including replacements under the same peer.
     registration: u64,
+    recent_neighbor_offers: Mutex<Vec<NeighborOfferStamp>>,
 }
 
 /// Registry of outbound send channels, one per active session.
@@ -297,7 +405,12 @@ impl SessionTxRegistry {
                 direct_app_chunks: false,
                 ordinary_queue_pressured: AtomicBool::new(false),
                 route_pressure: None,
+                reduced_route_gossip: false,
+                supports_reduced_route_gossip: false,
+                compact_circuit_keepalive: false,
+                requested_routes: Mutex::default(),
                 registration: self.latest_registration,
+                recent_neighbor_offers: Mutex::default(),
             },
         );
         self.last_active.insert(peer_id, AtomicU64::new(now_ms()));
@@ -326,7 +439,12 @@ impl SessionTxRegistry {
                 direct_app_chunks: false,
                 ordinary_queue_pressured: AtomicBool::new(false),
                 route_pressure: None,
+                reduced_route_gossip: false,
+                supports_reduced_route_gossip: false,
+                compact_circuit_keepalive: false,
+                requested_routes: Mutex::default(),
                 registration: self.latest_registration,
+                recent_neighbor_offers: Mutex::default(),
             },
         );
         self.last_active.insert(peer_id, AtomicU64::new(now_ms()));
@@ -362,7 +480,12 @@ impl SessionTxRegistry {
                 direct_app_chunks: false,
                 ordinary_queue_pressured: AtomicBool::new(false),
                 route_pressure: None,
+                reduced_route_gossip: false,
+                supports_reduced_route_gossip: false,
+                compact_circuit_keepalive: false,
+                requested_routes: Mutex::default(),
                 registration: self.latest_registration,
+                recent_neighbor_offers: Mutex::default(),
             },
         );
         self.last_active.insert(peer_id, AtomicU64::new(now_ms()));
@@ -469,7 +592,12 @@ impl SessionTxRegistry {
                 direct_app_chunks: false,
                 ordinary_queue_pressured: AtomicBool::new(false),
                 route_pressure: None,
+                reduced_route_gossip: false,
+                supports_reduced_route_gossip: false,
+                compact_circuit_keepalive: false,
+                requested_routes: Mutex::default(),
                 registration: self.latest_registration,
+                recent_neighbor_offers: Mutex::default(),
             },
         );
         self.last_active.insert(peer_id, AtomicU64::new(now_ms()));
@@ -558,7 +686,7 @@ impl SessionTxRegistry {
         else {
             return false;
         };
-        veil_util::lock!(pressure).receive(dst, Instant::now())
+        veil_util::lock!(pressure).receive(dst, std::time::Instant::now())
     }
 
     /// Reserve the next advisory slot for this peer and destination. The caller
@@ -572,7 +700,121 @@ impl SessionTxRegistry {
         else {
             return false;
         };
-        veil_util::lock!(pressure).reserve_notice(dst, Instant::now())
+        veil_util::lock!(pressure).reserve_notice(dst, std::time::Instant::now())
+    }
+
+    /// Bind the authenticated preference and support to this connection.
+    pub fn set_route_gossip_owned(
+        &mut self,
+        peer: &NodeIdBytes,
+        owner: &SessionTxOwner,
+        reduced: bool,
+        supported: bool,
+    ) -> bool {
+        let Some(entry) = self.senders.get_mut(peer) else {
+            return false;
+        };
+        if entry.owner.as_ref() != Some(owner) {
+            return false;
+        }
+        entry.reduced_route_gossip = reduced;
+        entry.supports_reduced_route_gossip = supported;
+        true
+    }
+
+    /// Bind compact circuit keepalive support to the authenticated TX entry.
+    pub fn set_compact_circuit_keepalive_owned(
+        &mut self,
+        peer: &NodeIdBytes,
+        owner: &SessionTxOwner,
+        supported: bool,
+    ) -> bool {
+        let Some(entry) = self.senders.get_mut(peer) else {
+            return false;
+        };
+        if entry.owner.as_ref() != Some(owner) {
+            return false;
+        }
+        entry.compact_circuit_keepalive = supported;
+        true
+    }
+
+    /// Whether this live connection supports compact circuit keepalives.
+    pub fn supports_compact_circuit_keepalive(&self, peer: &NodeIdBytes) -> bool {
+        self.senders
+            .get(peer)
+            .is_some_and(|entry| entry.compact_circuit_keepalive && !entry.tx.is_closed())
+    }
+
+    /// Whether this live session's authenticated peer can honor a reduced feed.
+    pub fn supports_reduced_route_gossip(&self, peer: &NodeIdBytes) -> bool {
+        self.senders
+            .get(peer)
+            .is_some_and(|entry| entry.supports_reduced_route_gossip && !entry.tx.is_closed())
+    }
+
+    /// Whether a live peer receives unsolicited routes about other nodes.
+    pub fn receives_route_gossip(&self, peer: &NodeIdBytes) -> bool {
+        self.senders
+            .get(peer)
+            .is_some_and(|entry| !entry.reduced_route_gossip && !entry.tx.is_closed())
+    }
+
+    /// Whether the live authenticated peer requested the reduced feed.
+    pub fn requests_reduced_route_gossip(&self, peer: &NodeIdBytes) -> bool {
+        self.senders
+            .get(peer)
+            .is_some_and(|entry| entry.reduced_route_gossip && !entry.tx.is_closed())
+    }
+
+    /// Allow updates for an in-flight query without recording it as a route
+    /// until a positive answer or announcement is actually sent to the peer.
+    pub fn note_route_request(
+        &self,
+        peer: &NodeIdBytes,
+        target: NodeIdBytes,
+        track_full_feed_peer: bool,
+    ) {
+        if let Some(entry) = self
+            .senders
+            .get(peer)
+            .filter(|entry| track_full_feed_peer || entry.reduced_route_gossip)
+        {
+            entry
+                .requested_routes
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .note_request(target, Instant::now());
+        }
+    }
+
+    /// A peer can cache the route delivered in an on-demand response. Remember
+    /// that destination until this session ends so future updates reach it.
+    /// The local history remains bounded and preserves withdrawals for
+    /// admitted routes. A non-serving leaf also tracks requests from peers
+    /// that normally receive gossip.
+    pub fn send_route_response_to(
+        &self,
+        peer: &NodeIdBytes,
+        target: NodeIdBytes,
+        bytes: Vec<u8>,
+        track_full_feed_peer: bool,
+    ) -> bool {
+        let Some(entry) = self.senders.get(peer) else {
+            return false;
+        };
+        if !track_full_feed_peer && !entry.reduced_route_gossip {
+            return self.send_to(peer, INTERACTIVE, bytes);
+        }
+        let mut requested = entry
+            .requested_routes
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if !self.send_to(peer, INTERACTIVE, bytes) {
+            return false;
+        }
+        requested.note_delivery(target);
+        true
     }
 
     /// Capability and sender are read in one registry snapshot.
@@ -609,6 +851,16 @@ impl SessionTxRegistry {
                 }
             })
             .collect()
+    }
+
+    pub fn has_at_least_live_peers(&self, count: usize) -> bool {
+        count == 0
+            || self
+                .senders
+                .values()
+                .filter(|entry| !entry.tx.is_closed())
+                .nth(count - 1)
+                .is_some()
     }
 
     /// Cheap O(1) presence check for a single peer. Called by the
@@ -672,22 +924,101 @@ impl SessionTxRegistry {
         self.send_to_result(peer_id, priority, bytes).is_ok()
     }
 
+    /// Queue a peer-discovery hint once per session in a short churn burst.
+    /// A previously queued hint counts toward the same sample size. New
+    /// addresses and fresh sessions can always get their first copy immediately.
+    pub fn send_neighbor_offer(
+        &self,
+        peer: &NodeIdBytes,
+        offered_node: NodeIdBytes,
+        offered_transport: &str,
+        frame: impl FnOnce() -> Vec<u8>,
+    ) -> bool {
+        let Some(entry) = self.senders.get(peer).filter(|entry| !entry.tx.is_closed()) else {
+            return false;
+        };
+        let transport = blake3::hash(offered_transport.as_bytes());
+        let mut recent = entry
+            .recent_neighbor_offers
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
+        let now = Instant::now();
+        recent.retain(|stamp| now.duration_since(stamp.sent_at) < NEIGHBOR_OFFER_REPEAT_INTERVAL);
+        if recent
+            .iter()
+            .any(|stamp| stamp.node == offered_node && stamp.transport == transport)
+        {
+            return true;
+        }
+        if !self.send_to(peer, INTERACTIVE, frame()) {
+            return false;
+        }
+        recent.retain(|stamp| stamp.node != offered_node);
+        if recent.len() >= MAX_RECENT_NEIGHBOR_OFFERS {
+            recent.remove(0);
+        }
+        recent.push(NeighborOfferStamp {
+            node: offered_node,
+            transport,
+            sent_at: now,
+        });
+        true
+    }
+
     /// Queue this node's OWN best-effort background publication. Uniformly
     /// paced across neighbors, with bounded memory/age and weak task ownership.
     /// Returns local queue admission, not remote delivery. Ordinary routing,
     /// responses and transit use their existing send APIs.
     pub fn send_local_replication(
-        registry: &Arc<std::sync::RwLock<Self>>,
+        registry: &Arc<RwLock<Self>>,
         peer_id: NodeIdBytes,
         bytes: Vec<u8>,
     ) -> bool {
+        Self::enqueue_local_replication(registry, peer_id, None, None, bytes)
+    }
+
+    /// Publish the latest value of a locally owned DHT record. If the same
+    /// destination and key are still queued, update that slot before it is sent.
+    pub fn send_latest_local_replication(
+        registry: &Arc<RwLock<Self>>,
+        peer_id: NodeIdBytes,
+        key: [u8; 32],
+        generation: u64,
+        bytes: Vec<u8>,
+    ) -> bool {
+        Self::enqueue_local_replication(registry, peer_id, None, Some((key, generation)), bytes)
+    }
+
+    /// A placement offer belongs to the registration the tracker recorded.
+    /// Its successor will receive its own repair if it needs a copy.
+    pub fn send_local_replication_for_registration(
+        registry: &Arc<RwLock<Self>>,
+        peer_id: NodeIdBytes,
+        registration: u64,
+        bytes: Vec<u8>,
+    ) -> bool {
+        Self::enqueue_local_replication(registry, peer_id, Some(registration), None, bytes)
+    }
+
+    fn enqueue_local_replication(
+        registry: &Arc<RwLock<Self>>,
+        peer_id: NodeIdBytes,
+        registration: Option<u64>,
+        publication: Option<([u8; 32], u64)>,
+        bytes: Vec<u8>,
+    ) -> bool {
         let guard = registry.read().unwrap_or_else(|p| p.into_inner());
-        if !guard.has_session(&peer_id) {
+        let Some(live) = guard.live_registration(&peer_id) else {
+            return false;
+        };
+        if registration.is_some_and(|expected| expected != live) {
             return false;
         }
         let accepted = guard.replication.enqueue(
             Arc::downgrade(registry),
             peer_id,
+            registration,
+            publication,
             bytes,
             Arc::clone(&guard.drops_total),
         );
@@ -987,20 +1318,7 @@ impl SessionTxRegistry {
         priority: u8,
         bytes: veil_bufpool::PooledShared,
     ) {
-        for (peer_id, entry) in self.senders.iter() {
-            if peer_id == exclude_peer {
-                continue;
-            }
-            match entry.tx.try_send((priority, bytes.clone())) {
-                Ok(_) => {}
-                Err(mpsc::error::TrySendError::Full(_)) => {
-                    self.drops_total.fetch_add(1, Ordering::Relaxed);
-                }
-                Err(mpsc::error::TrySendError::Closed(_)) => {
-                    // Lazy cleanup — next write-lock op prunes.
-                }
-            }
-        }
+        self.send_to_matching(priority, bytes, |peer, _| peer != exclude_peer);
     }
 
     /// Send `bytes` to every registered session except TWO peers.
@@ -1017,19 +1335,89 @@ impl SessionTxRegistry {
         priority: u8,
         bytes: veil_bufpool::PooledShared,
     ) {
-        for (peer_id, entry) in self.senders.iter() {
-            if peer_id == exclude_a || peer_id == exclude_b {
+        self.send_to_matching(priority, bytes, |peer, _| {
+            peer != exclude_a && peer != exclude_b
+        });
+    }
+
+    /// Forward a route search to peers that offer discovery and to any
+    /// reduced-feed peer that is the destination or a known next hop.
+    pub fn forward_route_request(
+        &self,
+        ingress: &NodeIdBytes,
+        target: &NodeIdBytes,
+        known_hops: &[NodeIdBytes],
+        priority: u8,
+        bytes: veil_bufpool::PooledShared,
+    ) {
+        self.send_to_matching(priority, bytes, |peer, entry| {
+            peer != ingress
+                && (!entry.reduced_route_gossip || peer == target || known_hops.contains(peer))
+        });
+    }
+
+    /// Send a route change to peers that queried this destination and, for
+    /// routes previously announced as gossip, to those taking the full feed.
+    pub fn send_route_gossip_except(
+        &self,
+        origin: &NodeIdBytes,
+        excluded: &[NodeIdBytes],
+        audience: RouteUpdateAudience,
+        kind: RouteUpdateKind,
+        priority: u8,
+        bytes: veil_bufpool::PooledShared,
+    ) {
+        let now = Instant::now();
+        for (peer, entry) in &self.senders {
+            if excluded.contains(peer) {
                 continue;
             }
-            match entry.tx.try_send((priority, bytes.clone())) {
-                Ok(_) => {}
-                Err(mpsc::error::TrySendError::Full(_)) => {
-                    self.drops_total.fetch_add(1, Ordering::Relaxed);
-                }
-                Err(mpsc::error::TrySendError::Closed(_)) => {
-                    // Lazy cleanup — next write-lock op prunes.
-                }
+            if matches!(audience, RouteUpdateAudience::FullFeedAndRequesters)
+                && !entry.reduced_route_gossip
+            {
+                self.enqueue_broadcast(entry, priority, &bytes);
+                continue;
             }
+            let mut requested = entry
+                .requested_routes
+                .lock()
+                .unwrap_or_else(|p| p.into_inner());
+            if requested.tracks(origin, now)
+                && self.enqueue_broadcast(entry, priority, &bytes)
+                && matches!(kind, RouteUpdateKind::Announcement)
+            {
+                requested.note_delivery(*origin);
+            }
+        }
+    }
+
+    fn send_to_matching(
+        &self,
+        priority: u8,
+        bytes: veil_bufpool::PooledShared,
+        eligible: impl Fn(&NodeIdBytes, &SessionTxEntry) -> bool,
+    ) {
+        for (peer_id, entry) in &self.senders {
+            if !eligible(peer_id, entry) {
+                continue;
+            }
+            self.enqueue_broadcast(entry, priority, &bytes);
+        }
+    }
+
+    fn enqueue_broadcast(
+        &self,
+        entry: &SessionTxEntry,
+        priority: u8,
+        bytes: &veil_bufpool::PooledShared,
+    ) -> bool {
+        match entry.tx.try_send((priority, bytes.clone())) {
+            Ok(_) => true,
+            Err(mpsc::error::TrySendError::Full(_)) => {
+                self.drops_total.fetch_add(1, Ordering::Relaxed);
+                false
+            }
+            Err(mpsc::error::TrySendError::Closed(_)) => false,
         }
     }
 
@@ -1124,7 +1512,7 @@ impl SessionTxRegistry {
         let entry = self.senders.get(peer)?;
         if let (Some(pressure), Some(dst)) = (entry.route_pressure.as_deref(), dst)
             && !entry.tx.is_closed()
-            && veil_util::lock!(pressure).is_pressured(dst, Instant::now())
+            && veil_util::lock!(pressure).is_pressured(dst, std::time::Instant::now())
         {
             return Some(true);
         }
@@ -1156,7 +1544,7 @@ impl SessionTxRegistry {
                 .filter(|entry| !entry.tx.is_closed())
                 .and_then(|entry| entry.route_pressure.as_deref())
                 .is_some_and(|pressure| {
-                    veil_util::lock!(pressure).recently_reported(dst, Instant::now())
+                    veil_util::lock!(pressure).recently_reported(dst, std::time::Instant::now())
                 })
     }
 
@@ -1202,7 +1590,7 @@ impl SessionTxRegistry {
                 .get(preferred)
                 .and_then(|entry| entry.route_pressure.as_deref())
         {
-            veil_util::lock!(pressure).reserve_trial(dst, Instant::now(), wire_bytes)
+            veil_util::lock!(pressure).reserve_trial(dst, std::time::Instant::now(), wire_bytes)
         } else {
             false
         };
@@ -1266,6 +1654,134 @@ mod admission_trace_tests;
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test(start_paused = true)]
+    async fn unanswered_route_requests_cannot_enable_full_gossip() {
+        let peer = [1; 32];
+        let owner = [2; 32];
+        let delivered = [3; 32];
+        let requesting = [4; 32];
+        let dropped = [5; 32];
+        let unrelated = [6; 32];
+        let mut registry = SessionTxRegistry::with_capacity(1);
+        let mut receiver = registry.register_owned(peer, owner);
+        assert!(registry.set_route_gossip_owned(&peer, &owner, true, false));
+        let send_update = |target, kind| {
+            registry.send_route_gossip_except(
+                &target,
+                &[],
+                RouteUpdateAudience::FullFeedAndRequesters,
+                kind,
+                INTERACTIVE,
+                veil_bufpool::pooled_shared_from_vec(vec![9]),
+            );
+        };
+
+        assert!(registry.send_route_response_to(&peer, delivered, vec![1], false));
+        registry.note_route_request(&peer, dropped, false);
+        send_update(dropped, RouteUpdateKind::Announcement);
+        assert_eq!(&receiver.try_recv().unwrap().1[..], &[1]);
+        assert!(receiver.try_recv().is_err());
+
+        for i in 0..=MAX_REQUESTED_ROUTES as u32 {
+            let mut target = [0; 32];
+            target[..4].copy_from_slice(&i.to_be_bytes());
+            registry.note_route_request(&peer, target, false);
+        }
+        send_update(unrelated, RouteUpdateKind::Announcement);
+        assert!(receiver.try_recv().is_err());
+
+        tokio::time::advance(ROUTE_REQUEST_INTEREST_TTL).await;
+        send_update(dropped, RouteUpdateKind::Withdrawal);
+        assert!(receiver.try_recv().is_err());
+        registry.note_route_request(&peer, requesting, false);
+        send_update(requesting, RouteUpdateKind::Announcement);
+        receiver.try_recv().unwrap();
+
+        tokio::time::advance(ROUTE_REQUEST_INTEREST_TTL).await;
+        for origin in [delivered, requesting] {
+            send_update(origin, RouteUpdateKind::Withdrawal);
+            receiver.try_recv().unwrap();
+        }
+        send_update(unrelated, RouteUpdateKind::Withdrawal);
+        assert!(receiver.try_recv().is_err());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn long_route_history_preserves_withdrawals_without_enabling_the_full_feed() {
+        let peer = [0xb1; 32];
+        let owner = [0xb2; 32];
+        let mut registry = SessionTxRegistry::with_capacity(1);
+        let mut receiver = registry.register_owned(peer, owner);
+        assert!(registry.set_route_gossip_owned(&peer, &owner, true, false));
+
+        let target = |index: usize| {
+            let mut target = [0xa1; 32];
+            target[..8].copy_from_slice(&(index as u64).to_be_bytes());
+            target
+        };
+        let send_update = |origin, kind| {
+            registry.send_route_gossip_except(
+                &origin,
+                &[],
+                RouteUpdateAudience::FullFeedAndRequesters,
+                kind,
+                INTERACTIVE,
+                veil_bufpool::pooled_shared_from_vec(vec![9]),
+            );
+        };
+
+        let pending = target(ROUTE_HISTORY_CAPACITY + 2048);
+        registry.note_route_request(&peer, pending, false);
+        for i in 0..ROUTE_HISTORY_CAPACITY {
+            assert!(registry.send_route_response_to(&peer, target(i), vec![1], false));
+            assert_eq!(&receiver.try_recv().unwrap().1[..], &[1]);
+        }
+        send_update(pending, RouteUpdateKind::Announcement);
+        assert_eq!(&receiver.try_recv().unwrap().1[..], &[9]);
+
+        for i in 0..ROUTE_HISTORY_CAPACITY {
+            send_update(target(i), RouteUpdateKind::Withdrawal);
+            assert_eq!(&receiver.try_recv().unwrap().1[..], &[9]);
+        }
+        let unrelated = (ROUTE_HISTORY_CAPACITY..ROUTE_HISTORY_CAPACITY + 1024)
+            .filter(|&i| {
+                send_update(target(i), RouteUpdateKind::Announcement);
+                receiver.try_recv().is_ok()
+            })
+            .count();
+        assert!(
+            unrelated < 30,
+            "unexpected gossip for {unrelated} unrelated routes"
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn neighbor_offer_churn_deduplicates_only_admitted_hints_on_the_same_session() {
+        let peer = [2; 32];
+        let offered = [3; 32];
+        let mut registry = SessionTxRegistry::with_capacity(1);
+        let mut receiver = registry.register(peer);
+        let original = "tcp://10.0.0.1:9000";
+        let changed = "tcp://10.0.0.2:9000";
+        assert!(registry.send_to(&peer, INTERACTIVE, vec![0]));
+        assert!(!registry.send_neighbor_offer(&peer, offered, original, || vec![1]));
+        receiver.try_recv().unwrap();
+        assert!(registry.send_neighbor_offer(&peer, offered, original, || vec![1]));
+        assert_eq!(&receiver.try_recv().unwrap().1[..], &[1]);
+
+        assert!(registry.send_neighbor_offer(&peer, offered, original, || unreachable!()));
+        assert!(receiver.try_recv().is_err());
+        assert!(registry.send_neighbor_offer(&peer, offered, changed, || vec![2]));
+        assert_eq!(&receiver.try_recv().unwrap().1[..], &[2]);
+
+        let mut replacement = registry.register(peer);
+        assert!(registry.send_neighbor_offer(&peer, offered, changed, || vec![2]));
+        assert_eq!(&replacement.try_recv().unwrap().1[..], &[2]);
+        tokio::time::advance(NEIGHBOR_OFFER_REPEAT_INTERVAL).await;
+        assert!(registry.send_neighbor_offer(&peer, offered, changed, || vec![2]));
+        assert_eq!(&replacement.try_recv().unwrap().1[..], &[2]);
+    }
 
     #[test]
     fn replacing_a_session_retires_cloned_producers() {
@@ -1634,7 +2150,10 @@ mod tests {
             .route_pressure
             .as_deref()
             .unwrap();
-        assert!(veil_util::lock!(pressure).receive(dst, Instant::now() - Duration::from_secs(6)));
+        assert!(
+            veil_util::lock!(pressure)
+                .receive(dst, std::time::Instant::now() - Duration::from_secs(6))
+        );
         let hops = [preferred, closed, clear];
 
         let trial = registry.relay_order(&hops, true, Some(&dst), 8192);

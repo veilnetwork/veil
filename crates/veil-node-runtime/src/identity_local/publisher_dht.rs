@@ -138,6 +138,22 @@ impl DhtBackedPublisher {
             _ => placement::PlacementReport::default(),
         }
     }
+
+    /// Confirm that the current bundle was offered on live registrations.
+    /// The replication queue does not provide remote storage receipts.
+    pub(crate) fn offered_on_live_sessions(
+        &self,
+        required_keys: &[[u8; 32]],
+        minimum_sessions: usize,
+    ) -> bool {
+        let (Some(tracker), Some(registry)) = (&self.placement, &self.session_tx_registry) else {
+            return false;
+        };
+        tracker
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .offered_on_live_sessions(required_keys, minimum_sessions, registry)
+    }
 }
 
 #[async_trait]
@@ -182,16 +198,53 @@ pub(crate) fn replicate_dht_value(
     dht_key: [u8; 32],
     value: Vec<u8>,
 ) {
+    queue_dht_value(dht, tx_reg, local_node_id, dht_key, value, None);
+}
+
+/// Advertise the newest local rendezvous slot, replacing an older version if
+/// it has not yet left the local publication queue.
+pub(crate) fn replicate_latest_dht_value(
+    dht: &Arc<KademliaService>,
+    tx_reg: &Arc<RwLock<SessionTxRegistry>>,
+    local_node_id: [u8; 32],
+    dht_key: [u8; 32],
+    value: Vec<u8>,
+    generation: u64,
+) -> usize {
+    queue_dht_value(dht, tx_reg, local_node_id, dht_key, value, Some(generation))
+}
+
+fn queue_dht_value(
+    dht: &Arc<KademliaService>,
+    tx_reg: &Arc<RwLock<SessionTxRegistry>>,
+    local_node_id: [u8; 32],
+    dht_key: [u8; 32],
+    value: Vec<u8>,
+    generation: Option<u64>,
+) -> usize {
     let candidates = replication_targets(dht, tx_reg, local_node_id, dht_key);
     if candidates.is_empty() {
-        return;
+        return 0;
     }
     let frame = encode_replication(local_node_id, dht_key, value);
     // Own best-effort records retain the same aggregate paced BACKGROUND
     // queue; interactive resolves and opaque relay transit are untouched.
+    let mut admitted = 0;
     for peer in candidates {
-        let _ = SessionTxRegistry::send_local_replication(tx_reg, peer, frame.clone());
+        let queued = if let Some(generation) = generation {
+            SessionTxRegistry::send_latest_local_replication(
+                tx_reg,
+                peer,
+                dht_key,
+                generation,
+                frame.clone(),
+            )
+        } else {
+            SessionTxRegistry::send_local_replication(tx_reg, peer, frame.clone())
+        };
+        admitted += usize::from(queued);
     }
+    admitted
 }
 
 fn replication_targets(
@@ -226,34 +279,27 @@ fn replication_targets(
         );
     }
 
-    // The cold-table fallback must respect the same handshake preference as
-    // closest-peer selection. Otherwise filling spare slots immediately puts
-    // NO_DHT_SERVICE peers back into the publication set. Snapshot before the
-    // TX-registry lock: never acquire the DHT lock while holding that lock.
-    // Peers without capabilities are still eligible.
-    let declined: std::collections::HashSet<_> = dht
-        .routing_table_contacts()
-        .into_iter()
-        .filter(|contact| !contact.dht_service())
-        .map(|contact| contact.node_id)
-        .collect();
-    {
+    let (mut candidates, peers) = {
         let guard = tx_reg.read().unwrap_or_else(|p| p.into_inner());
-        let mut candidates: Vec<[u8; 32]> = candidates_with_uri
+        let live: Vec<[u8; 32]> = candidates_with_uri
             .into_iter()
-            .map(|(n, _)| n)
-            .filter(|n| !declined.contains(n) && guard.has_session(n))
+            .map(|(peer, _)| peer)
+            .filter(|peer| guard.has_session(peer))
             .collect();
-        for peer in guard.peer_ids() {
-            if candidates.len() >= veil_proto::budget::DHT_REPLICATION_K {
-                break;
-            }
-            if peer != local_node_id && !declined.contains(&peer) && !candidates.contains(&peer) {
-                candidates.push(peer);
-            }
+        (live, guard.peer_ids())
+    };
+    // Check the remembered refusal after releasing the TX-registry lock.
+    // A live fallback peer can be absent from the DHT routing buckets.
+    candidates.retain(|peer| dht.peer_serves_dht(peer));
+    for peer in peers {
+        if candidates.len() >= veil_proto::budget::DHT_REPLICATION_K {
+            break;
         }
-        candidates
+        if peer != local_node_id && !candidates.contains(&peer) && dht.peer_serves_dht(&peer) {
+            candidates.push(peer);
+        }
     }
+    candidates
 }
 
 fn encode_replication(local_node_id: [u8; 32], dht_key: [u8; 32], value: Vec<u8>) -> Vec<u8> {
@@ -601,6 +647,8 @@ mod tests {
             veil_types::DiscoveryMode::Public,
             true,
         ));
+        dht.remove_contact(&quiet);
+        assert!(!dht.routing_table_node_ids().contains(&quiet));
         let mut registry = SessionTxRegistry::new();
         let receivers: Vec<_> = [quiet, serving, unknown]
             .into_iter()

@@ -90,6 +90,16 @@ impl DispatcherSink for FrameDispatcher {
         self.session_tx_registry.clone()
     }
 
+    fn cover_only_during_silence(&self, peer: &NodeIdBytes) -> bool {
+        (cfg!(any(target_os = "android", target_os = "ios")) && !self.serves_route_discovery())
+            || self.session_tx_registry.as_ref().is_some_and(|registry| {
+                registry
+                    .read()
+                    .unwrap_or_else(|error| error.into_inner())
+                    .requests_reduced_route_gossip(peer)
+            })
+    }
+
     fn dht(&self) -> &Arc<veil_dht::KademliaService> {
         &self.dht
     }

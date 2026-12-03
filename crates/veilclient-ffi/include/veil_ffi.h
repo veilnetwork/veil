@@ -1206,6 +1206,19 @@ int veil_send_bounded_reliable(VeilApp *app,
 ;
 
 /**
+ * Submit an application retry, preferring an independent reliable relay
+ * over an existing direct session. Uses the same limits as a bounded send.
+ */
+int veil_send_retry_via_relay(VeilApp *app,
+                              const uint8_t *dst_node_id,
+                              const uint8_t *dst_app_id,
+                              uint32_t dst_endpoint_id,
+                              const uint8_t *data,
+                              size_t len,
+                              char **err_out)
+;
+
+/**
  * Send with a process-local queue (0..4). Selector 4 isolates recoverable DATA.
  * The lane is never a relay priority.
  * `anonymous_authenticated=1` retains authenticated onion-only routing; 0 is
@@ -3438,6 +3451,16 @@ int veil_node_apply_config(const VeilNode *node,
  * non-null) must be a writable `*mut c_char` slot.
  */
  int veil_node_reload_identity(const VeilNode *node, char **err_out) ;
+#endif
+
+#if defined(VEIL_FFI_NODE_EMBEDDED)
+/**
+ * Change the target for optional mobile discovery without restarting the node.
+ * Returns 0 on success or -1 with an error freed by `veil_free_string`.
+ */
+int veil_node_set_mobile_discovery_economy(const VeilNode *node,
+                                           bool enabled,
+                                           char **err_out);
 #endif
 
 #if defined(VEIL_FFI_NODE_EMBEDDED)

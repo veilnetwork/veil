@@ -1700,6 +1700,8 @@ pub const IPC_SEND_FLAG_LOCAL_SHORT_CONTROL: u32 = 0x0000_0200;
 /// first-hop admission. The caller retains its own retry and delivery state.
 /// This flag is never copied into a network frame.
 pub const IPC_SEND_FLAG_LOCAL_BOUNDED_RELIABLE: u32 = 0x0000_0400;
+/// A bounded application retry may try another relay before a direct session.
+pub const IPC_SEND_FLAG_LOCAL_RETRY_VIA_RELAY: u32 = 0x0000_0800;
 pub const LOCAL_BOUNDED_RELIABLE_MAX_AGE: std::time::Duration = std::time::Duration::from_secs(5);
 pub const LOCAL_BOUNDED_RELIABLE_MAX_BYTES: usize = 4096;
 
@@ -6299,7 +6301,8 @@ pub mod event_kind {
     /// STORED a deposit for us (in-network wake, no third-party push). The
     /// client should drain its mailbox promptly instead of waiting out its
     /// poll back-off. Best-effort hint — a missed wake only delays the next
-    /// scheduled drain, never loses the deposit. Payload: empty.
+    /// scheduled drain, never loses the deposit. Payload: the authenticated
+    /// 32-byte relay device ID. Older local daemons emit an empty payload.
     pub const MAILBOX_WAKE: u8 = 5;
     /// Host-owned peer authorization changed. Local IPC wake hint only;
     /// empty payload, no peer identifiers or authority. The host still must

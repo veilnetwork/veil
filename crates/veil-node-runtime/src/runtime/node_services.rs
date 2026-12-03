@@ -971,17 +971,26 @@ impl NodeServices {
     }
 
     pub async fn connect_peer(&self, peer_id: PeerId) -> Result<AttachedDebugSession> {
-        self.connect_peer_with_state(peer_id, SessionState::DebugAttached)
+        self.connect_peer_with_state(peer_id, SessionState::DebugAttached, None)
             .await
     }
 
     pub async fn connect_peer_active(&self, peer_id: PeerId) -> Result<AttachedDebugSession> {
-        self.connect_peer_with_state(peer_id, SessionState::Active)
+        self.connect_discovered_peer(peer_id, None).await
+    }
+
+    pub(crate) async fn connect_discovered_peer(
+        &self,
+        peer_id: PeerId,
+        discovery_peer_target: Option<usize>,
+    ) -> Result<AttachedDebugSession> {
+        self.connect_peer_with_state(peer_id, SessionState::Active, discovery_peer_target)
             .await
     }
 
     pub(crate) fn make_session_context(&self) -> SessionRuntimeContext {
         SessionRuntimeContext {
+            discovery_peer_target: None,
             identity: Arc::clone(&self.identity),
             state: Arc::clone(&self.state),
             live_sessions: Arc::clone(&self.live_sessions),
@@ -1022,6 +1031,33 @@ impl NodeServices {
         peers: Vec<crate::types::PeerConfigEntry>,
         shutdown: &tokio::sync::watch::Sender<bool>,
     ) -> Vec<tokio::task::AbortHandle> {
+        self.spawn_owned_outbound_tasks(shutdown, || {
+            crate::outbound_connector::spawn_outbound_peers(peers, self, shutdown)
+        })
+    }
+
+    pub(crate) fn spawn_owned_discovery_peer(
+        &self,
+        peer: crate::types::PeerConfigEntry,
+        session: Option<AttachedDebugSession>,
+        shutdown: &tokio::sync::watch::Sender<bool>,
+        discovery_peer_target: Option<usize>,
+    ) {
+        self.spawn_owned_outbound_tasks(shutdown, || {
+            crate::outbound_connector::spawn_outbound_peers_with_sessions(
+                std::iter::once((peer, session)),
+                self,
+                shutdown,
+                discovery_peer_target,
+            )
+        });
+    }
+
+    fn spawn_owned_outbound_tasks(
+        &self,
+        shutdown: &tokio::sync::watch::Sender<bool>,
+        spawn: impl FnOnce() -> Vec<tokio::task::JoinHandle<()>>,
+    ) -> Vec<tokio::task::AbortHandle> {
         // Serialize admission with do_stop_tasks' snapshot. Once it has signalled
         // shutdown no stale producer can add a new connector behind that snapshot;
         // one admitted before the signal is registered before teardown takes it.
@@ -1029,7 +1065,7 @@ impl NodeServices {
         if *shutdown.borrow() {
             return Vec::new();
         }
-        let handles = crate::outbound_connector::spawn_outbound_peers(peers, self, shutdown);
+        let handles = spawn();
         let aborts = handles.iter().map(|handle| handle.abort_handle()).collect();
         if tasks.peers.len() + handles.len() >= 256 {
             tasks.peers.retain(|handle| !handle.is_finished());
@@ -1060,6 +1096,7 @@ impl NodeServices {
         &self,
         peer_id: PeerId,
         session_state: SessionState,
+        discovery_peer_target: Option<usize>,
     ) -> Result<AttachedDebugSession> {
         let peer = lock_state(&self.state)
             .peers
@@ -1074,7 +1111,8 @@ impl NodeServices {
                 veil_util::redact_addr_for_log(&peer.transport),
             ),
         );
-        let session_ctx = self.make_session_context();
+        let mut session_ctx = self.make_session_context();
+        session_ctx.discovery_peer_target = discovery_peer_target;
         if let Some(metrics) = &session_ctx.metrics {
             metrics.inc_outbound_connect_attempts();
         }
@@ -1887,14 +1925,13 @@ impl NodeServices {
                  not be published",
             );
         }
-        let published = NodeRuntime::tick_publish_rendezvous_ads(
-            &self.anonymity.rendezvous_publisher_entries,
-            self.anonymity.x25519_sk.as_ref(),
+        let published = NodeRuntime::publish_live_rendezvous_ads(
+            &self.anonymity,
             self.identity.local_identity.as_ref(),
             &self.identity.sovereign_identity,
             &self.dht,
             &self.logger,
-            Some(&self.session_tx_registry),
+            &self.session_tx_registry,
         );
         if published > 0 {
             self.logger.info(
@@ -2412,10 +2449,41 @@ impl NodeServices {
         self.open_stream_circuit(&[r], reg_kp, last_epoch)
     }
 
-    /// Send one FORWARD data cell over a pinned [`DataCircuit`]: `wrap_payload`
-    /// (fixed 384 B) → XOR every hop layer → `CircuitData` to the first hop. No
-    /// per-cell ECDH, no per-cell signature. `payload` ≤ `MAX_CIRCUIT_INNER`
-    /// (382 B). ADDITIVE helper.
+    /// Renew a published receive circuit. Only the direct terminus may accept
+    /// a compact proof. Multihop paths and older peers use the existing cell.
+    pub fn keep_published_receive_circuit_alive(&self, circ: &DataCircuit) {
+        use veil_anonymity::circuit_data::CIRCUIT_HEARTBEAT_MAGIC;
+        use veil_anonymity::circuit_wire::CircuitKeepalivePayload;
+        use veil_proto::family::RelayChainMsg;
+
+        if let [key] = circ.keys.as_slice() {
+            let registry = rlock!(self.session_tx_registry);
+            if registry.live_registration(&circ.first_hop) != Some(circ.first_hop_registration) {
+                return;
+            }
+            if registry.supports_compact_circuit_keepalive(&circ.first_hop) {
+                let Some(seq) = circ.alloc_seq() else {
+                    return;
+                };
+                let body = CircuitKeepalivePayload::encode(circ.origin_circuit_id, seq, key);
+                if super::sending::enqueue_relay_chain_frame(
+                    &registry,
+                    &circ.first_hop,
+                    RelayChainMsg::CircuitKeepalive,
+                    &body,
+                    veil_proto::priority::INTERACTIVE,
+                )
+                .is_ok()
+                {
+                    circ.note_local_handoff();
+                }
+                return;
+            }
+        }
+        let _ = self.send_circuit_cell(circ, CIRCUIT_HEARTBEAT_MAGIC);
+    }
+
+    /// Send an ordinary fixed-size forward circuit cell.
     pub fn send_circuit_cell(
         &self,
         circ: &DataCircuit,

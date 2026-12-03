@@ -1484,6 +1484,7 @@ impl NodeRuntime {
             // bundled mobile / battery-tier state.
             mobile: Arc::new(mobile_state::MobileState::new(
                 Arc::new(std::sync::atomic::AtomicBool::new(false)),
+                tokio::sync::watch::Sender::new(true),
                 config.session.battery_keepalive_scale_low,
                 config.session.battery_keepalive_scale_medium,
                 config.session.battery_threshold_low,

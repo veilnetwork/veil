@@ -79,4 +79,6 @@ pub use outbox::SessionOutbox;
 pub use priority_queue::{
     DEFAULT_WEIGHTS, LOCAL_NETWORK_CONTROL_LANE, LOCAL_SIGNALING_LANE, PriorityQueue,
 };
-pub use tx_registry::{PriorityFrame, SendToError, SessionTxRegistry};
+pub use tx_registry::{
+    PriorityFrame, RouteUpdateAudience, RouteUpdateKind, SendToError, SessionTxRegistry,
+};

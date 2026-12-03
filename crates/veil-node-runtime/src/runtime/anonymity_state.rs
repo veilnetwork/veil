@@ -23,6 +23,7 @@
 //! which matches existing semantics (the old direct fields were also
 //! read-once per loop iteration).
 
+use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 
 use veil_anonymity::relay_reputation::RelayReputation;
@@ -67,11 +68,25 @@ pub const RENDEZVOUS_RESOLVE_CACHE_TTL: std::time::Duration = std::time::Duratio
 /// Bound the per-recipient route cache independently of DHT storage limits.
 const MAX_RENDEZVOUS_RESOLVE_CACHE: usize = 1024;
 
+const EMPTY_BACKGROUND_REFRESH_RETRY: std::time::Duration = std::time::Duration::from_secs(30);
+
 #[derive(Clone)]
 struct CachedRendezvousAds {
     ads: Vec<RendezvousAd>,
     checked_at: std::time::Instant,
     document_checked_at: Option<std::time::Instant>,
+}
+
+struct RendezvousSendUse {
+    last_used: std::time::Instant,
+    background_retry_at: Option<std::time::Instant>,
+}
+
+impl RendezvousSendUse {
+    fn background_refresh_deferred(&self, now: std::time::Instant) -> bool {
+        self.background_retry_at
+            .is_some_and(|deadline| now < deadline)
+    }
 }
 
 /// Short-lived cache of ads that were compared across independent DHT
@@ -84,7 +99,7 @@ pub struct RendezvousResolveCache {
     // Send-path usage marks (receiver → last send-initiated resolve), feeding
     // the background refresh task: only recently-messaged receivers get
     // proactive re-walks, so an idle node adds no DHT load.
-    last_send_use: Mutex<std::collections::HashMap<[u8; 32], std::time::Instant>>,
+    last_send_use: Mutex<std::collections::HashMap<[u8; 32], RendezvousSendUse>>,
     ttl: std::time::Duration,
     cap: usize,
 }
@@ -111,11 +126,38 @@ impl RendezvousResolveCache {
         let mut uses = self.last_send_use.lock().unwrap_or_else(|p| p.into_inner());
         if uses.len() >= self.cap
             && !uses.contains_key(&receiver)
-            && let Some(oldest) = uses.iter().min_by_key(|(_, t)| **t).map(|(id, _)| *id)
+            && let Some(oldest) = uses
+                .iter()
+                .min_by_key(|(_, usage)| usage.last_used)
+                .map(|(id, _)| *id)
         {
             uses.remove(&oldest);
         }
-        uses.insert(receiver, std::time::Instant::now());
+        let now = std::time::Instant::now();
+        uses.entry(receiver)
+            .and_modify(|usage| usage.last_used = now)
+            .or_insert(RendezvousSendUse {
+                last_used: now,
+                background_retry_at: None,
+            });
+    }
+
+    /// Space speculative retries when a live route lookup found no ads.
+    /// A send can still resolve the route immediately on demand.
+    pub(super) fn defer_empty_background_refresh(&self, receiver: &[u8; 32]) {
+        let mut uses = self.last_send_use.lock().unwrap_or_else(|p| p.into_inner());
+        if let Some(usage) = uses.get_mut(receiver) {
+            usage.background_retry_at =
+                Some(std::time::Instant::now() + EMPTY_BACKGROUND_REFRESH_RETRY);
+        }
+    }
+
+    pub(super) fn background_refresh_deferred(&self, receiver: &[u8; 32]) -> bool {
+        self.last_send_use
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .get(receiver)
+            .is_some_and(|usage| usage.background_refresh_deferred(std::time::Instant::now()))
     }
 
     /// Receivers that (a) were send-resolved within `active_window` and
@@ -132,8 +174,12 @@ impl RendezvousResolveCache {
     ) -> Vec<[u8; 32]> {
         let active: Vec<[u8; 32]> = {
             let mut uses = self.last_send_use.lock().unwrap_or_else(|p| p.into_inner());
-            uses.retain(|_, t| t.elapsed() < active_window);
-            uses.keys().copied().collect()
+            let now = std::time::Instant::now();
+            uses.retain(|_, usage| now.duration_since(usage.last_used) < active_window);
+            uses.iter()
+                .filter(|(_, usage)| !usage.background_refresh_deferred(now))
+                .map(|(receiver, _)| *receiver)
+                .collect()
         };
         if active.is_empty() {
             return Vec::new();
@@ -333,6 +379,11 @@ impl RendezvousResolveCache {
                 document_checked_at,
             },
         );
+        drop(inner);
+        let mut uses = self.last_send_use.lock().unwrap_or_else(|p| p.into_inner());
+        if let Some(usage) = uses.get_mut(&receiver) {
+            usage.background_retry_at = None;
+        }
     }
 }
 
@@ -723,6 +774,11 @@ pub struct AnonymityState {
     /// rendezvous-routed inbound delivery touch this.
     pub rendezvous_publisher_entries: Arc<Mutex<Vec<RendezvousPublisherEntry>>>,
 
+    pub(super) live_ad_publication: Arc<Mutex<super::maintenance::LiveAdPublication>>,
+
+    /// The automatic receiver's published relays and their outbox registrations.
+    pub(crate) recipient_registrations: Arc<tokio::sync::watch::Sender<HashMap<[u8; 32], u64>>>,
+
     /// App-registered offline deposit targets. Live-route reselection never
     /// touches these slots, even when the same relay and cookie appear in both.
     pub mailbox_publisher_entries: Arc<Mutex<Vec<RendezvousPublisherEntry>>>,
@@ -897,6 +953,8 @@ impl AnonymityState {
             advertised_bps,
             x25519_sk,
             rendezvous_publisher_entries: Arc::new(Mutex::new(Vec::new())),
+            live_ad_publication: Arc::new(Mutex::new(Default::default())),
+            recipient_registrations: Arc::new(tokio::sync::watch::Sender::new(HashMap::new())),
             mailbox_publisher_entries: Arc::new(Mutex::new(Vec::new())),
             rendezvous_resolve_cache: Arc::new(RendezvousResolveCache::new()),
             onion_resolve_cache: Arc::new(RendezvousResolveCache::new()),
@@ -933,6 +991,8 @@ impl AnonymityState {
             advertised_bps: self.advertised_bps,
             x25519_sk,
             rendezvous_publisher_entries: Arc::clone(&self.rendezvous_publisher_entries),
+            live_ad_publication: Arc::clone(&self.live_ad_publication),
+            recipient_registrations: Arc::clone(&self.recipient_registrations),
             mailbox_publisher_entries: Arc::clone(&self.mailbox_publisher_entries),
             rendezvous_resolve_cache: Arc::clone(&self.rendezvous_resolve_cache),
             onion_resolve_cache: Arc::clone(&self.onion_resolve_cache),

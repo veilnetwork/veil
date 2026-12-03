@@ -1323,6 +1323,101 @@ async fn bootstrap_identical_rejoin_still_wakes_idle_retry() {
     bootstrap_join_preserves_pending_dial_fixture(BootstrapJoinDialCase::IdleRetry).await;
 }
 
+#[tokio::test]
+async fn a_contact_endpoint_that_answers_as_this_device_waits_for_a_changed_address() {
+    use veil_ipc::{BootstrapJoinOutcome, BootstrapJoinSink};
+
+    let mut config = runtime_config_with_metrics();
+    config.peers.clear();
+    config.bootstrap_peers.clear();
+    config.global.meeting_points = veil_cfg::MeetingPoints::Only(Vec::new());
+    config.pex.enabled = false;
+    config.connection.reconnect_backoff_min_ms = 10_000;
+    config.identity.as_mut().unwrap().lazy_mining = false;
+    let path = save_test_config("contact-endpoint-reflects-to-self", config).unwrap();
+    let mut runtime = NodeRuntime::start(&path, true).await.unwrap();
+    let services = runtime.access();
+    let (queue, entries) = tokio::sync::mpsc::channel(8);
+    let (shutdown, _) = tokio::sync::watch::channel(false);
+    let drain =
+        crate::bootstrap_join::spawn_dial_drain(services.clone(), shutdown.clone(), entries);
+    let forwarder = crate::bootstrap_join::BootstrapJoinForwarder::new(
+        Arc::clone(&services.logger),
+        Arc::clone(&services.state),
+        Arc::clone(&services.dht),
+        queue,
+    );
+    let address = runtime.listens()[0].local_addr.clone().unwrap();
+    let mut contact = veil_cfg::BootstrapPeer {
+        transport: format!("tcp://{address}"),
+        public_key: test_support::ed25519_keypair().public_key,
+        nonce: veil_cfg::default_nonce_base64(),
+        algo: SignatureAlgorithm::Ed25519,
+        tls_cert: None,
+        tls_ca_cert: None,
+    };
+    let same_endpoint = veil_bootstrap::encode_bootstrap_uri(&contact).unwrap();
+    assert!(matches!(
+        forwarder.join_uri(&same_endpoint, None, None),
+        BootstrapJoinOutcome::Ok { .. }
+    ));
+    let metrics = services.metrics.as_ref().unwrap();
+    timeout(Duration::from_secs(8), async {
+        while metrics.snapshot().outbound_connect_failures_total == 0 {
+            sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("outbound handshake must verify that the endpoint is not the contact");
+    let attempts = metrics.snapshot().outbound_connect_attempts_total;
+    assert!(matches!(
+        forwarder.join_uri(&same_endpoint, None, None),
+        BootstrapJoinOutcome::AlreadyRegistered { .. }
+    ));
+    let retried_unchanged = timeout(Duration::from_millis(450), async {
+        while metrics.snapshot().outbound_connect_attempts_total == attempts {
+            sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .is_ok();
+
+    let failures = metrics.snapshot().outbound_connect_failures_total;
+    runtime.force_reconnect_all_peers();
+    let rechecked_on_network_change = timeout(Duration::from_secs(2), async {
+        while metrics.snapshot().outbound_connect_failures_total == failures {
+            sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .is_ok();
+
+    let new_endpoint = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    contact.transport = format!("tcp://{}", new_endpoint.local_addr().unwrap());
+    assert!(matches!(
+        forwarder.join_uri(
+            &veil_bootstrap::encode_bootstrap_uri(&contact).unwrap(),
+            None,
+            None,
+        ),
+        BootstrapJoinOutcome::AlreadyRegistered { .. }
+    ));
+    let reached_new_endpoint = timeout(Duration::from_secs(2), new_endpoint.accept())
+        .await
+        .is_ok_and(|accepted| accepted.is_ok());
+
+    let _ = shutdown.send(true);
+    drain.await.unwrap();
+    runtime.stop().await.unwrap();
+    let _ = fs::remove_dir_all(path.parent().unwrap());
+    assert!(!retried_unchanged, "unchanged advice redialled this device");
+    assert!(rechecked_on_network_change, "a network change did not wake the dial");
+    assert!(
+        reached_new_endpoint,
+        "a new contact address did not wake the dial",
+    );
+}
+
 fn provider_test_ad(tag: u8) -> veil_anonymity::rendezvous::RendezvousAd {
     veil_anonymity::rendezvous::RendezvousAd {
         receiver_node_id: [tag; 32],
@@ -1955,6 +2050,364 @@ async fn node_refusing_builtin_seeds_boots_offline_and_stays_alive() {
         .stop()
         .await
         .expect("a seedless node must shut down cleanly, not abort");
+    let _ = fs::remove_file(path);
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn rendezvous_runs_the_first_authenticated_connection() {
+    use veil_crypto::session_cipher::SessionCipher;
+    use veil_proto::{codec, family::ControlMsg, family::FrameFamily, header::HEADER_SIZE};
+
+    let mut config = runtime_config_with_listen();
+    config.peers.clear();
+    config.bootstrap_peers.clear();
+    config.listen.clear();
+    config.global.meeting_points = veil_cfg::MeetingPoints::Only(Vec::new());
+    config.pex.enabled = false;
+    config.identity.as_mut().unwrap().lazy_mining = false;
+    let path = save_test_config("rendezvous-first-connection", config).unwrap();
+    let mut runtime = NodeRuntime::start(&path, true).await.unwrap();
+    let access = runtime.access();
+    let identity = resumption_leaf_identity();
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let transport = format!("tcp://{}", listener.local_addr().unwrap());
+    let (shutdown, _) = tokio::sync::watch::channel(false);
+    let remote = async {
+        let (mut stream, _) = listener.accept().await?;
+        let handshake = perform_ovl1_handshake(
+            &mut stream,
+            identity,
+            veil_cfg::NodeRole::Core,
+            veil_cfg::DiscoveryMode::Public,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            &[],
+            false,
+            true,
+            None,
+            None,
+            None,
+        )
+        .await?;
+        let mut receive = SessionCipher::new(&handshake.session_keys.rx_key, true);
+        loop {
+            let mut header = [0; HEADER_SIZE];
+            stream.read_exact(&mut header).await?;
+            let header = codec::decode_header_with_limit(&header, 65536)?;
+            let mut body = vec![0; header.body_len as usize];
+            stream.read_exact(&mut body).await?;
+            receive.open(&body, &codec::frame_aad(&header))?;
+            if header.family == FrameFamily::Control as u8
+                && header.msg_type == ControlMsg::RouteProbe as u16
+            {
+                break Ok::<_, Box<dyn std::error::Error>>(());
+            }
+        }
+    };
+    let result = timeout(Duration::from_secs(5), async {
+        tokio::join!(
+            service_tasks::dial_and_learn(&access, &access.state, &transport, &shutdown, None),
+            remote,
+        )
+    })
+    .await;
+    shutdown.send_replace(true);
+    runtime.stop().await.unwrap();
+    let _ = fs::remove_file(path);
+    let (learned, remote) = result.expect("the initial connection receives a route probe");
+    assert!(matches!(learned, Ok(Some(_))), "{learned:?}");
+    remote.expect("the initial connection receives an encrypted route probe");
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn fallback_dial_rechecks_target_at_admission_and_can_refill_it() {
+    async fn handshake(stream: &mut TcpStream) {
+        perform_ovl1_handshake(
+            stream,
+            resumption_leaf_identity(),
+            veil_cfg::NodeRole::Core,
+            veil_cfg::DiscoveryMode::Public,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            &[],
+            false,
+            true,
+            None,
+            None,
+            None,
+        )
+        .await
+        .unwrap();
+    }
+
+    // Provision the fixture before timing any handshake.
+    resumption_leaf_identity();
+    let mut config = runtime_config_with_listen();
+    config.peers.clear();
+    config.listen.clear();
+    config.global.builtin_seed_policy = veil_cfg::BuiltinSeedPolicy::Never;
+    config.global.meeting_points = veil_cfg::MeetingPoints::Only(Vec::new());
+    config.pex.enabled = false;
+    config.identity.as_mut().unwrap().lazy_mining = false;
+    let path = save_test_config("fallback-target-admission", config).unwrap();
+    let mut runtime = NodeRuntime::start(&path, true).await.unwrap();
+    let access = runtime.access();
+    let (shutdown, _) = tokio::sync::watch::channel(false);
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let transport = format!("tcp://{}", listener.local_addr().unwrap());
+    let dial =
+        || service_tasks::dial_and_learn(&access, &access.state, &transport, &shutdown, Some(1));
+
+    let (result, (other, _first_stream)) = timeout(Duration::from_secs(5), async {
+        tokio::join!(dial(), async {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            // A different discovery source gains the last slot while the
+            // TCP dial is already open and waiting to authenticate.
+            let other = access
+                .session_tx_registry
+                .write()
+                .unwrap()
+                .register([7; 32]);
+            handshake(&mut stream).await;
+            (other, stream)
+        })
+    })
+    .await
+    .unwrap();
+    assert!(matches!(result, Ok(None)), "{result:?}");
+    assert!(runtime.sessions().is_empty());
+    assert!(runtime.peers().is_empty());
+    assert!(matches!(
+        timeout(Duration::from_secs(1), dial()).await.unwrap(),
+        Ok(None)
+    ));
+
+    drop(other);
+    let (refilled, refilled_stream) = timeout(Duration::from_secs(5), async {
+        tokio::join!(dial(), async {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            handshake(&mut stream).await;
+            stream
+        })
+    })
+    .await
+    .unwrap();
+    assert!(matches!(refilled, Ok(Some(_))), "{refilled:?}");
+    assert_eq!(runtime.sessions().len(), 1);
+
+    // The first authenticated connection is now owned by its reconnect
+    // task. While it drops, another live peer takes its discovery slot.
+    let replacement = wlock!(access.session_tx_registry).register([8; 32]);
+    drop(refilled_stream);
+    timeout(Duration::from_secs(3), async {
+        while !runtime.sessions().is_empty() {
+            sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("old session closes");
+    assert!(
+        timeout(Duration::from_millis(1500), listener.accept())
+            .await
+            .is_err(),
+        "a learned peer must not redial while the fallback target is full"
+    );
+
+    drop(replacement);
+    access.event_bus.publish(veil_proto::EventPayload {
+        kind: veil_proto::event_kind::SESSIONS_CHANGED,
+        payload: vec![],
+    });
+    let (mut reconnected, _) = timeout(Duration::from_millis(1500), listener.accept())
+        .await
+        .expect("a free slot must wake the remembered connector")
+        .unwrap();
+    handshake(&mut reconnected).await;
+    shutdown.send_replace(true);
+    runtime.stop().await.unwrap();
+    let _ = fs::remove_file(path);
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn fallback_admission_honors_reduced_feed_registrations_and_recovers_after_loss() {
+    exercise_fallback_discovery_economy(false).await;
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn fallback_discovery_can_return_to_normal_without_closing_sessions() {
+    exercise_fallback_discovery_economy(true).await;
+}
+
+async fn exercise_fallback_discovery_economy(disable_economy: bool) {
+    let identity = resumption_leaf_identity();
+    let mut config = runtime_config_with_listen();
+    config.peers.clear();
+    config.listen.clear();
+    config.global.builtin_seed_policy = veil_cfg::BuiltinSeedPolicy::Never;
+    config.global.meeting_points = veil_cfg::MeetingPoints::Only(Vec::new());
+    config.pex.enabled = false;
+    config.identity.as_mut().unwrap().lazy_mining = false;
+    let path = save_test_config(
+        &format!("fallback-reduced-feed-admission-{disable_economy}"),
+        config,
+    )
+    .unwrap();
+    let mut runtime = NodeRuntime::start(&path, true).await.unwrap();
+    let access = runtime.access();
+    let (shutdown, _) = tokio::sync::watch::channel(false);
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let transport = format!("tcp://{}", listener.local_addr().unwrap());
+    let target = veil_cfg::GlobalConfig::default_meeting_min_peers() as usize;
+    let dial = || {
+        service_tasks::dial_and_learn(&access, &access.state, &transport, &shutdown, Some(target))
+    };
+    let handshake = |mut stream: TcpStream| async move {
+        perform_ovl1_handshake(
+            &mut stream,
+            identity,
+            veil_cfg::NodeRole::Core,
+            veil_cfg::DiscoveryMode::Public,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            &[],
+            false,
+            true,
+            None,
+            None,
+            None,
+        )
+        .await
+        .unwrap();
+        stream
+    };
+
+    let (discarded, (mut held_receivers, _refused)) = timeout(Duration::from_secs(5), async {
+        tokio::join!(dial(), async {
+            let (stream, _) = listener.accept().await.unwrap();
+            // Three registrations become current while a spare is still in
+            // its handshake. A check before dialing alone would miss this.
+            let (receivers, registrations) = {
+                let mut registry = wlock!(access.session_tx_registry);
+                let mut receivers = Vec::new();
+                let mut registrations = std::collections::HashMap::new();
+                for slot in 1..=3 {
+                    let peer = [slot; 32];
+                    let owner = [slot + 3; 32];
+                    receivers.push(registry.register_owned(peer, owner));
+                    assert!(registry.set_route_gossip_owned(&peer, &owner, false, true));
+                    registrations.insert(peer, registry.live_registration(&peer).unwrap());
+                }
+                (receivers, registrations)
+            };
+            access
+                .anonymity
+                .recipient_registrations
+                .send_replace(registrations);
+            (receivers, handshake(stream).await)
+        })
+    })
+    .await
+    .unwrap();
+    assert!(matches!(discarded, Ok(None)), "{discarded:?}");
+    assert!(runtime.sessions().is_empty());
+    assert!(matches!(
+        timeout(Duration::from_secs(1), dial()).await.unwrap(),
+        Ok(None)
+    ));
+
+    if disable_economy {
+        runtime.set_mobile_discovery_economy(false);
+    } else {
+        drop(held_receivers.pop());
+    }
+    let (refilled, _connected) = timeout(Duration::from_secs(5), async {
+        tokio::join!(dial(), async {
+            let (stream, _) = listener.accept().await.unwrap();
+            handshake(stream).await
+        })
+    })
+    .await
+    .unwrap();
+    assert!(matches!(refilled, Ok(Some(_))), "{refilled:?}");
+    if disable_economy {
+        runtime.set_mobile_discovery_economy(true);
+        assert!(access.mobile_fallback_is_satisfied(Some(target)));
+    }
+    assert_eq!(runtime.sessions().len(), 1);
+    assert!(
+        rlock!(access.session_tx_registry)
+            .supports_reduced_route_gossip(identity.node_id.as_bytes())
+    );
+    shutdown.send_replace(true);
+    runtime.stop().await.unwrap();
+    let _ = fs::remove_file(path);
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn exchanged_peer_waits_for_a_fallback_slot_before_connecting() {
+    let mut config = runtime_config_with_listen();
+    config.peers.clear();
+    config.listen.clear();
+    config.global.builtin_seed_policy = veil_cfg::BuiltinSeedPolicy::Never;
+    config.global.meeting_points = veil_cfg::MeetingPoints::Only(Vec::new());
+    config.pex.enabled = false;
+    let path = save_test_config("pex-fallback-target", config).unwrap();
+    let mut runtime = NodeRuntime::start(&path, true).await.unwrap();
+    let access = runtime.access();
+    let occupied = wlock!(access.session_tx_registry).register([8; 32]);
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let peer_id = PeerId::new(crate::types::synthetic_peer_id::PEX_BASE);
+    let entry = PeerConfigEntry {
+        peer_id,
+        // PEX uses the authenticated direction rule. Select the side that dials.
+        node_id: NodeId::from([u8::MAX; 32]),
+        transport: format!("tcp://{}", listener.local_addr().unwrap()),
+        public_key: String::new(),
+        nonce: String::new(),
+        algo: SignatureAlgorithm::Ed25519,
+        tls_cert: None,
+        tls_key: None,
+        tls_ca_cert: None,
+        bootstrap_only: false,
+        source: crate::types::PeerSource::Exchanged,
+    };
+    lock_state(&access.state)
+        .peers
+        .insert(peer_id, entry.clone());
+    let (shutdown, _) = tokio::sync::watch::channel(false);
+    access.spawn_owned_discovery_peer(entry, None, &shutdown, Some(1));
+
+    assert!(
+        timeout(Duration::from_millis(250), listener.accept())
+            .await
+            .is_err()
+    );
+    drop(occupied);
+    access.event_bus.publish(veil_proto::EventPayload {
+        kind: veil_proto::event_kind::SESSIONS_CHANGED,
+        payload: vec![],
+    });
+    let _connection = timeout(Duration::from_secs(1), listener.accept())
+        .await
+        .expect("PEX fills its slot after a session closes")
+        .unwrap();
+    shutdown.send_replace(true);
+    runtime.stop().await.unwrap();
     let _ = fs::remove_file(path);
 }
 
@@ -5267,6 +5720,7 @@ async fn punched_outbound_registration_lives_with_runner_and_cancellation() {
                 flags: 0,
                 extra_flags: 0,
                 extra_flags2: 0,
+                extra_flags3: 0,
                 discovery_mode: 0,
             },
             remote_attach: AttachPayload {
@@ -7148,5 +7602,59 @@ async fn new_session_gets_the_bundle_inside_full_republish_debounce() {
     assert!(
         received.is_ok_and(|frame| frame.is_some()),
         "the second peer was held behind the full-bundle debounce"
+    );
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn topology_repair_keeps_the_signed_bundle_after_the_old_republish_deadline() {
+    let (mut rt, _dir) = isolated_identity_republisher().await;
+    for peer in 1..=16 {
+        rt.dht.add_contact_trusted(veil_dht::routing::Contact::new(
+            [peer; 32],
+            format!("tcp://10.{peer}.0.1:9000"),
+        ));
+    }
+    assert!(rt.dht.routing_table_contacts().len() >= 16);
+    tokio::time::pause();
+    let mut first = rt.session_tx_registry.write().unwrap().register([0x52; 32]);
+    rt.spawn_sovereign_identity_republish_task();
+    async fn bundle(
+        rx: &mut veil_session::frame_outbox::FrameOutbox,
+    ) -> Vec<veil_proto::routing::RecursiveQueryPayload> {
+        let mut records = Vec::new();
+        while let Ok(Some((_, bytes))) =
+            tokio::time::timeout(Duration::from_secs(1), rx.recv()).await
+        {
+            records.push(
+                veil_proto::routing::RecursiveQueryPayload::decode(
+                    &bytes[veil_proto::HEADER_SIZE..],
+                )
+                .unwrap(),
+            );
+        }
+        records.sort_unstable_by_key(|record| record.target_key);
+        records
+    }
+    let initial = bundle(&mut first).await;
+    assert!(initial.len() >= 3, "first session must get the full bundle");
+    tokio::time::advance(std::time::Duration::from_secs(65)).await;
+    let mut second = rt.session_tx_registry.write().unwrap().register([0x53; 32]);
+    rt.event_bus.publish(veil_proto::EventPayload {
+        kind: veil_proto::event_kind::SESSIONS_CHANGED,
+        payload: 2u16.to_be_bytes().to_vec(),
+    });
+    let copy = bundle(&mut second).await;
+    let replay = bundle(&mut first).await;
+    tokio::time::resume();
+    rt.stop().await.unwrap();
+    assert_eq!(copy.len(), initial.len());
+    for (original, received) in initial.iter().zip(copy) {
+        assert_eq!(received.target_key, original.target_key);
+        assert_eq!(received.payload, original.payload);
+        assert_ne!(received.query_id, original.query_id);
+    }
+    assert!(
+        replay.is_empty(),
+        "already-served session got duplicate records"
     );
 }

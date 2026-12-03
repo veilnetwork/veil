@@ -9,9 +9,13 @@ const MARKER: &[u8; 16] = b"VEIL-RES-CAPS-01";
 const DOMAIN: &[u8] = b"veil/resume-capabilities/v1";
 const MARKER2: &[u8; 16] = b"VEIL-RES-CAPS-02";
 const DOMAIN2: &[u8] = b"veil/resume-capabilities/v2";
+const MARKER3: &[u8; 16] = b"VEIL-RES-CAPS-03";
+const DOMAIN3: &[u8] = b"veil/resume-capabilities/v3";
 const CAPS_LEN: usize = 5; // version, roles, flags, discovery mode, extra flags
 const VALUE_LEN: usize = MARKER.len() + CAPS_LEN + 32;
 const VALUE_LEN2: usize = MARKER2.len() + 2 + 32;
+
+type ProofContext = (&'static [u8; 16], &'static [u8]);
 
 fn mac(
     key: &[u8; 32],
@@ -19,16 +23,33 @@ fn mac(
     receiver: &[u8; 32],
     attach_prefix: &[u8],
     caps: &[u8],
-    version: u8,
+    (marker, domain): ProofContext,
 ) -> [u8; 32] {
     let mut hash = blake3::Hasher::new_keyed(key);
-    hash.update(if version == 2 { DOMAIN2 } else { DOMAIN });
+    hash.update(domain);
     hash.update(sender);
     hash.update(receiver);
     hash.update(attach_prefix);
-    hash.update(if version == 2 { MARKER2 } else { MARKER });
+    hash.update(marker);
     hash.update(caps);
     *hash.finalize().as_bytes()
+}
+
+fn append_proof(
+    attach: &mut Vec<u8>,
+    data: &[u8],
+    tx_key: &[u8; 32],
+    sender: &[u8; 32],
+    receiver: &[u8; 32],
+    context: ProofContext,
+) {
+    let (marker, _) = context;
+    let proof = mac(tx_key, sender, receiver, attach, data, context);
+    attach.extend_from_slice(&RESUME_CAPABILITIES_TLV_TAG.to_be_bytes());
+    attach.extend_from_slice(&((marker.len() + data.len() + proof.len()) as u16).to_be_bytes());
+    attach.extend_from_slice(marker);
+    attach.extend_from_slice(data);
+    attach.extend_from_slice(&proof);
 }
 
 pub(crate) fn append(
@@ -45,23 +66,28 @@ pub(crate) fn append(
         caps.discovery_mode,
         caps.extra_flags,
     ];
-    let proof = mac(tx_key, sender, receiver, attach, &data, 1);
-    attach.extend_from_slice(&RESUME_CAPABILITIES_TLV_TAG.to_be_bytes());
-    attach.extend_from_slice(&(VALUE_LEN as u16).to_be_bytes());
-    attach.extend_from_slice(MARKER);
-    attach.extend_from_slice(&data);
-    attach.extend_from_slice(&proof);
-    if caps.extra_flags2 != 0 {
-        // Keep the original recognized TLV byte-for-byte compatible. Old
-        // verifiers skip this separately marked extension; new ones bind it
-        // to the entire authenticated prefix, including the original proof.
-        let data = [1, caps.extra_flags2];
-        let proof = mac(tx_key, sender, receiver, attach, &data, 2);
-        attach.extend_from_slice(&RESUME_CAPABILITIES_TLV_TAG.to_be_bytes());
-        attach.extend_from_slice(&(VALUE_LEN2 as u16).to_be_bytes());
-        attach.extend_from_slice(MARKER2);
-        attach.extend_from_slice(&data);
-        attach.extend_from_slice(&proof);
+    append_proof(attach, &data, tx_key, sender, receiver, (MARKER, DOMAIN));
+    // Older verifiers skip the separate extensions. Each proof also binds
+    // the preceding TLVs so a capability byte cannot be moved between them.
+    if caps.extra_flags2 != 0 || caps.extra_flags3 != 0 {
+        append_proof(
+            attach,
+            &[1, caps.extra_flags2],
+            tx_key,
+            sender,
+            receiver,
+            (MARKER2, DOMAIN2),
+        );
+    }
+    if caps.extra_flags3 != 0 {
+        append_proof(
+            attach,
+            &[1, caps.extra_flags3],
+            tx_key,
+            sender,
+            receiver,
+            (MARKER3, DOMAIN3),
+        );
     }
 }
 
@@ -75,7 +101,8 @@ pub(crate) fn verify(
     receiver: &[u8; 32],
 ) -> Result<Option<CapabilitiesPayload>, &'static str> {
     let mut found = None;
-    let mut extended = false;
+    let mut second_seen = false;
+    let mut third_seen = false;
     let mut pos = AttachPayload::WIRE_SIZE;
     while pos + 4 <= attach.len() {
         let tag = u16::from_be_bytes([attach[pos], attach[pos + 1]]);
@@ -91,33 +118,67 @@ pub(crate) fn verify(
             if data[0] != 1 {
                 return Err("unsupported resumed capability version");
             }
-            let expected = mac(rx_key, sender, receiver, &attach[..pos], data, 1);
+            let expected = mac(
+                rx_key,
+                sender,
+                receiver,
+                &attach[..pos],
+                data,
+                (MARKER, DOMAIN),
+            );
             if !bool::from(expected.ct_eq(&attach[start + len - 32..start + len])) {
                 return Err("invalid resumed capability proof");
             }
             found = Some(CapabilitiesPayload {
                 extra_flags2: 0,
+                extra_flags3: 0,
                 roles_supported: data[1],
                 flags: data[2],
                 discovery_mode: data[3],
                 extra_flags: data[4],
             });
-        } else if tag == RESUME_CAPABILITIES_TLV_TAG
-            && attach.get(start..start + MARKER2.len()) == Some(MARKER2.as_slice())
-        {
-            if extended || found.is_none() || len != VALUE_LEN2 || start + len > attach.len() {
-                return Err("invalid second resumed capability metadata");
+        } else if tag == RESUME_CAPABILITIES_TLV_TAG {
+            let marker = attach.get(start..start + MARKER2.len());
+            let extension = match marker {
+                Some(bytes) if bytes == MARKER2 => Some((MARKER2, DOMAIN2, &mut second_seen)),
+                Some(bytes) if bytes == MARKER3 => {
+                    if !second_seen {
+                        return Err("third resumed capability metadata without second");
+                    }
+                    Some((MARKER3, DOMAIN3, &mut third_seen))
+                }
+                _ => None,
+            };
+            if let Some((marker, domain, seen)) = extension {
+                let Some(caps) = found.as_mut() else {
+                    return Err("resumed capability extension without base");
+                };
+                if *seen || len != VALUE_LEN2 || start + len > attach.len() {
+                    return Err("invalid resumed capability extension metadata");
+                }
+                let data = &attach[start + marker.len()..start + marker.len() + 2];
+                if data[0] != 1 {
+                    return Err("unsupported resumed capability extension version");
+                }
+                let expected = mac(
+                    rx_key,
+                    sender,
+                    receiver,
+                    &attach[..pos],
+                    data,
+                    (marker, domain),
+                );
+                if !bool::from(expected.ct_eq(&attach[start + len - 32..start + len])) {
+                    return Err("invalid resumed capability extension proof");
+                }
+                let flags = if marker == MARKER2 {
+                    &mut caps.extra_flags2
+                } else {
+                    &mut caps.extra_flags3
+                };
+                *flags = data[1];
+                *seen = true;
             }
-            let data = &attach[start + MARKER2.len()..start + MARKER2.len() + 2];
-            if data[0] != 1 {
-                return Err("unsupported second resumed capability version");
-            }
-            let expected = mac(rx_key, sender, receiver, &attach[..pos], data, 2);
-            if !bool::from(expected.ct_eq(&attach[start + len - 32..start + len])) {
-                return Err("invalid second resumed capability proof");
-            }
-            found.as_mut().expect("base verified above").extra_flags2 = data[1];
-            extended = true;
         }
         if start + len > attach.len() {
             break; // Random padding or an unknown truncated optional trailer.
@@ -137,6 +198,7 @@ mod tests {
         append_resume_nonce_to_attach(&mut attach, &[8; 32]);
         let caps = CapabilitiesPayload {
             extra_flags2: 0,
+            extra_flags3: 0,
             roles_supported: 1,
             flags: cap_flags::NO_DHT_SERVICE | cap_flags::SUPPORTS_REALTIME_DATAGRAMS,
             discovery_mode: 2,
@@ -159,11 +221,37 @@ mod tests {
     }
 
     #[test]
+    fn mobile_capabilities_are_bound_to_the_third_resume_proof() {
+        use veil_proto::session::cap_extra_flags3;
+        let mut caps = CapabilitiesPayload::from_node_role(veil_types::NodeRole::Leaf);
+        caps.extra_flags3 = cap_extra_flags3::REDUCE_ROUTE_GOSSIP
+            | cap_extra_flags3::SUPPORTS_REDUCED_ROUTE_GOSSIP
+            | cap_extra_flags3::SUPPORTS_COMPACT_CIRCUIT_KEEPALIVE;
+        let mut attach = vec![0; AttachPayload::WIRE_SIZE];
+        append(&mut attach, &caps, &[3; 32], &[1; 32], &[2; 32]);
+        let decode = |body: &[u8]| verify(body, &[3; 32], &[1; 32], &[2; 32]);
+        assert_eq!(decode(&attach).unwrap(), Some(caps));
+
+        let second = AttachPayload::WIRE_SIZE + 4 + VALUE_LEN;
+        let third = second + 4 + VALUE_LEN2;
+        assert_eq!(decode(&attach[..third]).unwrap().unwrap().extra_flags3, 0);
+        let mut orphaned = attach[..second].to_vec();
+        orphaned.extend_from_slice(&attach[third..]);
+        assert!(decode(&orphaned).is_err());
+        let mut duplicate = attach.clone();
+        duplicate.extend_from_slice(&attach[third..]);
+        assert!(decode(&duplicate).is_err());
+        attach[third + 4 + MARKER3.len() + 1] ^= cap_extra_flags3::REDUCE_ROUTE_GOSSIP;
+        assert!(decode(&attach).is_err());
+    }
+
+    #[test]
     fn reliable_child_permission_is_fresh_authenticated_resume_metadata() {
         use veil_proto::session::cap_extra_flags;
         let mut attach = vec![0; AttachPayload::WIRE_SIZE];
         let caps = CapabilitiesPayload {
             extra_flags2: 0,
+            extra_flags3: 0,
             roles_supported: 1,
             flags: cap_flags::SUPPORTS_REALTIME_DATAGRAMS
                 | cap_flags::SUPPORTS_DATAGRAM_FLOWS

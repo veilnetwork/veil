@@ -187,6 +187,48 @@ impl CircuitTeardownPayload {
     }
 }
 
+/// A direct circuit owner's keepalive proof, carried over its authenticated session.
+pub struct CircuitKeepalivePayload {
+    pub circuit_id: CircuitId,
+    pub seq: u32,
+    proof: [u8; 32],
+}
+
+impl CircuitKeepalivePayload {
+    const WIRE_LEN: usize = 8 + 32;
+    const CONTEXT: &'static str = "veil.anonymity.circuit_keepalive.v1 receiver renewal";
+
+    pub fn encode(circuit_id: CircuitId, seq: u32, key: &[u8; 32]) -> [u8; Self::WIRE_LEN] {
+        let mut out = [0; Self::WIRE_LEN];
+        out[..4].copy_from_slice(&circuit_id.to_be_bytes());
+        out[4..8].copy_from_slice(&seq.to_be_bytes());
+        let proof = blake3::Hasher::new_derive_key(Self::CONTEXT)
+            .update(key)
+            .update(&out[..8])
+            .finalize();
+        out[8..].copy_from_slice(proof.as_bytes());
+        out
+    }
+
+    pub fn decode(body: &[u8]) -> Option<Self> {
+        let body: &[u8; Self::WIRE_LEN] = body.try_into().ok()?;
+        Some(Self {
+            circuit_id: u32::from_be_bytes(body[..4].try_into().ok()?),
+            seq: u32::from_be_bytes(body[4..8].try_into().ok()?),
+            proof: body[8..].try_into().ok()?,
+        })
+    }
+
+    pub fn verify(&self, key: &[u8; 32]) -> bool {
+        let expected = blake3::Hasher::new_derive_key(Self::CONTEXT)
+            .update(key)
+            .update(&self.circuit_id.to_be_bytes())
+            .update(&self.seq.to_be_bytes())
+            .finalize();
+        expected == self.proof
+    }
+}
+
 /// Domain separator for [`circuit_built_token`]. Distinct context string ⇒ the
 /// token cannot collide with any other use of the same circuit key (notably the
 /// data-cell keystream in `circuit_data`).

@@ -22,11 +22,11 @@ class AudioSoftLossWindow {
   static constexpr int64_t kProbeWindowUs = 3'000'000;
   static constexpr int64_t kProbeSampleLifetimeUs = 2'000'000;
   // Moderate damage needs fresh losses spanning three seconds. A shorter
-  // burst holds growth unless it reaches 4% of this six-second window.
+  // burst holds growth unless it reaches 20% of this six-second window.
   // RTP loss, interruption and sustained buffer guards remain independent.
-  static constexpr uint64_t kThresholdSamples = 120 * 48;
-  static constexpr uint64_t kProbeThresholdSamples = 60 * 48;
-  static constexpr uint64_t kBurstThresholdSamples = 240 * 48;
+  static constexpr uint64_t kThresholdSamples = 600 * 48;
+  static constexpr uint64_t kProbeThresholdSamples = 300 * 48;
+  static constexpr uint64_t kBurstThresholdSamples = 2 * kThresholdSamples;
   static constexpr int64_t kSustainedUs = 3'000'000;
   static constexpr uint64_t kMaximumSamples = 6000 * 48;
 

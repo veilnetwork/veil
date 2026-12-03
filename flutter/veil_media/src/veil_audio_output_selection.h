@@ -11,15 +11,15 @@ inline std::optional<AudioOutputChoice> ParseAudioOutputChoice(const char* id) {
   return ParseAudioDeviceChoice(id);
 }
 
-// Caller serializes ADM access. An idle module is only configured here: its
-// audio-start path owns initialization. An active switch either restarts on
-// the new device or attempts to restore the old output, and reports failure.
+// Caller serializes ADM access. An idle module is only configured here.
+// A receive session still wants playout if its driver has stopped. A switch
+// must start the new device or attempt to restore the old output.
 template <class Adm, class SetDefault>
 bool SelectAudioOutput(Adm* adm, const char* id, int& remembered,
-                       SetDefault set_default) {
+                       bool playout_requested, SetDefault set_default) {
   const auto choice = ParseAudioOutputChoice(id);
   if (!choice || adm == nullptr) return false;
-  const bool was_playing = adm->Playing();
+  const bool should_play = playout_requested || adm->Playing();
   if (adm->StopPlayout() != 0) return false;
   const auto set = [&](int index) {
     return index < 0 ? set_default()
@@ -27,7 +27,7 @@ bool SelectAudioOutput(Adm* adm, const char* id, int& remembered,
   };
   const int next = choice->system_default ? -1 : choice->index;
   const auto start_if_needed = [&] {
-    return !was_playing || (adm->InitPlayout() == 0 && adm->StartPlayout() == 0);
+    return !should_play || (adm->InitPlayout() == 0 && adm->StartPlayout() == 0);
   };
   if (set(next) != 0 || !start_if_needed()) {
     // A successful SetDevice alone says nothing about audible playout. Keep

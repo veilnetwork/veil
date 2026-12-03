@@ -1667,7 +1667,7 @@ pub unsafe extern "C" fn veil_send(
             data,
             len,
             err_out,
-            false,
+            ReliableSendMode::Ordinary,
         )
     }
 }
@@ -1696,9 +1696,42 @@ pub unsafe extern "C" fn veil_send_bounded_reliable(
             data,
             len,
             err_out,
-            true,
+            ReliableSendMode::Bounded,
         )
     }
+}
+
+/// Submit an application retry, preferring an independent reliable relay
+/// over an existing direct session. Uses the same limits as a bounded send.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn veil_send_retry_via_relay(
+    app: *mut VeilApp,
+    dst_node_id: *const u8,
+    dst_app_id: *const u8,
+    dst_endpoint_id: u32,
+    data: *const u8,
+    len: size_t,
+    err_out: *mut *mut c_char,
+) -> c_int {
+    unsafe {
+        send_reliable(
+            app,
+            dst_node_id,
+            dst_app_id,
+            dst_endpoint_id,
+            data,
+            len,
+            err_out,
+            ReliableSendMode::RetryViaRelay,
+        )
+    }
+}
+
+#[derive(Clone, Copy)]
+enum ReliableSendMode {
+    Ordinary,
+    Bounded,
+    RetryViaRelay,
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1710,12 +1743,13 @@ unsafe fn send_reliable(
     data: *const u8,
     len: size_t,
     err_out: *mut *mut c_char,
-    bounded: bool,
+    mode: ReliableSendMode,
 ) -> c_int {
-    let operation = if bounded {
-        "veil_send_bounded_reliable"
-    } else {
-        "veil_send"
+    let bounded = !matches!(mode, ReliableSendMode::Ordinary);
+    let operation = match mode {
+        ReliableSendMode::Ordinary => "veil_send",
+        ReliableSendMode::Bounded => "veil_send_bounded_reliable",
+        ReliableSendMode::RetryViaRelay => "veil_send_retry_via_relay",
     };
     if let Err(rc) = unsafe { guard::ffi_prelude(err_out, operation) } {
         return rc;
@@ -1801,14 +1835,22 @@ unsafe fn send_reliable(
         let Some(sender) = inner_guard.as_ref() else {
             return Err(ClientError::Protocol("app already closed".to_string()));
         };
-        if bounded {
-            sender
-                .send_bounded_reliable(dst_node, dst_app, dst_endpoint_id, &payload, deadline)
-                .await
-        } else {
-            sender
-                .send(dst_node, dst_app, dst_endpoint_id, &payload)
-                .await
+        match mode {
+            ReliableSendMode::Ordinary => {
+                sender
+                    .send(dst_node, dst_app, dst_endpoint_id, &payload)
+                    .await
+            }
+            ReliableSendMode::Bounded => {
+                sender
+                    .send_bounded_reliable(dst_node, dst_app, dst_endpoint_id, &payload, deadline)
+                    .await
+            }
+            ReliableSendMode::RetryViaRelay => {
+                sender
+                    .send_retry_via_relay(dst_node, dst_app, dst_endpoint_id, &payload, deadline)
+                    .await
+            }
         }
     });
     let total_micros = call_started.elapsed().as_micros();

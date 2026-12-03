@@ -9,7 +9,7 @@ use veil_session::tx_registry::SessionTxRegistry;
 
 const MAX_RECORDS: usize = 64;
 const MAX_BYTES: usize = 512 * 1024;
-const LEASE: Duration = Duration::from_secs(60);
+const LEASE: Duration = Duration::from_secs(15 * 60);
 
 struct Record {
     value: Vec<u8>,
@@ -21,18 +21,21 @@ struct Record {
 pub(super) struct PlacementTracker {
     records: BTreeMap<[u8; 32], Record>,
     bytes: usize,
+    incomplete: bool,
 }
 
 #[derive(Default)]
 pub(crate) struct PlacementReport {
     pub(crate) enqueued: usize,
     pub(crate) retry: bool,
+    pub(crate) needs_bundle: bool,
 }
 
 impl PlacementTracker {
     pub(super) fn clear(&mut self) {
         self.records.clear();
         self.bytes = 0;
+        self.incomplete = false;
     }
 
     fn expire(&mut self) {
@@ -40,6 +43,7 @@ impl PlacementTracker {
         self.records.retain(|_, record| {
             if now >= record.until {
                 self.bytes -= record.value.len();
+                self.incomplete = true;
                 false
             } else {
                 true
@@ -61,6 +65,7 @@ impl PlacementTracker {
             self.bytes -= old.value.len();
         }
         if self.records.len() >= MAX_RECORDS || value.len() > MAX_BYTES.saturating_sub(self.bytes) {
+            self.incomplete = true;
             return false;
         }
         self.bytes += value.len();
@@ -90,18 +95,51 @@ impl PlacementTracker {
                 .is_some_and(|current| current != record.value)
             {
                 self.bytes -= record.value.len();
+                self.incomplete = true;
                 false
             } else {
                 true
             }
         });
-        let mut report = PlacementReport::default();
+        let mut report = PlacementReport {
+            needs_bundle: self.incomplete,
+            ..PlacementReport::default()
+        };
         for (key, record) in &mut self.records {
             let update = Self::reconcile_record(*key, record, dht, registry, local);
             report.enqueued += update.enqueued;
             report.retry |= update.retry;
         }
         report
+    }
+
+    pub(super) fn offered_on_live_sessions(
+        &self,
+        required_keys: &[[u8; 32]],
+        minimum_sessions: usize,
+        registry: &RwLock<SessionTxRegistry>,
+    ) -> bool {
+        if self.incomplete
+            || !required_keys
+                .iter()
+                .all(|key| self.records.contains_key(key))
+        {
+            return false;
+        }
+        let now = Instant::now();
+        let live = registry.read().unwrap_or_else(|p| p.into_inner());
+        self.records.values().all(|record| {
+            now < record.until
+                && record
+                    .offered
+                    .iter()
+                    .filter(|(peer, registration)| {
+                        live.live_registration(peer) == Some(**registration)
+                    })
+                    .take(minimum_sessions)
+                    .count()
+                    == minimum_sessions
+        })
     }
 
     fn reconcile_record(
@@ -130,7 +168,12 @@ impl PlacementTracker {
             // recursive STORE may have visited this peer before it was eligible.
             let bytes = frame
                 .get_or_insert_with(|| super::encode_replication(local, key, record.value.clone()));
-            let admitted = SessionTxRegistry::send_local_replication(registry, peer, bytes.clone());
+            let admitted = SessionTxRegistry::send_local_replication_for_registration(
+                registry,
+                peer,
+                registration,
+                bytes.clone(),
+            );
             let unchanged = registry
                 .read()
                 .unwrap_or_else(|p| p.into_inner())
@@ -218,6 +261,46 @@ mod tests {
         assert_ne!(again.query_id, copy.query_id);
         assert_eq!(again.payload, initial.payload);
         assert!(first.try_recv().is_err());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn placement_witness_counts_only_live_registrations_for_the_current_bundle() {
+        let (_, registry, _first, publisher) = setup();
+        let _second = registry.write().unwrap().register([2; 32]);
+        let third = registry.write().unwrap().register([3; 32]);
+        let keys = [[42; 32], [43; 32], [44; 32]];
+        for key in &keys[..2] {
+            publisher.put(*key, vec![1]).await.unwrap();
+        }
+        assert!(!publisher.offered_on_live_sessions(&keys, 3));
+        publisher.put(keys[2], vec![2]).await.unwrap();
+        assert!(publisher.offered_on_live_sessions(&keys, 3));
+        drop(third);
+        assert!(!publisher.offered_on_live_sessions(&keys, 3));
+        let _replacement = registry.write().unwrap().register([3; 32]);
+        assert!(!publisher.offered_on_live_sessions(&keys, 3));
+        assert_eq!(publisher.reconcile_topology().enqueued, keys.len());
+        assert!(publisher.offered_on_live_sessions(&keys, 3));
+        tokio::time::advance(LEASE).await;
+        assert!(!publisher.offered_on_live_sessions(&keys, 3));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn queued_placement_is_not_replayed_into_a_replacement_session() {
+        let (_, registry, _first, publisher) = setup();
+        let key = [42; 32];
+        publisher.put(key, vec![7; 100]).await.unwrap();
+        // Replace the session before yielding to the replication worker.
+        let mut replacement = registry.write().unwrap().register([1; 32]);
+        assert_eq!(publisher.reconcile_topology().enqueued, 1);
+        let current = receive(&mut replacement).await;
+        assert_eq!((current.target_key, current.payload), (key, vec![7; 100]));
+        assert!(
+            tokio::time::timeout(Duration::from_secs(1), replacement.recv())
+                .await
+                .is_err(),
+            "the superseded placement must not also reach the replacement"
+        );
     }
 
     #[tokio::test(start_paused = true)]

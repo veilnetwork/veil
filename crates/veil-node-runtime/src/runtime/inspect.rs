@@ -155,6 +155,18 @@ impl NodeRuntime {
         veil_session::runner::set_mobile_background_mode(enabled);
     }
 
+    /// Change the optional mobile discovery target. Existing sessions remain
+    /// live, including calls, transfers and pinned peer connections.
+    pub fn set_mobile_discovery_economy(&self, enabled: bool) {
+        self.mobile.discovery_economy.send_if_modified(|current| {
+            if *current == enabled {
+                return false;
+            }
+            *current = enabled;
+            true
+        });
+    }
+
     /// Read the current mobile background-mode flag.
     /// Cheap atomic load — used by inspection / admin diag.
     pub fn mobile_background_mode(&self) -> bool {

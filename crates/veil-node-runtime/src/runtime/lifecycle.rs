@@ -1470,6 +1470,7 @@ impl NodeRuntime {
         // Battery snapshots refresh from the new config.
         self.mobile = std::sync::Arc::new(super::mobile_state::MobileState::new(
             std::sync::Arc::clone(&self.mobile.mobile_background_mode),
+            self.mobile.discovery_economy.clone(),
             config.session.battery_keepalive_scale_low,
             config.session.battery_keepalive_scale_medium,
             config.session.battery_threshold_low,

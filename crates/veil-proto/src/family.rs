@@ -1260,6 +1260,9 @@ pub enum RelayChainMsg {
     /// Only sent on a datagram lane when this peer advertised explicit support;
     /// ordered-stream fallback uses the legacy CircuitData discriminant.
     CircuitDatagram = 9,
+    /// Session-authenticated renewal for a directly hosted receive circuit.
+    /// A compact control frame, never forwarded to another hop.
+    CircuitKeepalive = 10,
 }
 
 impl RelayChainMsg {
@@ -1276,6 +1279,7 @@ impl RelayChainMsg {
             RelayChainMsg::CircuitDatagram => "circuit_datagram",
             RelayChainMsg::CircuitTeardown => "circuit_teardown",
             RelayChainMsg::CircuitBuilt => "circuit_built",
+            RelayChainMsg::CircuitKeepalive => "circuit_keepalive",
             RelayChainMsg::RegisterMailboxCookie => "register_mailbox_cookie",
         }
     }
@@ -1295,6 +1299,7 @@ impl TryFrom<u16> for RelayChainMsg {
             7 => Ok(RelayChainMsg::CircuitBuilt),
             8 => Ok(RelayChainMsg::RegisterMailboxCookie),
             9 => Ok(RelayChainMsg::CircuitDatagram),
+            10 => Ok(RelayChainMsg::CircuitKeepalive),
             _ => Err(ProtoError::UnknownMsgType {
                 family: FrameFamily::RelayChain as u8,
                 msg_type: v,
@@ -1325,12 +1330,13 @@ mod tests {
             (RelayChainMsg::CircuitBuilt, 7),
             (RelayChainMsg::RegisterMailboxCookie, 8),
             (RelayChainMsg::CircuitDatagram, 9),
+            (RelayChainMsg::CircuitKeepalive, 10),
         ];
         for (variant, disc) in all {
             assert_eq!(variant as u16, disc);
             assert_eq!(RelayChainMsg::try_from(disc).unwrap(), variant);
         }
-        assert!(RelayChainMsg::try_from(10).is_err());
+        assert!(RelayChainMsg::try_from(11).is_err());
     }
 
     #[test]

@@ -9,9 +9,14 @@ use std::time::Duration;
 
 use tokio::time::Instant;
 use veil_abuse::BanList;
+use veil_anonymity::directory::{RELAY_DIRECTORY_DHT_MAGIC, decode_entry};
 use veil_dht::KademliaService;
 use veil_identity::network_access::NetworkAccessGate;
 use veil_identity::network_ban::BAN_BLOB_MAGIC;
+use veil_proto::identity_document::{IDENTITY_DOCUMENT_MAGIC, IdentityDocument};
+use veil_proto::instance_registry::{INSTANCE_REGISTRY_MAGIC, InstanceRegistry};
+use veil_proto::mlkem_cert::{MLKEM_CERT_MAGIC, MlKemKeyCert};
+use veil_proto::relay_key::{RELAY_KEY_MAGIC, RelayKeyRecord};
 use veil_session::{SendToError, SessionOutbox, SessionTxRegistry};
 use veil_util::{lock, rlock};
 
@@ -297,6 +302,32 @@ fn republishable_record_at(
     NodeRuntime::is_republishable_dht_value_at(value, now_unix_ms)
 }
 
+fn is_cached_peer_record(
+    value: &[u8],
+    local_device: &[u8; 32],
+    local_identity: Option<&[u8; 32]>,
+) -> bool {
+    let owner = match value.get(..2) {
+        Some(magic) if magic == IDENTITY_DOCUMENT_MAGIC => {
+            IdentityDocument::decode(value).ok().map(|doc| doc.node_id)
+        }
+        Some(magic) if magic == INSTANCE_REGISTRY_MAGIC => InstanceRegistry::decode(value)
+            .ok()
+            .map(|registry| registry.node_id),
+        Some(magic) if magic == MLKEM_CERT_MAGIC => {
+            MlKemKeyCert::decode(value).ok().map(|cert| cert.node_id)
+        }
+        Some(magic) if magic == RELAY_DIRECTORY_DHT_MAGIC => {
+            decode_entry(value).ok().map(|entry| entry.node_id)
+        }
+        Some(magic) if magic == RELAY_KEY_MAGIC => RelayKeyRecord::decode(value)
+            .ok()
+            .map(|record| record.node_id),
+        _ => None,
+    };
+    owner.is_some_and(|owner| &owner != local_device && Some(&owner) != local_identity)
+}
+
 impl NodeRuntime {
     /// Periodically republish locally-stored DHT entries to the K closest peers.
     ///
@@ -336,9 +367,9 @@ impl NodeRuntime {
             // caller. Included here so periodic republish actually
             // propagates them to K-closest peers.
             || magic == veil_proto::name_claim_v2::NAME_CLAIM_MAGIC
-            || magic == veil_proto::identity_document::IDENTITY_DOCUMENT_MAGIC
-            || magic == veil_proto::instance_registry::INSTANCE_REGISTRY_MAGIC
-            || magic == veil_proto::mlkem_cert::MLKEM_CERT_MAGIC
+            || magic == IDENTITY_DOCUMENT_MAGIC
+            || magic == INSTANCE_REGISTRY_MAGIC
+            || magic == MLKEM_CERT_MAGIC
             // audit cycle-6 (P1 review): SignedBootstrapBundle ("SB") is also
             // self-authenticating (accepted by the dispatcher's
             // `validate_store_value_by_magic` on both STORE arms), but was
@@ -360,7 +391,7 @@ impl NodeRuntime {
             // silent-drop → `NoRendezvous`. Re-verified on the resolver read path
             // (`verify_entry`); accepted at the STORE gate by the `RD` arm in
             // `validate_store_value_by_magic`.
-            || magic == &veil_anonymity::directory::RELAY_DIRECTORY_DHT_MAGIC[..]
+            || magic == RELAY_DIRECTORY_DHT_MAGIC
             // RelayKeyRecord ("RK"): the relay's signed X25519 KEM pubkey,
             // resolvable by node_id, that a sender needs to seal an anonymous
             // mailbox deposit to an always-on relay. Same gap class as "RD"
@@ -370,7 +401,7 @@ impl NodeRuntime {
             // missing here — so a forwarding node that cached an RK never
             // republished it, leaving it store_local-only at the publisher and
             // un-discoverable to any node that hadn't organically cached it.
-            || magic == &veil_proto::relay_key::RELAY_KEY_MAGIC[..]
+            || magic == RELAY_KEY_MAGIC
             // NicknameRecord ("NK"): fully self-authenticating (owner binding
             // node_id == blake3(pk) + ed25519 sig + cumulative PoW), accepted
             // at the STORE gate via `nickname_store_gate` which additionally
@@ -519,6 +550,11 @@ impl NodeRuntime {
         let session_outbox = Arc::clone(&self.session_outbox);
         let metrics = self.metrics.clone();
         let logger = Arc::clone(&self.logger);
+        let local_device = *self.identity.local_identity.node_id.as_bytes();
+        let mobile_leaf = cfg!(any(target_os = "android", target_os = "ios"))
+            && self.dispatcher.role == veil_cfg::NodeRole::Leaf
+            && !self.dispatcher.dht_service;
+        let sovereign = mobile_leaf.then(|| self.identity.sovereign_identity.clone());
         // Poked by the suspension detector — see the select arm below.
         let republish_now = Arc::clone(&self.dht_republish_now);
         let handle = supervised_spawn(Arc::clone(&self.logger), "dht_republish", async move {
@@ -572,6 +608,19 @@ impl NodeRuntime {
                             let Some(value) = dht.peek_value(&key) else {
                                 continue;
                             };
+                            // A non-participating mobile leaf caches identity and relay records
+                            // for lookup and authentication. Republishing them starts an
+                            // iterative lookup and a STORE fan-out for every cached peer.
+                            if let Some(sovereign) = &sovereign {
+                                let own = sovereign.get();
+                                if is_cached_peer_record(
+                                    &value,
+                                    &local_device,
+                                    own.as_ref().map(|doc| doc.node_id()),
+                                ) {
+                                    continue;
+                                }
+                            }
                             // skip records without a recognized
                             // self-authenticating magic prefix. Unsigned
                             // STOREs for non-self keys are violations on the
@@ -633,12 +682,17 @@ impl NodeRuntime {
 
 #[cfg(test)]
 mod tests {
+    use super::{IdentityDocument, InstanceRegistry, MlKemKeyCert, RelayKeyRecord};
     use ed25519_dalek::{Signer, SigningKey};
+    use veil_crypto::generate_keypair;
     use veil_crypto::space_discovery::{SpaceDiscoveryRecord, SpaceDiscoveryRoute};
     use veil_dht::NetworkAuthGate;
     use veil_identity::network_ban::{ban_dht_key, canonical_ban_body, encode_ban_blob};
     use veil_identity::network_cert::{canonical_cert_body, encode_cert_blob};
+    use veil_proto::identity_document::{ALGO_ED25519, IdentityKey};
+    use veil_proto::prekey_bundle::{ALGO_ML_KEM_768, ML_KEM_768_EK_LEN};
     use veil_proto::priority;
+    use veil_proto::relay_key::RELAY_KEM_ALGO_X25519;
     use veil_types::{
         BAN_ENTRY_VERSION, BanEntry, MEMBERSHIP_CERT_VERSION, MembershipCert, SignatureAlgorithm,
     };
@@ -928,6 +982,82 @@ mod tests {
         assert!(!NodeRuntime::is_republishable_dht_value_at(&blob, 29_999));
         gate.admin_node_ids = [[6; 32]].into();
         assert!(!republishable_record_at(Some(&gate), &key, &blob, 29_999));
+    }
+
+    #[test]
+    fn mobile_leaf_excludes_only_other_peers_records_from_periodic_republish() {
+        let owner = [1; 32];
+        let other = [2; 32];
+        let document = IdentityDocument {
+            node_id: owner,
+            master_algo: ALGO_ED25519,
+            master_pubkey: vec![3; 32],
+            issued_at_unix: 1,
+            valid_until_unix: 2,
+            sig_key_idx: 0,
+            identity_keys: vec![IdentityKey {
+                algo: ALGO_ED25519,
+                pubkey: vec![4; 32],
+                device_id: [5; 32],
+                valid_from_unix: 1,
+                valid_until_unix: 2,
+                master_sig: vec![6; 64],
+            }],
+            revoked_devices: Vec::new(),
+            document_sig: vec![7; 64],
+        };
+        let registry = InstanceRegistry {
+            node_id: owner,
+            reg_version: 1,
+            signing_identity_key_idx: 0,
+            instances: Vec::new(),
+            sig: vec![8; 64],
+        };
+        let certificate = MlKemKeyCert {
+            node_id: owner,
+            instance_id: [9; 16],
+            mlkem_algo: ALGO_ML_KEM_768,
+            mlkem_pubkey: vec![10; ML_KEM_768_EK_LEN],
+            ratchet_x25519_pubkey: [11; 32],
+            valid_from_unix: 1,
+            valid_until_unix: 2,
+            cert_version: 1,
+            signing_identity_key_idx: 0,
+            sig: vec![12; 64],
+        };
+        let relay_key = RelayKeyRecord {
+            node_id: owner,
+            relay_kem_algo: RELAY_KEM_ALGO_X25519,
+            relay_kem_pk: vec![13; 32],
+            valid_from_unix: 1,
+            valid_until_unix: 2,
+            record_version: 1,
+            signing_identity_key_idx: 0,
+            sig: vec![14; 64],
+        };
+        let keypair = generate_keypair(SignatureAlgorithm::Ed25519);
+        let directory_entry = veil_anonymity::directory::sign_entry(
+            owner,
+            [13; 32],
+            1_000_000,
+            1,
+            &keypair.public_key,
+            &keypair.private_key,
+            SignatureAlgorithm::Ed25519,
+        )
+        .unwrap();
+        for value in [
+            document.encode(),
+            registry.encode(),
+            certificate.encode(),
+            relay_key.encode(),
+            directory_entry,
+        ] {
+            assert!(super::is_cached_peer_record(&value, &other, None));
+            assert!(!super::is_cached_peer_record(&value, &owner, None));
+            assert!(!super::is_cached_peer_record(&value, &other, Some(&owner)));
+        }
+        assert!(!super::is_cached_peer_record(b"NK", &other, None));
     }
 
     #[test]

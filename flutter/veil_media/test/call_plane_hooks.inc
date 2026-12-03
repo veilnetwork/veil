@@ -816,6 +816,10 @@ extern "C" int veil_media_test_audio_fixed_transport_budget(VeilMediaEngine* e,
   settings.start_bitrate_bps = bitrate_bps;
   settings.max_bitrate_bps = bitrate_bps;
   return run_on(e->ws->worker_tq.get(), [&] {
+    // WebRTC gives its SDP maximum priority over a higher client minimum.
+    // Keep that maximum aligned through framing updates and channel rebinds.
+    e->ws->fixed_audio_transport_budget_bps = bitrate_bps;
+    apply_audio_route(e, true);
     e->ws->call->SetClientBitratePreferences(settings);
   }) ? VEIL_MEDIA_OK : VEIL_MEDIA_ERR_STATE;
 }

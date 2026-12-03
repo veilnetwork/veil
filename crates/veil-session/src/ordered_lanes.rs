@@ -20,6 +20,10 @@ const ORDERED_PRIORITIES: &[u8] = &[
 const SOURCE_SLOTS: usize = ORDERED_PRIORITIES.len();
 const TRANSIT_SLOTS: usize = 2;
 const TOTAL_SLOTS: usize = SOURCE_SLOTS + TRANSIT_SLOTS;
+// Keep independent voice and video paths ready before the first packet.
+// Reliable frames and signaling have their own carriers.
+const IDLE_SLOTS: usize = 2;
+const RECENT_DATA: std::time::Duration = std::time::Duration::from_secs(15);
 const BIND_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(3);
 const RETRY_DELAY: std::time::Duration = std::time::Duration::from_millis(500);
 const _: () = assert!(TOTAL_SLOTS + 1 < StreamParallelHandle::CONNECTIONS_PER_DIRECTION);
@@ -32,6 +36,7 @@ pub struct ParallelOrderedOffer {
     reliable: bool,
     reliable_delivery: bool,
     reliable_direct_app: bool,
+    conserve_idle_connections: bool,
 }
 
 impl ParallelOrderedOffer {
@@ -45,6 +50,7 @@ impl ParallelOrderedOffer {
             reliable: false,
             reliable_delivery: false,
             reliable_direct_app: false,
+            conserve_idle_connections: false,
         }
     }
     pub fn diagnostics(&self) -> Arc<ParallelDiagnostics> {
@@ -63,6 +69,13 @@ impl ParallelOrderedOffer {
     /// Enable only after the authenticated direct-App-record capability.
     pub fn with_reliable_direct_app(mut self) -> Self {
         self.reliable_direct_app = true;
+        self
+    }
+
+    /// Open the rest of the generic pool on data demand. The wire binding
+    /// and the independent reliable child are the same in either mode.
+    pub fn with_idle_pool(mut self) -> Self {
+        self.conserve_idle_connections = true;
         self
     }
 }
@@ -140,6 +153,7 @@ impl Ready {
 #[derive(Default)]
 struct Pool {
     slots: [Option<Ready>; TOTAL_SLOTS],
+    fill_requested: bool,
     // Incoming proofs may consume only their bounded directional
     // leases. They cannot displace the dialer's outgoing source slots.
     incoming: Vec<Ready>,
@@ -304,7 +318,17 @@ fn worker(
                             if pool.slots[index].is_none() { pool.slots[index] = pool.incoming.pop(); }
                         }
                     } else {
-                        for index in 0..TOTAL_SLOTS {
+                        let limit = if !offer.conserve_idle_connections
+                            || pool.fill_requested
+                            || readiness.upgrade().is_some_and(|lease| lease.status().pending() != 0)
+                            || context.activity.received_within(tokio::time::Instant::now(), RECENT_DATA)
+                        {
+                            pool.fill_requested = true;
+                            TOTAL_SLOTS
+                        } else {
+                            IDLE_SLOTS
+                        };
+                        for index in 0..limit {
                             if pool.slots[index].is_none() && !warming[index] && std::time::Instant::now() >= retries[index] {
                                 warming[index] = true;
                                 let offer = offer.clone(); let parent = parent.clone(); let context = context.clone();
@@ -471,6 +495,7 @@ impl OrderedSession {
         ingress: Option<&veil_anonymity::circuit_carrier::Carrier>,
     ) -> Option<Arc<Mutex<RealtimeSender>>> {
         let mut pool = lock!(self.pool);
+        pool.fill_requested = true;
         let selected = pool.selected_sender(
             priority,
             body,

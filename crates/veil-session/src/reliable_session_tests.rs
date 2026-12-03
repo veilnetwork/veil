@@ -190,7 +190,7 @@ async fn direct_record_round_trip(
 #[tokio::test]
 async fn direct_app_ordered_child_preserves_records_both_ways_and_rekey_ownership() {
     timeout(Duration::from_secs(10), async {
-        let mut f = OrderedFixture::with_direct_app(true).await;
+        let mut f = OrderedFixture::with_options(true, false).await;
         assert!(f.a.reliable_direct_app() && f.b.reliable_direct_app());
         for msg in [
             AppMsg::AppSend,
@@ -302,9 +302,9 @@ impl Drop for OrderedFixture {
 
 impl OrderedFixture {
     async fn new() -> Self {
-        Self::with_direct_app(false).await
+        Self::with_options(false, false).await
     }
-    async fn with_direct_app(direct: bool) -> Self {
+    async fn with_options(direct: bool, idle_pool: bool) -> Self {
         let mut context = TransportContext::for_debug().unwrap();
         context.obfs4_psk = Some(Arc::new([0x42; 32]));
         let context = Arc::new(context);
@@ -351,23 +351,33 @@ impl OrderedFixture {
         } else {
             a_offer
         };
+        let a_offer = if idle_pool {
+            a_offer.with_idle_pool()
+        } else {
+            a_offer
+        };
         let b_offer = if direct {
             b_offer.with_reliable_direct_app()
         } else {
             b_offer
         };
         let diagnostics = [a_offer.diagnostics(), b_offer.diagnostics()];
-        let ctx = ordered_receiver_tests::pool_fixture_context();
         let a_session = ordered_lanes::OrderedSession::new(
             a_offer,
             &[2; 32],
             &[3; 32],
             [1; 32],
-            ctx.clone(),
+            ordered_receiver_tests::pool_fixture_context(),
             None,
         );
-        let b_session =
-            ordered_lanes::OrderedSession::new(b_offer, &[3; 32], &[2; 32], [1; 32], ctx, None);
+        let b_session = ordered_lanes::OrderedSession::new(
+            b_offer,
+            &[3; 32],
+            &[2; 32],
+            [1; 32],
+            ordered_receiver_tests::pool_fixture_context(),
+            None,
+        );
         let accepts = tokio::spawn(async move {
             loop {
                 let child = listener.accept().await.unwrap();
@@ -437,6 +447,41 @@ async fn reliable_ordered_session_prewarms_one_duplex_child_and_preserves_replac
         let receipt = send(&fresh, 3);
         receive(f.b.reliable().unwrap(), 3).await;
         receipt.wait().await.unwrap();
+        f.canonical_survives().await;
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
+async fn idle_ordered_pool_keeps_ready_paths_and_expands_on_incoming_media() {
+    timeout(Duration::from_secs(10), async {
+        let mut f = OrderedFixture::with_options(true, true).await;
+        until(|| f.diagnostics.iter().all(|d| d.active_connections() == 3)).await;
+        delivery_round_trip(f.a.reliable().unwrap(), f.b.reliable().unwrap(), 53).await;
+        delivery_round_trip(f.b.reliable().unwrap(), f.a.reliable().unwrap(), 54).await;
+        f.canonical_survives().await;
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        assert!(f.diagnostics.iter().all(|d| d.active_connections() == 3));
+
+        // The listener cannot open children. It can send its first media
+        // packet over a warm child, and successful receive wakes the dialer.
+        let frame = ordered_receiver_tests::app_frame(1, 80);
+        let (_, body, kind) = decode_realtime_lane_frame(&frame).unwrap();
+        let priority = veil_proto::priority::REALTIME;
+        let sender = f.b.sender_with_carrier(priority, body, kind, None).unwrap();
+        {
+            let mut sender = lock!(sender);
+            let size = sender.handle.max_size().unwrap();
+            let records = sender
+                .tx
+                .encode_frame(local_datagram_flow(priority, body, kind), &frame, size)
+                .unwrap();
+            for record in records {
+                sender.handle.send(&record).unwrap();
+            }
+        }
+        until(|| f.diagnostics.iter().all(|d| d.active_connections() == 7)).await;
         f.canonical_survives().await;
     })
     .await

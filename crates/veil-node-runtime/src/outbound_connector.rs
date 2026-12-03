@@ -5,13 +5,19 @@
 //! min=1 s, max=300 s, ±20% jitter. The counter resets after a successful
 //! handshake so a brief outage does not permanently degrade reconnect rate.
 
+use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use veil_util::{lock, rlock};
 
 use rand_core::{OsRng, RngCore};
 
-use tokio::{io::AsyncWriteExt, sync::watch, task::JoinHandle};
+use tokio::{
+    io::AsyncWriteExt,
+    sync::{broadcast, watch},
+    task::JoinHandle,
+    time::Instant,
+};
 
 use veil_cfg::NodeRole;
 use veil_dht::iterative::PeerQuerier;
@@ -24,8 +30,13 @@ use veil_proto::{
 };
 use veil_session::manager::RemoteRole;
 
-use crate::runtime::NodeServices;
-use crate::types::PeerConfigEntry;
+use crate::runtime::{
+    AttachedDebugSession, MIN_MOBILE_RECIPIENT_RELAYS, NodeServices, mobile_fallback_target_met,
+};
+use crate::{
+    NodeError,
+    types::{PeerConfigEntry, PeerSource},
+};
 
 // Subscriptions belong to the whole connector pass, not the eventual sleep.
 // Notify::notify_waiters does not retain a permit for a later subscription:
@@ -40,6 +51,15 @@ async fn wait_for_retry_wake(
         _ = forced => {},
         _ = gained => {},
     }
+}
+
+async fn wait_for_session_change(changes: &mut broadcast::Receiver<veil_proto::EventPayload>) {
+    while let Ok(event) = changes.recv().await {
+        if event.kind == veil_proto::event_kind::SESSIONS_CHANGED {
+            return;
+        }
+    }
+    // A lagged subscriber rechecks the current live set.
 }
 
 // ── frame builders ────────────────────────────────────────────────────────────
@@ -116,6 +136,11 @@ pub(crate) const STILLBORN_SESSION: Duration = Duration::from_secs(2);
 /// the next dial lands.
 pub(crate) const STILLBORN_BACKOFF_MAX: Duration = Duration::from_secs(8);
 
+/// An authenticated dial to this device can recur when two contacts share an
+/// advertised IP and port. Allow a network change or a new address to retry
+/// immediately, with a slow retry in case the address is reassigned in place.
+const LOCAL_CONTACT_ENDPOINT_RETRY: Duration = Duration::from_secs(60);
+
 /// After a session that lived `lived`: how long to wait before dialling
 /// again, and the pause to use if the next one is refused too.
 ///
@@ -133,6 +158,55 @@ pub fn after_session_ended(
     }
     let next = std::cmp::min(pause.saturating_mul(2), STILLBORN_BACKOFF_MAX);
     (Some(std::cmp::min(pause, STILLBORN_BACKOFF_MAX)), next)
+}
+
+/// Defer repeat handshakes to an optional relay whose authenticated sessions
+/// keep ending. Public relays have been observed closing after about a minute
+/// or a few seconds, both longer than the ordinary stillborn cutoff.
+#[derive(Default)]
+struct DiscoveryReconnectBackoff {
+    transport: String,
+    short_sessions: u8,
+    retry_after: Option<Instant>,
+}
+
+impl DiscoveryReconnectBackoff {
+    const SHORT_SESSION: Duration = Duration::from_secs(75);
+    const RETRY_DELAY: Duration = Duration::from_secs(5 * 60);
+
+    fn record_end(&mut self, transport: &str, lived: Duration) {
+        if lived >= Self::SHORT_SESSION {
+            *self = Self::default();
+            return;
+        }
+        if self.transport != transport {
+            *self = Self {
+                transport: transport.to_owned(),
+                ..Self::default()
+            };
+        }
+        self.short_sessions = self.short_sessions.saturating_add(1);
+        if self.short_sessions >= 2 {
+            self.retry_after = Some(Instant::now() + jittered(Self::RETRY_DELAY));
+        }
+    }
+
+    fn deadline(&self, transport: &str) -> Option<Instant> {
+        self.retry_after
+            .filter(|&at| self.transport == transport && at > Instant::now())
+    }
+}
+
+fn enough_live_rendezvous_relays(
+    registry: &veil_session::SessionTxRegistry,
+    published: &HashMap<[u8; 32], u64>,
+) -> bool {
+    published
+        .iter()
+        .filter(|(relay, registration)| registry.live_registration(relay) == Some(**registration))
+        .take(MIN_MOBILE_RECIPIENT_RELAYS)
+        .count()
+        == MIN_MOBILE_RECIPIENT_RELAYS
 }
 
 pub fn jittered(base: Duration) -> Duration {
@@ -276,8 +350,22 @@ pub fn spawn_outbound_peers(
     access: &NodeServices,
     shutdown_tx: &watch::Sender<bool>,
 ) -> Vec<JoinHandle<()>> {
+    spawn_outbound_peers_with_sessions(
+        peers.into_iter().map(|peer| (peer, None)),
+        access,
+        shutdown_tx,
+        None,
+    )
+}
+
+pub(crate) fn spawn_outbound_peers_with_sessions(
+    peers: impl ExactSizeIterator<Item = (PeerConfigEntry, Option<AttachedDebugSession>)>,
+    access: &NodeServices,
+    shutdown_tx: &watch::Sender<bool>,
+    discovery_peer_target: Option<usize>,
+) -> Vec<JoinHandle<()>> {
     let mut handles = Vec::with_capacity(peers.len());
-    for peer in peers {
+    for (peer, mut initial_session) in peers {
         // Per-node-id slot claim. Each connector task owns its `node_id`
         // until it exits. A duplicate with the same node_id does not spawn a
         // second reconnect loop; it wakes the existing one instead. This is
@@ -326,6 +414,7 @@ pub fn spawn_outbound_peers(
             // see `after_session_ended`. Separate from `backoff`, which a
             // successful handshake resets.
             let mut stillborn_pause = backoff_min;
+            let mut discovery_retry = DiscoveryReconnectBackoff::default();
             // count consecutive failures so we can downgrade the
             // log level after `quiet_after` strikes (still retrying — the
             // peer might come back — just not spamming WARN every cycle).
@@ -423,6 +512,14 @@ pub fn spawn_outbound_peers(
                 {
                     break;
                 }
+                // Discovery has already authenticated this transport and
+                // registered its outbox. Adopt it only while those dial
+                // parameters and its exact session registration still hold.
+                let established = initial_session.take().filter(|session| {
+                    *attempt == peer
+                        && rlock!(access.session_tx_registry)
+                            .owns_live_session(&peer_node_id, &session.session_keys.session_id)
+                });
                 // Check if this peer was banned.  Audit batch 2026-05-25
                 // phase J: previously `break` exited the entire
                 // outbound_connector task, dropping the slot_guard and
@@ -440,6 +537,7 @@ pub fn spawn_outbound_peers(
                 // connector on operator-initiated unban; a network-change
                 // broadcast remains a separate wake source.
                 if lock!(access.dispatcher.abuse.ban_list).is_banned(&peer_node_id) {
+                    drop(established);
                     tokio::select! {
                         _ = shutdown_rx.changed() => break,
                         _ = tokio::time::sleep(std::time::Duration::from_secs(30)) => {}
@@ -461,7 +559,9 @@ pub fn spawn_outbound_peers(
                 // lets us poll cheaply: if the inbound is still up, we just
                 // sleep and re-poll; if it dies, the next iteration sees
                 // `has_session=false` and connects normally.
-                if rlock!(access.session_tx_registry).has_session(&peer_node_id) {
+                if established.is_none()
+                    && rlock!(access.session_tx_registry).has_session(&peer_node_id)
+                {
                     // also wake on `force_reconnect_notify` so a
                     // network-change event short-circuits the 30-s pre-check
                     // sleep. Pair this with `force_reconnect_all_peers` —
@@ -491,6 +591,7 @@ pub fn spawn_outbound_peers(
                 // No glare: once our outbound lands the bootstrap sees it as
                 // inbound and dedups any later dial via the has_session check.
                 if !crate::runtime::peer_handshake::outbound_dial_is_ours(we_keep_outbound, &peer) {
+                    drop(established);
                     // Phase E20 policy violation guard: skip dial and
                     // wait for peer-initiated inbound.  Same wake set
                     // as the `has_session` branch — `force_reconnect_
@@ -505,6 +606,66 @@ pub fn spawn_outbound_peers(
                         }
                     }
                     continue;
+                }
+                let peer_target = discovery_peer_target.filter(|_| {
+                    matches!(
+                        attempt.source,
+                        PeerSource::Rendezvous | PeerSource::Exchanged
+                    )
+                });
+                if established.is_none()
+                    && let Some(target) = peer_target
+                {
+                    // Subscribe before checking the live set. A slot can open
+                    // between that check and the task going to sleep.
+                    let mut changes = access.event_bus.subscribe();
+                    let mut relays = access.anonymity.recipient_registrations.subscribe();
+                    let mut economy = access.mobile.discovery_economy.subscribe();
+                    let use_economy = *economy.borrow_and_update();
+                    if mobile_fallback_target_met(
+                        &rlock!(access.session_tx_registry),
+                        &relays.borrow(),
+                        target,
+                        use_economy,
+                    ) {
+                        tokio::select! {
+                            _ = shutdown_rx.changed() => break,
+                            _ = forced.as_mut() => {},
+                            _ = wait_for_session_change(&mut changes) => {},
+                            changed = relays.changed() => {
+                                if changed.is_err() { break; }
+                            }
+                            _ = economy.changed() => {}
+                            changed = refresh_rx.changed() => {
+                                if changed.is_err() { break; }
+                            }
+                        }
+                        continue;
+                    }
+                    if let Some(deadline) = discovery_retry.deadline(&attempt.transport) {
+                        // Wait only while enough other live relays still own
+                        // our recipient registrations. A loss wakes the dial
+                        // immediately instead of waiting out the pause.
+                        if use_economy && enough_live_rendezvous_relays(
+                            &rlock!(access.session_tx_registry),
+                            &relays.borrow(),
+                        ) {
+                            tokio::select! {
+                                _ = shutdown_rx.changed() => break,
+                                _ = forced.as_mut() => discovery_retry = DiscoveryReconnectBackoff::default(),
+                                _ = tokio::time::sleep_until(deadline) => {},
+                                _ = wait_for_session_change(&mut changes) => {},
+                                changed = relays.changed() => {
+                                    if changed.is_err() { break; }
+                                }
+                                _ = economy.changed() => {}
+                                changed = refresh_rx.changed() => {
+                                    if changed.is_err() { break; }
+                                }
+                            }
+                            continue;
+                        }
+                    }
                 }
                 tokio::select! {
                     _ = shutdown_rx.changed() => break,
@@ -522,6 +683,7 @@ pub fn spawn_outbound_peers(
                         backoff = backoff_min;
                         consecutive_failures = 0;
                         first_failure_at = None;
+                        discovery_retry = DiscoveryReconnectBackoff::default();
                         continue;
                     }
                     changed = wait_for_dial_target_change(&access, &peer, &primary, attempt, &mut refresh_rx) => {
@@ -534,7 +696,12 @@ pub fn spawn_outbound_peers(
                         first_failure_at = None;
                         continue;
                     }
-                    result = access.connect_peer_active(dial_peer_id) => {
+                    result = async {
+                        match established {
+                            Some(session) => Ok(session),
+                            None => access.connect_discovered_peer(dial_peer_id, peer_target).await,
+                        }
+                    } => {
                         match result {
                             Ok(session) => {
                                 // Reset backoff on a successful connection.
@@ -927,6 +1094,7 @@ pub fn spawn_outbound_peers(
                                 let _swap_guard = runner.register_swap_channel(&access.handoff.swap_registry);
                                 let session_began = std::time::Instant::now();
                                 runner.run().await;
+                                let lived = session_began.elapsed();
                                 // HOW LONG IT LIVED, because `session.close` says only
                                 // that it did. That line is written by our own teardown
                                 // after `run()` returns, so it looks identical whether
@@ -939,7 +1107,7 @@ pub fn spawn_outbound_peers(
                                     format!(
                                         "peer={} lived_ms={} bootstrap_only={}",
                                         veil_util::hex_short(attempt.node_id.as_bytes()),
-                                        session_began.elapsed().as_millis(),
+                                        lived.as_millis(),
                                         peer.bootstrap_only
                                     ),
                                 );
@@ -975,10 +1143,14 @@ pub fn spawn_outbound_peers(
                                     access.gateway_failover_notify.notify_waiters();
                                 }
 
+                                if peer_target.is_some_and(|target| target > MIN_MOBILE_RECIPIENT_RELAYS) {
+                                    discovery_retry.record_end(&attempt.transport, lived);
+                                }
+
                                 // A SESSION REFUSED IS NOT A SESSION LIVED.
                                 // See `after_session_ended`.
                                 let (pause, next_pause) = after_session_ended(
-                                    session_began.elapsed(),
+                                    lived,
                                     stillborn_pause,
                                     backoff_min,
                                 );
@@ -990,7 +1162,7 @@ pub fn spawn_outbound_peers(
                                             "peer={} lived_ms={} — refused straight after \
                                              the handshake; next dial in {} ms",
                                             veil_util::hex_short(attempt.node_id.as_bytes()),
-                                            session_began.elapsed().as_millis(),
+                                            lived.as_millis(),
                                             pause.as_millis(),
                                         ),
                                     );
@@ -1023,6 +1195,20 @@ pub fn spawn_outbound_peers(
                                 // burst above already ran on the first success;
                                 // subsequent reconnects are cheap (TCP+handshake
                                 // only, no DHT seed work).
+                            }
+                            Err(NodeError::DiscoveryPeerTargetMet) => continue,
+                            Err(NodeError::ContactEndpointIsLocal) => {
+                                tokio::select! {
+                                    _ = shutdown_rx.changed() => break,
+                                    _ = forced.as_mut() => {},
+                                    _ = tokio::time::sleep(LOCAL_CONTACT_ENDPOINT_RETRY) => {},
+                                    changed = wait_for_dial_target_change(
+                                        &access, &peer, &primary, attempt, &mut refresh_rx,
+                                    ) => {
+                                        if changed.is_err() { break; }
+                                    }
+                                }
+                                continue;
                             }
                             Err(err) => {
                                 // scale backoff when local battery is low.
@@ -1517,6 +1703,43 @@ mod tests {
         let (wait, next) = after_session_ended(STILLBORN_SESSION, pause, min);
         assert_eq!(wait, None, "a session that lived is redialled at once");
         assert_eq!(next, min, "and the next refusal starts from the minimum");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn repeated_short_discovery_sessions_defer_only_the_same_endpoint() {
+        let mut retry = DiscoveryReconnectBackoff::default();
+        let endpoint = "tcp://relay.invalid:1234";
+        retry.record_end(endpoint, Duration::from_secs(59));
+        assert!(retry.deadline(endpoint).is_none());
+        retry.record_end(endpoint, Duration::from_secs(4));
+        assert!(retry.deadline(endpoint).is_some());
+        assert!(retry.deadline("tcp://relay.invalid:1235").is_none());
+
+        tokio::time::advance(DiscoveryReconnectBackoff::RETRY_DELAY * 2).await;
+        assert!(retry.deadline(endpoint).is_none());
+        retry.record_end(endpoint, Duration::from_secs(4));
+        assert!(retry.deadline(endpoint).is_some());
+        retry.record_end(endpoint, Duration::from_secs(120));
+        retry.record_end(endpoint, Duration::from_secs(4));
+        assert!(retry.deadline(endpoint).is_none());
+    }
+
+    #[tokio::test]
+    async fn discovery_retry_needs_three_live_recipient_registrations() {
+        let mut registry = veil_session::SessionTxRegistry::new();
+        let relays = [[1; 32], [2; 32], [3; 32]];
+        let _first = registry.register(relays[0]);
+        let _second = registry.register(relays[1]);
+        let third = registry.register(relays[2]);
+        let published = registry.live_registration_snapshot().into_iter().collect();
+        assert!(enough_live_rendezvous_relays(&registry, &published));
+
+        drop(third);
+        assert!(!enough_live_rendezvous_relays(&registry, &published));
+        let _replacement = registry.register(relays[2]);
+        assert!(!enough_live_rendezvous_relays(&registry, &published));
+        let published = registry.live_registration_snapshot().into_iter().collect();
+        assert!(enough_live_rendezvous_relays(&registry, &published));
     }
 
     /// The loop asks the question AFTER the session has run, on the path a

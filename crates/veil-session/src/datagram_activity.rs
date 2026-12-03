@@ -45,6 +45,13 @@ impl AuthenticatedDatagramActivity {
             timers.note_realtime_activity(self.base + std::time::Duration::from_nanos(direct - 1));
         }
     }
+
+    pub(crate) fn received_within(&self, now: Instant, window: std::time::Duration) -> bool {
+        let tick = self.latest_data.load(Ordering::Relaxed);
+        tick != 0
+            && now.saturating_duration_since(self.base + std::time::Duration::from_nanos(tick - 1))
+                <= window
+    }
 }
 
 #[cfg(test)]

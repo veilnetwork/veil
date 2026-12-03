@@ -288,6 +288,10 @@ impl IdentityPayload {
 /// 2=IntroductionOnly)
 /// [3..19] optional marker "VEIL-CAPS-EXT-01"
 /// [19] extra_flags u8 (only present after the exact marker)
+/// [20..36] optional marker "VEIL-CAPS-EXT-02"
+/// [36] extra_flags2 u8
+/// [37..53] optional marker "VEIL-CAPS-EXT-03"
+/// [53] extra_flags3 u8
 /// ```
 ///
 /// The pre-audit layout carried six extra fields (`transports_supported`
@@ -311,6 +315,8 @@ pub struct CapabilitiesPayload {
     pub extra_flags: u8,
     /// Second explicitly marked extension; legacy peers leave this zero.
     pub extra_flags2: u8,
+    /// Third explicitly marked extension; legacy peers leave this zero.
+    pub extra_flags3: u8,
     /// peer's preferred DHT-discoverability — controls
     /// whether `handle_find_node_v2` includes the peer in responses.
     /// Values: 0 = Public (default), 1 = ContactsOnly, 2 = IntroductionOnly.
@@ -401,6 +407,7 @@ pub mod cap_flags {
 /// the three-byte prefix; the entire padded body remains transcript-bound.
 const CAPABILITIES_EXTENSION: &[u8; 16] = b"VEIL-CAPS-EXT-01";
 const CAPABILITIES_EXTENSION2: &[u8; 16] = b"VEIL-CAPS-EXT-02";
+const CAPABILITIES_EXTENSION3: &[u8; 16] = b"VEIL-CAPS-EXT-03";
 
 pub mod cap_extra_flags2 {
     /// Self-contained Delivery records on the existing authenticated reliable
@@ -420,6 +427,19 @@ pub mod cap_extra_flags2 {
     pub const SUPPORTS_AUXILIARY_ONLY: u8 = 1 << 4;
     /// Hop-local congestion advisories on authenticated private sessions.
     pub const SUPPORTS_PNET_ROUTE_PRESSURE: u8 = 1 << 5;
+}
+
+pub mod cap_extra_flags3 {
+    /// A leaf asks its neighbor to omit unsolicited routes and
+    /// churn-triggered peer samples about other nodes, and to send it route
+    /// requests only for the leaf itself or a known route through it. Directed
+    /// discovery and the neighbor's own announcements remain available.
+    pub const REDUCE_ROUTE_GOSSIP: u8 = 1;
+    /// This peer can honor an authenticated leaf's `REDUCE_ROUTE_GOSSIP`
+    /// preference. This advertises support, independent of its own preference.
+    pub const SUPPORTS_REDUCED_ROUTE_GOSSIP: u8 = 1 << 1;
+    /// Receive compact keepalives for an authenticated direct receive circuit.
+    pub const SUPPORTS_COMPACT_CIRCUIT_KEEPALIVE: u8 = 1 << 2;
 }
 
 #[cfg(test)]
@@ -476,6 +496,7 @@ impl CapabilitiesPayload {
             flags,
             extra_flags: 0,
             extra_flags2: 0,
+            extra_flags3: 0,
             discovery_mode: 0, // Public
         }
     }
@@ -505,13 +526,17 @@ impl CapabilitiesPayload {
     /// Preserve the legacy prefix. Emit an extension only when needed.
     pub fn encode(&self) -> Vec<u8> {
         let mut bytes = vec![self.roles_supported, self.flags, self.discovery_mode];
-        if self.extra_flags != 0 || self.extra_flags2 != 0 {
+        if self.extra_flags != 0 || self.extra_flags2 != 0 || self.extra_flags3 != 0 {
             bytes.extend_from_slice(CAPABILITIES_EXTENSION);
             bytes.push(self.extra_flags);
         }
-        if self.extra_flags2 != 0 {
+        if self.extra_flags2 != 0 || self.extra_flags3 != 0 {
             bytes.extend_from_slice(CAPABILITIES_EXTENSION2);
             bytes.push(self.extra_flags2);
+        }
+        if self.extra_flags3 != 0 {
+            bytes.extend_from_slice(CAPABILITIES_EXTENSION3);
+            bytes.push(self.extra_flags3);
         }
         bytes
     }
@@ -524,18 +549,24 @@ impl CapabilitiesPayload {
                 got: buf.len(),
             });
         }
+        let has_first = buf.get(3..19) == Some(CAPABILITIES_EXTENSION.as_slice());
+        let has_second = has_first && buf.get(20..36) == Some(CAPABILITIES_EXTENSION2.as_slice());
+        let has_third = has_second && buf.get(37..53) == Some(CAPABILITIES_EXTENSION3.as_slice());
         Ok(Self {
             roles_supported: buf[0],
             flags: buf[1],
-            extra_flags: if buf.get(3..19) == Some(CAPABILITIES_EXTENSION.as_slice()) {
+            extra_flags: if has_first {
                 buf.get(19).copied().unwrap_or(0)
             } else {
                 0
             },
-            extra_flags2: if buf.get(3..19) == Some(CAPABILITIES_EXTENSION.as_slice())
-                && buf.get(20..36) == Some(CAPABILITIES_EXTENSION2.as_slice())
-            {
+            extra_flags2: if has_second {
                 buf.get(36).copied().unwrap_or(0)
+            } else {
+                0
+            },
+            extra_flags3: if has_third {
+                buf.get(53).copied().unwrap_or(0)
             } else {
                 0
             },
@@ -665,6 +696,19 @@ impl CapabilitiesPayload {
     /// status quo.
     pub fn dht_service(&self) -> bool {
         self.flags & cap_flags::NO_DHT_SERVICE == 0
+    }
+
+    /// Whether the authenticated peer asks to receive less routing gossip.
+    pub fn requests_reduced_route_gossip(&self) -> bool {
+        self.extra_flags3 & cap_extra_flags3::REDUCE_ROUTE_GOSSIP != 0
+    }
+
+    pub fn supports_reduced_route_gossip(&self) -> bool {
+        self.extra_flags3 & cap_extra_flags3::SUPPORTS_REDUCED_ROUTE_GOSSIP != 0
+    }
+
+    pub fn supports_compact_circuit_keepalive(&self) -> bool {
+        self.extra_flags3 & cap_extra_flags3::SUPPORTS_COMPACT_CIRCUIT_KEEPALIVE != 0
     }
 
     /// Realtime DATAGRAM negotiation succeeds only when both peers advertise
@@ -2421,12 +2465,80 @@ mod tests {
     fn capabilities_roundtrip() {
         let p = CapabilitiesPayload {
             extra_flags2: 0,
+            extra_flags3: 0,
             roles_supported: role_bits::LEAF | role_bits::CORE,
             flags: cap_flags::CAN_RELAY | cap_flags::SUPPORTS_SOVEREIGN_IDENTITY,
             extra_flags: 0,
             discovery_mode: 1, // ContactsOnly
         };
         assert_eq!(CapabilitiesPayload::decode(&p.encode()).unwrap(), p);
+    }
+
+    #[test]
+    fn reduced_route_gossip_requires_the_authenticated_extension() {
+        let role = veil_types::NodeRole::Leaf;
+        let mut caps = CapabilitiesPayload::from_node_role(role);
+        assert!(!caps.requests_reduced_route_gossip());
+        caps.extra_flags3 |= cap_extra_flags3::REDUCE_ROUTE_GOSSIP;
+        let wire = caps.encode();
+        assert!(
+            CapabilitiesPayload::decode(&wire)
+                .unwrap()
+                .requests_reduced_route_gossip()
+        );
+        assert!(
+            !CapabilitiesPayload::decode(&wire[..3])
+                .unwrap()
+                .requests_reduced_route_gossip()
+        );
+
+        assert!(
+            !CapabilitiesPayload::decode(&wire)
+                .unwrap()
+                .supports_reduced_route_gossip()
+        );
+        caps.extra_flags3 = cap_extra_flags3::SUPPORTS_REDUCED_ROUTE_GOSSIP;
+        let wire = caps.encode();
+        let decoded = CapabilitiesPayload::decode(&wire).unwrap();
+        assert!(decoded.supports_reduced_route_gossip());
+        assert!(!decoded.requests_reduced_route_gossip());
+        assert!(
+            !CapabilitiesPayload::decode(&wire[..3])
+                .unwrap()
+                .supports_reduced_route_gossip()
+        );
+    }
+
+    #[test]
+    fn mobile_capabilities_do_not_overlap_pnet_or_trial_flags() {
+        use cap_extra_flags3::*;
+        let mut caps = CapabilitiesPayload::from_node_role(veil_types::NodeRole::Leaf);
+        caps.extra_flags2 = 0b1110_0000;
+        let legacy = CapabilitiesPayload::decode(&caps.encode()).unwrap();
+        assert!(!legacy.requests_reduced_route_gossip());
+        assert!(!legacy.supports_reduced_route_gossip());
+        assert!(!legacy.supports_compact_circuit_keepalive());
+
+        caps.extra_flags2 = 0;
+        caps.extra_flags3 = REDUCE_ROUTE_GOSSIP
+            | SUPPORTS_REDUCED_ROUTE_GOSSIP
+            | SUPPORTS_COMPACT_CIRCUIT_KEEPALIVE;
+        let wire = caps.encode();
+        assert_eq!(CapabilitiesPayload::decode(&wire).unwrap(), caps);
+        let mut invalid_marker = wire.clone();
+        invalid_marker[20] ^= 1;
+        assert_eq!(
+            CapabilitiesPayload::decode(&invalid_marker)
+                .unwrap()
+                .extra_flags3,
+            0
+        );
+        assert_eq!(
+            CapabilitiesPayload::decode(&wire[..53])
+                .unwrap()
+                .extra_flags3,
+            0
+        );
     }
 
     /// The DHT-service bit is NEGATIVE, and this is the property that makes a
@@ -2438,6 +2550,7 @@ mod tests {
     fn a_peer_that_says_nothing_still_serves() {
         let silent = CapabilitiesPayload {
             extra_flags2: 0,
+            extra_flags3: 0,
             roles_supported: role_bits::CORE,
             flags: 0,
             extra_flags: 0,
@@ -2455,6 +2568,7 @@ mod tests {
     fn the_no_service_bit_round_trips_and_reads_back() {
         let quiet = CapabilitiesPayload {
             extra_flags2: 0,
+            extra_flags3: 0,
             roles_supported: role_bits::LEAF,
             flags: cap_flags::CAN_RELAY | cap_flags::NO_DHT_SERVICE,
             extra_flags: 0,
@@ -2880,6 +2994,7 @@ mod tests {
     fn capabilities_unknown_discovery_mode_maps_to_introduction_only() {
         let p = CapabilitiesPayload {
             extra_flags2: 0,
+            extra_flags3: 0,
             roles_supported: role_bits::CORE,
             flags: 0,
             extra_flags: 0,

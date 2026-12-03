@@ -48,6 +48,7 @@ import android.os.PowerManager
 import android.provider.Settings
 import android.util.Log
 import androidx.core.app.NotificationCompat
+import androidx.core.app.NotificationManagerCompat
 import java.util.UUID
 
 class VeilDaemonService : Service() {
@@ -61,6 +62,7 @@ class VeilDaemonService : Service() {
         const val EXTRA_RINGING = "ringing"
         const val EXTRA_MICROPHONE = "microphone"
         const val EXTRA_CAMERA = "camera"
+        const val EXTRA_KEEP_NODE_ALIVE = "keep_node_alive"
         const val EXTRA_START_GENERATION = "start_generation"
 
         private const val CHANNEL_ID = "veil_daemon"
@@ -79,7 +81,52 @@ class VeilDaemonService : Service() {
         // Retain a failed cleanup owner rather than losing a live wake lock
         // when onDestroy throws or a later instance is created. Main-thread only.
         private val instances = mutableSetOf<VeilDaemonService>()
+        private val nodeStopListeners = mutableSetOf<() -> Unit>()
         private val retirement = DaemonRetirementGate { UUID.randomUUID().toString() }
+
+        /** Report the policy for the same channel used to post incoming calls. */
+        fun incomingNotificationStatus(context: Context): String? {
+            return try {
+                if (!NotificationManagerCompat.from(context).areNotificationsEnabled()) {
+                    return "appBlocked"
+                }
+                if (Build.VERSION.SDK_INT < Build.VERSION_CODES.O) return "enabled"
+                val manager = context.getSystemService(NotificationManager::class.java) ?: return null
+                // Before the first call, ensureChannel will create it with HIGH importance.
+                val importance = manager.getNotificationChannel(CALL_INCOMING_CHANNEL_ID)?.importance
+                    ?: return "enabled"
+                when {
+                    importance == NotificationManager.IMPORTANCE_NONE -> "channelBlocked"
+                    importance < NotificationManager.IMPORTANCE_HIGH -> "channelReduced"
+                    else -> "enabled"
+                }
+            } catch (_: RuntimeException) {
+                null
+            }
+        }
+
+        fun incomingNotificationSettings(context: Context): Intent {
+            if (Build.VERSION.SDK_INT < Build.VERSION_CODES.O) {
+                return Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS,
+                    android.net.Uri.parse("package:${context.packageName}"))
+            }
+            val channelExists = try {
+                NotificationManagerCompat.from(context).areNotificationsEnabled() &&
+                    context.getSystemService(NotificationManager::class.java)
+                        ?.getNotificationChannel(CALL_INCOMING_CHANNEL_ID) != null
+            } catch (_: RuntimeException) {
+                false
+            }
+            return if (channelExists) {
+                Intent(Settings.ACTION_CHANNEL_NOTIFICATION_SETTINGS)
+                    .putExtra(Settings.EXTRA_APP_PACKAGE, context.packageName)
+                    .putExtra(Settings.EXTRA_CHANNEL_ID, CALL_INCOMING_CHANNEL_ID)
+            } else {
+                Intent(Settings.ACTION_APP_NOTIFICATION_SETTINGS)
+                    .putExtra(Settings.EXTRA_APP_PACKAGE, context.packageName)
+            }
+        }
+
         fun diagnosticState(): Map<String, Boolean> = mapOf(
             "serviceForeground" to instances.any { it.foregroundActive || it.foregroundUncertain },
             "wakeLockHeld" to instances.any { it.wakeLock?.isHeld == true },
@@ -87,6 +134,23 @@ class VeilDaemonService : Service() {
 
         private fun requireMainThread() {
             check(Looper.myLooper() == Looper.getMainLooper()) { "background thread unavailable" }
+        }
+
+        fun keepsNodeAlive(): Boolean {
+            requireMainThread()
+            return retirement.allowsStart() && instances.any {
+                it.keepsNodeAlive && it.foregroundActive && !it.foregroundUncertain
+            }
+        }
+
+        /** Register while a host is detached. Callbacks run on the main thread. */
+        fun onNodeKeepaliveStopped(listener: () -> Unit): () -> Unit {
+            requireMainThread()
+            nodeStopListeners.add(listener)
+            return {
+                requireMainThread()
+                nodeStopListeners.remove(listener)
+            }
         }
 
         fun startTicket(): Long? {
@@ -156,6 +220,7 @@ class VeilDaemonService : Service() {
     private var wakeLock: PowerManager.WakeLock? = null
     private var foregroundActive = false
     private var foregroundUncertain = false
+    private var keepsNodeAlive = false
     private var incomingSession: String? = null
 
     override fun onCreate() {
@@ -231,6 +296,10 @@ class VeilDaemonService : Service() {
                     )
                 }
                 acquireWakeLock()
+                if (intent?.getBooleanExtra(EXTRA_KEEP_NODE_ALIVE, false) == true &&
+                        !hangupAction && foregroundActive && !foregroundUncertain) {
+                    keepsNodeAlive = true
+                }
             }
         }
         // START_STICKY: if the OS kills us under memory pressure,
@@ -253,8 +322,16 @@ class VeilDaemonService : Service() {
     }
 
     private fun stopOwnedResources() {
-        releaseWakeLock()
-        stopForegroundCompat()
+        val wasKeepingNode = keepsNodeAlive
+        keepsNodeAlive = false
+        try {
+            releaseWakeLock()
+            stopForegroundCompat()
+        } finally {
+            if (wasKeepingNode && !Companion.keepsNodeAlive()) {
+                nodeStopListeners.toList().forEach { it() }
+            }
+        }
     }
 
     private fun acquireWakeLock() {

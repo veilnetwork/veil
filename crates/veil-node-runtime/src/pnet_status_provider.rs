@@ -192,6 +192,7 @@ mod tests {
                 flags: 0,
                 extra_flags: 0,
                 extra_flags2: 0,
+                extra_flags3: 0,
                 discovery_mode: 0,
             },
             remote_attach: AttachPayload {

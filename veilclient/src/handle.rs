@@ -899,10 +899,54 @@ impl AppSender {
         data: &[u8],
         deadline: tokio::time::Instant,
     ) -> Result<(), ClientError> {
+        self.send_bounded_reliable_impl(
+            dst_node_id,
+            dst_app_id,
+            dst_endpoint_id,
+            data,
+            deadline,
+            false,
+        )
+        .await
+    }
+
+    /// Try an independent reliable relay for an application retry.
+    pub async fn send_retry_via_relay(
+        &self,
+        dst_node_id: [u8; 32],
+        dst_app_id: [u8; 32],
+        dst_endpoint_id: u32,
+        data: &[u8],
+        deadline: tokio::time::Instant,
+    ) -> Result<(), ClientError> {
+        self.send_bounded_reliable_impl(
+            dst_node_id,
+            dst_app_id,
+            dst_endpoint_id,
+            data,
+            deadline,
+            true,
+        )
+        .await
+    }
+
+    async fn send_bounded_reliable_impl(
+        &self,
+        dst_node_id: [u8; 32],
+        dst_app_id: [u8; 32],
+        dst_endpoint_id: u32,
+        data: &[u8],
+        deadline: tokio::time::Instant,
+        retry_via_relay: bool,
+    ) -> Result<(), ClientError> {
         if data.len() > veil_proto::ipc::LOCAL_BOUNDED_RELIABLE_MAX_BYTES {
             return Err(ClientError::Protocol(
                 "bounded reliable payload too large".into(),
             ));
+        }
+        let mut flags = veil_proto::ipc::IPC_SEND_FLAG_LOCAL_BOUNDED_RELIABLE;
+        if retry_via_relay {
+            flags |= veil_proto::ipc::IPC_SEND_FLAG_LOCAL_RETRY_VIA_RELAY;
         }
         let submitted = self
             .writer
@@ -912,7 +956,7 @@ impl AppSender {
                 &self.app_id,
                 &dst_app_id,
                 dst_endpoint_id,
-                veil_proto::ipc::IPC_SEND_FLAG_LOCAL_BOUNDED_RELIABLE,
+                flags,
                 data,
                 deadline,
                 None,

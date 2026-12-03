@@ -30,6 +30,7 @@
 #include <cstring>
 #include <deque>
 #include <functional>
+#include <limits>
 #include <map>
 #include <memory>
 #include <mutex>
@@ -1123,6 +1124,7 @@ struct WebrtcState {
   std::shared_ptr<std::atomic<int>> audio_route_restarts = std::make_shared<std::atomic<int>>(0);
   std::shared_ptr<std::atomic<int>> audio_route_ceiling = std::make_shared<std::atomic<int>>(0);
   std::shared_ptr<std::atomic<int>> video_route_restarts = std::make_shared<std::atomic<int>>(0);
+  int fixed_audio_transport_budget_bps = 0;  // Worker queue only.
 #endif
   std::unique_ptr<veil_media::VeilTransportShim> shim;
   webrtc::AudioSendStream* send_stream = nullptr;             // owned by Call
@@ -1321,9 +1323,11 @@ bool reconfigure_group_audio(GroupWebrtcState* ws,
 // leaving enough room for ordinary relay jitter. This is receiver-local and
 // therefore also protects calls from older peers that send no playout-delay
 // RTP extension.
+enum class MediaTransportKind { UnicastAudio, GroupAudio, Video };
+
 class LowLatencyFieldTrials final : public webrtc::FieldTrialsView {
  public:
-  explicit LowLatencyFieldTrials(bool video = false) : video_(video) {}
+  explicit LowLatencyFieldTrials(MediaTransportKind kind) : kind_(kind) {}
   std::string Lookup(absl::string_view key) const override {
     // Start each estimator at its selected budget, including after handover.
     // The default 3x/6x bursts can queue audio's own padded probes on a newly
@@ -1332,6 +1336,14 @@ class LowLatencyFieldTrials final : public webrtc::FieldTrialsView {
     // This is local production control, not relay-visible prioritization.
     if (key == "WebRTC-Bwe-InitialProbing")
       return "p1:1,p2:0";
+    // At its allowed ceiling, unicast audio cannot use a larger estimate.
+    // Skip probes within rounding distance of that ceiling. Use the same
+    // allocation multiplier as WebRTC's probe cap so probes can still help
+    // a limited stream recover its path estimate.
+    if (kind_ == MediaTransportKind::UnicastAudio &&
+        key == "WebRTC-Bwe-ProbingConfiguration") {
+      return "skip_if_est_larger_than_fraction_of_max:0.999,skip_probe_max_allocated_scale:2";
+    }
     // Reordering history advances only on received packets. With Opus DTX,
     // the default 0.9993 factor can preserve a short radio burst throughout
     // a long silent interval and delay the next spoken syllable. Ordered
@@ -1363,12 +1375,17 @@ class LowLatencyFieldTrials final : public webrtc::FieldTrialsView {
     // budgets still set their own minima; allow the endpoint policy to go
     // down to 1 kbit/s without altering audio or any transport/relay metadata.
     if (key == "WebRTC-Video-MinVideoBitrate") return "Enabled,br:1kbps";
-    if (video_ && key == "WebRTC-VideoRateControl")
+    if (kind_ == MediaTransportKind::Video &&
+        key == "WebRTC-Video-BalancedDegradationSettings") {
+      return "pixels:76800|172800|307200,fps:7|10|18,fps_diff:-100|1|1";
+    }
+    if (kind_ == MediaTransportKind::Video && key == "WebRTC-VideoRateControl")
       return veil_media::vp8_rate_control_trial();
     // Small frames still need at least one RTP packet each. A payload/MTU
     // ratio alone undercounts framing as capture cadence increases. Let the
     // video allocator charge at least the observed encoder frame rate.
-    if (video_ && key == "WebRTC-Video-UseFrameRateForOverhead") return "Enabled";
+    if (kind_ == MediaTransportKind::Video &&
+        key == "WebRTC-Video-UseFrameRateForOverhead") return "Enabled";
     // libwebrtc's send-side feedback profile paces at only 1.1x and permits a
     // two-second queue by default. That is appropriate for a UDP transport
     // whose congestion controller receives TWCC, but our authenticated veil
@@ -1396,21 +1413,21 @@ class LowLatencyFieldTrials final : public webrtc::FieldTrialsView {
   }
 
   std::unique_ptr<webrtc::FieldTrialsView> CreateCopy() const override {
-    return std::make_unique<LowLatencyFieldTrials>(video_);
+    return std::make_unique<LowLatencyFieldTrials>(kind_);
   }
 
  private:
-  const bool video_;
+  const MediaTransportKind kind_;
 };
 
-webrtc::Environment create_low_latency_environment(bool video = false) {
+webrtc::Environment create_low_latency_environment(MediaTransportKind kind) {
   // The trimmed libwebrtc archive does not contain the concrete FieldTrials
   // parser implementation. Supplying the tiny immutable view directly keeps
   // all Environment defaults (clock/task queues/event log) and avoids leaving
   // an unresolved constructor for permissive Apple dynamic linking to turn
   // into a null call at engine creation.
   return webrtc::CreateEnvironment(
-      std::make_unique<LowLatencyFieldTrials>(video));
+      std::make_unique<LowLatencyFieldTrials>(kind));
 }
 
 void ensure_group_video_codecs(GroupWebrtcState* ws) {
@@ -1510,6 +1527,22 @@ webrtc::NetworkRoute opaque_route(uint64_t generation, int overhead) {
   route.packet_overhead = overhead;
   return route;
 }
+void apply_audio_route(WebrtcState* ws, uint64_t generation, int overhead) {
+  webrtc::BitrateConstraints limits;
+  limits.start_bitrate_bps = -1;  // Preserve the path's current estimate.
+  limits.max_bitrate_bps = veil_media::framing_audio_transport_ceiling_bps(overhead);
+#if defined(VEIL_MEDIA_TEST_HOOKS)
+  if (ws->fixed_audio_transport_budget_bps > 0) {
+    limits.max_bitrate_bps = ws->fixed_audio_transport_budget_bps;
+  }
+#endif
+  // Client preferences can only tighten CallConfig's original maximum. Update
+  // that base constraint so a larger measured overhead can actually raise it.
+  ws->call->GetTransportControllerSend()->SetSdpBitrateParameters(limits);
+  ws->call->GetTransportControllerSend()->OnNetworkRouteChanged(
+      "opaque", opaque_route(generation, overhead));
+  ws->audio_route_applied.store(generation);
+}
 // Caller is the relevant Call's worker queue. Initial registration uses zero;
 // subsequent genuine channel commits reset that Call's path estimates, without
 // replacing streams, RTP sequence spaces, the ADM or the receive jitter buffer.
@@ -1517,16 +1550,7 @@ void apply_audio_route(VeilMediaEngine* engine, bool force = false) {
   auto* ws = engine->ws.get();
   const auto generation = ws->route_generation.load();
   if (!force && ws->audio_route_applied.load() == generation) return;
-  webrtc::BitrateConstraints limits;
-  limits.start_bitrate_bps = -1;  // Preserve the path's current estimate.
-  limits.max_bitrate_bps = veil_media::framing_audio_transport_ceiling_bps(
-      engine->audio_packet_overhead.load());
-  // Client preferences can only tighten CallConfig's original maximum. Update
-  // that base constraint so a larger measured overhead can actually raise it.
-  ws->call->GetTransportControllerSend()->SetSdpBitrateParameters(limits);
-  ws->call->GetTransportControllerSend()->OnNetworkRouteChanged(
-      "opaque", opaque_route(generation, engine->audio_packet_overhead.load()));
-  ws->audio_route_applied.store(generation);
+  apply_audio_route(ws, generation, engine->audio_packet_overhead.load());
 }
 void apply_video_route(WebrtcState* ws, bool force = false) {
   const auto generation = ws->route_generation.load();
@@ -1885,7 +1909,7 @@ VeilMediaEngine* veil_media_engine_create(uint64_t veil_chan,
   std::memcpy(engine->peer, peer_id, 32);
 
 #if defined(VEIL_MEDIA_HAVE_WEBRTC)
-  webrtc::Environment env = create_low_latency_environment();
+  webrtc::Environment env = create_low_latency_environment(MediaTransportKind::UnicastAudio);
   auto ws = std::make_unique<WebrtcState>(env);
   // THREADING: worker + network queues own the Call's threads. Post Call/stream
   // ops onto worker_tq for the device test; direct construction is fine to
@@ -1984,7 +2008,7 @@ VeilMediaEngine* veil_media_engine_create(uint64_t veil_chan,
         std::make_unique<veil_media::test::RouteObserverFactory>(ws->audio_route_restarts, ws->audio_route_ceiling);
 #endif
   ws->call = webrtc::Call::Create(std::move(call_cfg));
-  webrtc::CallConfig video_cfg(create_low_latency_environment(true),
+  webrtc::CallConfig video_cfg(create_low_latency_environment(MediaTransportKind::Video),
                               ws->video_worker_tq.get(),
                               ws->video_network_tq.get());
 #if defined(VEIL_MEDIA_CC_TRACE)
@@ -2122,7 +2146,7 @@ VeilGroupMediaEngine* veil_media_group_engine_create(
   auto engine = std::make_unique<VeilGroupMediaEngine>();
   std::memcpy(engine->local, local_id, 32);
 #if defined(VEIL_MEDIA_HAVE_WEBRTC)
-  webrtc::Environment env = create_low_latency_environment();
+  webrtc::Environment env = create_low_latency_environment(MediaTransportKind::GroupAudio);
   auto ws = std::make_unique<GroupWebrtcState>(env);
   ws->worker_tq = ws->env.task_queue_factory().CreateTaskQueue(
       "veil-group-audio-worker", webrtc::TaskQueueFactory::Priority::kHigh);
@@ -2168,7 +2192,7 @@ VeilGroupMediaEngine* veil_media_group_engine_create(
   }
   configure_call_audio_transport(call_cfg);
   ws->call = webrtc::Call::Create(std::move(call_cfg));
-  webrtc::CallConfig video_cfg(create_low_latency_environment(true),
+  webrtc::CallConfig video_cfg(create_low_latency_environment(MediaTransportKind::Video),
                               ws->video_worker_tq.get(),
                               ws->video_network_tq.get());
 #if defined(VEIL_MEDIA_CC_TRACE)
@@ -3054,6 +3078,7 @@ char* veil_media_group_engine_get_stats(VeilGroupMediaEngine* engine) {
   snapshot += ",\"video_audio_feedback_state\":" + std::to_string(frame_budget.audio_state) +
       ",\"video_audio_pixel_cuts\":" + std::to_string(frame_budget.audio_cuts) +
       ",\"video_audio_pixel_recoveries\":" + std::to_string(frame_budget.audio_recoveries) +
+      ",\"video_audio_rate_recoveries\":" + std::to_string(frame_budget.audio_rate_recoveries) +
       ",\"video_audio_growth_holds\":" + std::to_string(frame_budget.growth_holds);
   snapshot += ",\"video_tx_retransmitted_pkts\":" + std::to_string(video_retransmitted_packets) +
               ",\"video_tx_retransmitted_bytes\":" + std::to_string(video_retransmitted_bytes) +
@@ -3658,14 +3683,7 @@ int veil_media_engine_set_audio_packet_overhead(VeilMediaEngine* engine, int byt
     // The cancellation handshake fences this reference on timeout. A blocked
     // audio worker must not hold up host route control for the usual 10 s.
     const bool applied = veil_media::run_on_with_timeout(ws->worker_tq.get(), [&] {
-      const auto generation = ws->route_generation.load();
-      webrtc::BitrateConstraints limits;
-      limits.start_bitrate_bps = -1;
-      limits.max_bitrate_bps = veil_media::framing_audio_transport_ceiling_bps(bytes);
-      ws->call->GetTransportControllerSend()->SetSdpBitrateParameters(limits);
-      ws->call->GetTransportControllerSend()->OnNetworkRouteChanged(
-          "opaque", opaque_route(generation, bytes));
-      ws->audio_route_applied.store(generation);
+      apply_audio_route(ws, ws->route_generation.load(), bytes);
       engine->audio_packet_overhead.store(bytes);
     }, std::chrono::milliseconds(50));
     return applied ? VEIL_MEDIA_OK : VEIL_MEDIA_ERR_STATE;
@@ -4535,7 +4553,10 @@ int veil_media_engine_select_audio_output(VeilMediaEngine* engine,
   webrtc::AudioDeviceModule* adm = engine->ws->adm.get();
   bool ok = false;
   run_on_adm_thread([&] {
-    ok = veil_media::SelectAudioOutput(adm, id, g_chosen_playout, [&] {
+    const bool playout_requested =
+        engine->audio_running.load() && engine->playout_start_result >= 0;
+    ok = veil_media::SelectAudioOutput(adm, id, g_chosen_playout,
+                                      playout_requested, [&] {
 #if defined(_WIN32)
       auto rc = adm->SetPlayoutDevice(webrtc::AudioDeviceModule::kDefaultDevice);
       if (rc != 0) {
@@ -4601,6 +4622,7 @@ char* veil_media_engine_get_stats(VeilMediaEngine* engine) {
     uint32_t audio_jb_target_ms = 0;
     int video_delay_ms = 0;
     int video_encoder_target_bps = 0;
+    std::string video_encoder_stats;
     int64_t video_tx_key_frames = -1;
     int video_jb_ms = 0;
     // Sender-side standing queue: RTCP bypasses the pacer, so a video RTP
@@ -4740,6 +4762,22 @@ char* veil_media_engine_get_stats(VeilMediaEngine* engine) {
           if (ws->video_send_stream) {
             const auto video = ws->video_send_stream->GetStats();
             video_encoder_target_bps = video.target_media_bitrate_bps;
+            video_encoder_stats =
+                ",\"video_encoder_input_frames\":" + std::to_string(video.frames) +
+                ",\"video_encoder_output_frames\":" + std::to_string(video.frames_encoded) +
+                ",\"video_encoder_drop_queue\":" + std::to_string(video.frames_dropped_by_encoder_queue) +
+                ",\"video_encoder_drop_rate\":" + std::to_string(video.frames_dropped_by_rate_limiter) +
+                ",\"video_encoder_drop_congestion\":" + std::to_string(video.frames_dropped_by_congestion_window) +
+                ",\"video_encoder_drop_codec\":" + std::to_string(video.frames_dropped_by_encoder) +
+                ",\"video_encoder_avg_ms\":" + std::to_string(video.avg_encode_time_ms) +
+                ",\"video_encoder_cpu_fps_limit\":" + std::to_string(video.cpu_limited_framerate) +
+                ",\"video_encoder_bw_fps_limit\":" + std::to_string(video.bw_limited_framerate) +
+                ",\"video_encoder_limit_reason\":" + std::to_string(static_cast<int>(video.quality_limitation_reason));
+            if (ws->video_source) {
+              const int fps = ws->video_source->wants().max_framerate_fps;
+              video_encoder_stats += ",\"video_source_sink_fps\":" +
+                  std::to_string(fps == std::numeric_limits<int>::max() ? 0 : fps);
+            }
             video_tx_key_frames = 0;
             for (const auto& entry : video.substreams)
               video_tx_key_frames += entry.second.frame_counts.key_frames;
@@ -4956,6 +4994,7 @@ char* veil_media_engine_get_stats(VeilMediaEngine* engine) {
         snapshot += ",\"video_cc_stats_at_us\":" +
             std::to_string(video_cc_stats_at_us);
 #endif
+      if (video_sampled) snapshot += video_encoder_stats;
       const auto frame_budget = ws->video_frame_budget->snapshot();
       snapshot += ",\"video_frame_budget_bytes\":" + std::to_string(frame_budget.bytes) +
                   ",\"video_frame_pixel_cap\":" + std::to_string(frame_budget.max_pixels) +
@@ -4965,6 +5004,7 @@ char* veil_media_engine_get_stats(VeilMediaEngine* engine) {
   snapshot += ",\"video_audio_feedback_state\":" + std::to_string(frame_budget.audio_state) +
       ",\"video_audio_pixel_cuts\":" + std::to_string(frame_budget.audio_cuts) +
       ",\"video_audio_pixel_recoveries\":" + std::to_string(frame_budget.audio_recoveries) +
+      ",\"video_audio_rate_recoveries\":" + std::to_string(frame_budget.audio_rate_recoveries) +
       ",\"video_audio_growth_holds\":" + std::to_string(frame_budget.growth_holds);
       snapshot += ",\"audio_latency_recovery_count\":" +
           std::to_string(ws->recovery_stats->count.load(std::memory_order_acquire));

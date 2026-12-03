@@ -30,6 +30,7 @@ use tokio::io::AsyncWriteExt;
 
 use crate::error::{NodeError, Result};
 use crate::state::NodeState;
+use crate::types::synthetic_peer_id::{APP_ADDED_BASE, HTTPS_SEEDS_BASE};
 use crate::types::{
     LinkId, ListenerHandle, PeerConfigEntry, PeerId, PeerSource, SessionInfo, SessionSource,
     SessionState,
@@ -1070,6 +1071,12 @@ pub async fn register_connection_session(
                 if let Some(metrics) = &runtime.metrics {
                     metrics.inc_outbound_connect_failures();
                 }
+                if remote_identity.node_id == runtime.identity.local_identity.node_id
+                    && (APP_ADDED_BASE..HTTPS_SEEDS_BASE).contains(&expected_peer.peer_id.get())
+                {
+                    let _ = stream.shutdown().await;
+                    return Err(NodeError::ContactEndpointIsLocal);
+                }
                 // A DISCOVERED record whose address now answers as a different
                 // node is a fossil: that identity is not there any more, and no
                 // number of retries will bring it back. It stays in the map
@@ -1272,6 +1279,19 @@ pub async fn register_connection_session(
         });
     }
 
+    // The receiving leaf chooses which unsolicited updates it wants. A
+    // desktop leaf can generate the same gossip as a core, so honor this
+    // preference on both without changing how either node answers a query.
+    let peer_requests_reduced_gossip = pending_peer_state.entry.remote_role == RemoteRole::Leaf
+        && remote_identity.remote_caps_stated
+        && pending_peer_state
+            .entry
+            .remote_capabilities
+            .requests_reduced_route_gossip();
+    let local_mobile_leaf = cfg!(any(target_os = "android", target_os = "ios"))
+        && runtime.dispatcher.role == NodeRole::Leaf
+        && !runtime.dispatcher.dht_service;
+
     let (reserved_outbox_rx, referral_session) = {
         // Hard-reject only when even the referral headroom above the data cap
         // is full; otherwise accept (a session at/above max_concurrent is a
@@ -1378,6 +1398,20 @@ pub async fn register_connection_session(
                     link_id,
                 )));
             }
+            // Independent discovery sources may have dialled before any of
+            // them registered. Check the target under the same lock that
+            // publishes the next sender. Learned fallback reconnects keep
+            // this target, while explicit connections do not set one.
+            if runtime.discovery_peer_target.is_some_and(|count| {
+                super::discovery::mobile_fallback_target_met(
+                    &reg,
+                    &runtime.anonymity.recipient_registrations.borrow(),
+                    count,
+                    *runtime.mobile.discovery_economy.borrow(),
+                )
+            }) {
+                return Err(NodeError::DiscoveryPeerTargetMet);
+            }
             // A one-sided mobile Leaf is normally absent from a Core's dial
             // rows. Its old half-open link used to reject even an authenticated
             // resume until the reaper noticed it. The verified ticket may
@@ -1405,13 +1439,26 @@ pub async fn register_connection_session(
                 session_owner,
             );
             if rx.is_some() {
+                let entry = &pending_peer_state.entry;
                 reg.set_direct_app_chunks_owned(
                     &remote_nid,
-                    &remote_identity.session_keys.session_id,
-                    pending_peer_state
-                        .entry
-                        .remote_capabilities
-                        .supports_direct_app_chunks(),
+                    &session_owner,
+                    entry.remote_capabilities.supports_direct_app_chunks(),
+                );
+                reg.set_route_gossip_owned(
+                    &remote_nid,
+                    &session_owner,
+                    peer_requests_reduced_gossip,
+                    remote_identity.remote_caps_stated
+                        && entry.remote_capabilities.supports_reduced_route_gossip(),
+                );
+                reg.set_compact_circuit_keepalive_owned(
+                    &remote_nid,
+                    &session_owner,
+                    remote_identity.remote_caps_stated
+                        && entry
+                            .remote_capabilities
+                            .supports_compact_circuit_keepalive(),
                 );
                 if runtime.dispatcher.app_registry.peer_revocations_enabled()
                     && pending_peer_state
@@ -1756,6 +1803,11 @@ pub async fn register_connection_session(
                                 handle,
                                 runtime.handoff.parallel.clone(),
                             );
+                            let offer = if local_mobile_leaf || peer_requests_reduced_gossip {
+                                offer.with_idle_pool()
+                            } else {
+                                offer
+                            };
                             let offer = if remote_identity.supports_reliable_parallel {
                                 offer.with_reliable()
                             } else {

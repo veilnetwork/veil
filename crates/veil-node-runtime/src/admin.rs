@@ -323,6 +323,11 @@ pub enum AdminCommand {
     SetMobileBackgroundMode {
         enabled: bool,
     },
+    /// Whether three current reduced-feed relays suffice for optional mobile
+    /// discovery at the default target.
+    SetMobileDiscoveryEconomy {
+        enabled: bool,
+    },
     // ── Update mechanism status ───────────────────────────────
     /// Snapshot of the update mechanism state. GUI tray icons /
     /// admin dashboards call this to render "configured / not
@@ -2957,6 +2962,13 @@ async fn execute_admin_command(
             rt.set_mobile_background_mode(enabled);
             Ok(AdminResult::Ack {
                 message: format!("mobile_background_mode = {enabled}"),
+            })
+        }
+
+        AdminCommand::SetMobileDiscoveryEconomy { enabled } => {
+            runtime.lock().await.set_mobile_discovery_economy(enabled);
+            Ok(AdminResult::Ack {
+                message: format!("mobile_discovery_economy = {enabled}"),
             })
         }
 

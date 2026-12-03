@@ -8,6 +8,90 @@ use veil_anonymity::rendezvous::{
 use veil_proto::{identity_document::IdentityDocument, routing::RecursiveQueryPayload};
 
 #[tokio::test]
+async fn empty_live_lookup_defers_only_speculative_refreshes() {
+    check_empty_lookup_defers_only_speculative_refreshes(ResolveMode::Any).await;
+}
+
+#[tokio::test]
+async fn empty_background_lookup_defers_only_speculative_refreshes() {
+    check_empty_lookup_defers_only_speculative_refreshes(ResolveMode::RefreshAhead).await;
+}
+
+async fn check_empty_lookup_defers_only_speculative_refreshes(initial_mode: ResolveMode) {
+    let me = [0x11; 32];
+    let key = veil_crypto::generate_keypair(veil_types::SignatureAlgorithm::Ed25519);
+    let public = base64::engine::general_purpose::STANDARD
+        .decode(&key.public_key)
+        .unwrap();
+    let receiver = *blake3::hash(&public).as_bytes();
+    let dht = Arc::new(veil_dht::KademliaService::new(me));
+    let registry = Arc::new(RwLock::new(veil_session::SessionTxRegistry::new()));
+    let pending = Arc::new(Mutex::new(std::collections::HashMap::new()));
+    let cache = Arc::new(super::super::anonymity_state::RendezvousResolveCache::new());
+    let logger = Arc::new(veil_observability::NodeLogger::new_noop());
+    let authorization = crate::identity_document_floor::IdentityDocumentFloor::ephemeral();
+    let lookup = |mode| {
+        resolve_fresh_rendezvous_ads(
+            &dht,
+            &registry,
+            &pending,
+            me,
+            &cache,
+            &logger,
+            receiver,
+            Duration::from_secs(1),
+            mode,
+            &authorization,
+        )
+    };
+    let active = Duration::from_secs(300);
+    let margin = Duration::from_secs(6);
+    cache.note_send_use(receiver);
+    assert_eq!(cache.refresh_candidates(active, margin), vec![receiver]);
+    assert!(lookup(initial_mode).await.is_empty());
+    assert!(cache.refresh_candidates(active, margin).is_empty());
+
+    let now = veil_util::unix_secs_now_u64();
+    let relay = [0x52; 32];
+    dht.store_local(
+        rendezvous_ad_dht_key(&receiver),
+        sign_rendezvous_ad_v5(
+            receiver,
+            relay,
+            [0x31; 16],
+            [0x42; 32],
+            now,
+            now + 3600,
+            &[],
+            &[],
+            &[],
+            0,
+            &[],
+            &key.public_key,
+            &key.private_key,
+            veil_types::SignatureAlgorithm::Ed25519,
+        )
+        .unwrap(),
+    );
+    {
+        let guard = cache.lock_refresh(receiver).await;
+        let queued = lookup(ResolveMode::RefreshAhead);
+        tokio::pin!(queued);
+        assert!(futures::poll!(&mut queued).is_pending());
+        drop(guard);
+        assert!(
+            queued.await.is_empty(),
+            "a queued speculative refresh must check the cooldown after taking the lock"
+        );
+    }
+    let ads = lookup(ResolveMode::Any).await;
+    assert_eq!(ads.len(), 1, "live sends must resolve during the cooldown");
+    assert_eq!(ads[0].rendezvous_node_id, relay);
+    assert!(cache.refresh_candidates(active, margin).is_empty());
+    assert_eq!(cache.refresh_candidates(active, active), vec![receiver]);
+}
+
+#[tokio::test]
 async fn mailbox_only_stream_cache_rechecks_once_for_concurrent_waiters() {
     use std::sync::atomic::{AtomicUsize, Ordering};
     use veil_anonymity::rendezvous::{MAX_RENDEZVOUS_AD_SLOTS, rendezvous_ad_dht_key_at};

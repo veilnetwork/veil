@@ -42,6 +42,9 @@ pub struct MobileState {
     /// tick. Kept across reload (the operator-controlled multiplier
     /// snapshot lives elsewhere).
     pub mobile_background_mode: Arc<AtomicBool>,
+    /// Whether a complete set of reduced-feed relays satisfies optional
+    /// mobile discovery before it reaches the configured peer target.
+    pub(crate) discovery_economy: tokio::sync::watch::Sender<bool>,
 
     /// battery keepalive scale at low-battery tier.
     /// Snapshot from `cfg.session.battery_keepalive_scale_low` at
@@ -65,6 +68,7 @@ pub struct MobileState {
 impl MobileState {
     pub fn new(
         mobile_background_mode: Arc<AtomicBool>,
+        discovery_economy: tokio::sync::watch::Sender<bool>,
         battery_keepalive_scale_low: f32,
         battery_keepalive_scale_medium: f32,
         battery_threshold_low: u8,
@@ -72,6 +76,7 @@ impl MobileState {
     ) -> Self {
         Self {
             mobile_background_mode,
+            discovery_economy,
             battery_keepalive_scale_low,
             battery_keepalive_scale_medium,
             battery_threshold_low,
