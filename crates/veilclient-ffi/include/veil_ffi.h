@@ -1209,6 +1209,7 @@ int veil_send_bounded_reliable(VeilApp *app,
  * Submit an application retry, preferring an independent reliable relay
  * over an existing direct session. Uses the same limits as a bounded send.
  */
+
 int veil_send_retry_via_relay(VeilApp *app,
                               const uint8_t *dst_node_id,
                               const uint8_t *dst_app_id,
@@ -3457,10 +3458,12 @@ int veil_node_apply_config(const VeilNode *node,
 /**
  * Change the target for optional mobile discovery without restarting the node.
  * Returns 0 on success or -1 with an error freed by `veil_free_string`.
+ *
+ * # Safety
+ * `node` must be a live deferred node. `err_out`, when non-null, must be
+ * writable.
  */
-int veil_node_set_mobile_discovery_economy(const VeilNode *node,
-                                           bool enabled,
-                                           char **err_out);
+ int veil_node_set_mobile_discovery_economy(const VeilNode *node, bool enabled, char **err_out) ;
 #endif
 
 #if defined(VEIL_FFI_NODE_EMBEDDED)
