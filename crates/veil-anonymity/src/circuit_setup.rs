@@ -248,11 +248,10 @@ fn read_cid(buf: &[u8], at: usize) -> CircuitId {
 mod tests {
     use super::*;
     use crate::circuit_data::MIN_CIRCUIT_CELL_BYTES;
-    use rand_core::OsRng;
     use x25519_dalek::{PublicKey, StaticSecret};
 
     fn hop(i: u8, cid_in: u32, cid_out: u32) -> (StaticSecret, CircuitSetupHop) {
-        let sk = StaticSecret::random_from_rng(OsRng);
+        let sk = StaticSecret::random();
         let pk = PublicKey::from(&sk).to_bytes();
         let h = CircuitSetupHop {
             node_id: [i; NEXT_HOP_ID_LEN],
@@ -395,7 +394,7 @@ mod tests {
     #[test]
     fn a_setup_naming_an_illegal_cell_size_is_refused() {
         for bad in [0u16, 1, (MIN_CIRCUIT_CELL_BYTES - 1) as u16] {
-            let sk = StaticSecret::random_from_rng(OsRng);
+            let sk = StaticSecret::random();
             let pk = PublicKey::from(&sk).to_bytes();
             let mut layer = Vec::new();
             layer.push(MAX_CIRCUIT_TTL);

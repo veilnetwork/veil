@@ -263,7 +263,6 @@ mod tests {
     use super::*;
     use crate::network_cert::{canonical_cert_body, encode_cert_blob};
     use ed25519_dalek::{Signer, SigningKey};
-    use rand_core::OsRng;
     use veil_types::MEMBERSHIP_CERT_VERSION;
 
     fn make_signed_cert(
@@ -304,7 +303,7 @@ mod tests {
 
     #[test]
     fn valid_cert_admits_peer() {
-        let sk = SigningKey::generate(&mut OsRng);
+        let sk = veil_crypto::generate_ed25519_signing_key();
         let pk = sk.verifying_key().to_bytes().to_vec();
         let net = [0x11u8; 32];
         let peer = [0x22u8; 32];
@@ -317,7 +316,7 @@ mod tests {
 
     #[test]
     fn missing_cert_rejected_in_private_mode() {
-        let sk = SigningKey::generate(&mut OsRng);
+        let sk = veil_crypto::generate_ed25519_signing_key();
         let pk = sk.verifying_key().to_bytes().to_vec();
         let gate = make_gate([0x11u8; 32], pk);
         let err = gate
@@ -328,7 +327,7 @@ mod tests {
 
     #[test]
     fn cert_for_wrong_peer_rejected() {
-        let sk = SigningKey::generate(&mut OsRng);
+        let sk = veil_crypto::generate_ed25519_signing_key();
         let pk = sk.verifying_key().to_bytes().to_vec();
         let net = [0x11u8; 32];
         let cert_member = [0x22u8; 32];
@@ -344,7 +343,7 @@ mod tests {
 
     #[test]
     fn admin_flag_with_empty_allowlist_trusted() {
-        let sk = SigningKey::generate(&mut OsRng);
+        let sk = veil_crypto::generate_ed25519_signing_key();
         let pk = sk.verifying_key().to_bytes().to_vec();
         let net = [0x11u8; 32];
         let admin_node = [0xAAu8; 32];
@@ -355,7 +354,7 @@ mod tests {
 
     #[test]
     fn admin_flag_rejected_when_node_id_not_in_allowlist() {
-        let sk = SigningKey::generate(&mut OsRng);
+        let sk = veil_crypto::generate_ed25519_signing_key();
         let pk = sk.verifying_key().to_bytes().to_vec();
         let net = [0x11u8; 32];
         let admin_node = [0xAAu8; 32];
@@ -367,7 +366,7 @@ mod tests {
 
     #[test]
     fn non_admin_cert_never_treated_as_admin() {
-        let sk = SigningKey::generate(&mut OsRng);
+        let sk = veil_crypto::generate_ed25519_signing_key();
         let pk = sk.verifying_key().to_bytes().to_vec();
         let net = [0x11u8; 32];
         let member = [0xCCu8; 32];
@@ -413,9 +412,9 @@ mod tests {
     #[test]
     fn auth_gate_accepts_valid_ban_record() {
         use veil_dht::NetworkAuthGate as _;
-        let owner_sk = SigningKey::generate(&mut OsRng);
+        let owner_sk = veil_crypto::generate_ed25519_signing_key();
         let owner_pk = owner_sk.verifying_key().to_bytes().to_vec();
-        let admin_sk = SigningKey::generate(&mut OsRng);
+        let admin_sk = veil_crypto::generate_ed25519_signing_key();
         let net = [0x11u8; 32];
         let banned = [0xBBu8; 32];
         let blob = build_ban_blob_for(&owner_sk, &admin_sk, net, banned);
@@ -427,9 +426,9 @@ mod tests {
     #[test]
     fn auth_gate_rejects_wrong_key() {
         use veil_dht::NetworkAuthGate as _;
-        let owner_sk = SigningKey::generate(&mut OsRng);
+        let owner_sk = veil_crypto::generate_ed25519_signing_key();
         let owner_pk = owner_sk.verifying_key().to_bytes().to_vec();
-        let admin_sk = SigningKey::generate(&mut OsRng);
+        let admin_sk = veil_crypto::generate_ed25519_signing_key();
         let net = [0x11u8; 32];
         let banned = [0xBBu8; 32];
         let blob = build_ban_blob_for(&owner_sk, &admin_sk, net, banned);
@@ -442,7 +441,7 @@ mod tests {
     #[test]
     fn auth_gate_rejects_malformed_blob() {
         use veil_dht::NetworkAuthGate as _;
-        let owner_sk = SigningKey::generate(&mut OsRng);
+        let owner_sk = veil_crypto::generate_ed25519_signing_key();
         let owner_pk = owner_sk.verifying_key().to_bytes().to_vec();
         let net = [0x11u8; 32];
         let gate = make_gate(net, owner_pk);
@@ -453,9 +452,9 @@ mod tests {
     #[test]
     fn auth_gate_rejects_when_admin_not_in_allowlist() {
         use veil_dht::NetworkAuthGate as _;
-        let owner_sk = SigningKey::generate(&mut OsRng);
+        let owner_sk = veil_crypto::generate_ed25519_signing_key();
         let owner_pk = owner_sk.verifying_key().to_bytes().to_vec();
-        let admin_sk = SigningKey::generate(&mut OsRng);
+        let admin_sk = veil_crypto::generate_ed25519_signing_key();
         let net = [0x11u8; 32];
         let banned = [0xBBu8; 32];
         let blob = build_ban_blob_for(&owner_sk, &admin_sk, net, banned);

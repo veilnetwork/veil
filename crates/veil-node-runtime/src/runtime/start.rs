@@ -1371,11 +1371,7 @@ impl NodeRuntime {
                 config.anonymity.advertised_bps,
                 anonymity_x25519_sk_for_dispatcher
                     .clone()
-                    .unwrap_or_else(|| {
-                        Arc::new(x25519_dalek::StaticSecret::random_from_rng(
-                            rand_core::OsRng,
-                        ))
-                    }),
+                    .unwrap_or_else(|| Arc::new(x25519_dalek::StaticSecret::random())),
                 config.anonymity.onion_service.then(|| {
                     config
                         .anonymity

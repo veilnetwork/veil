@@ -343,7 +343,6 @@ mod tests {
     use super::*;
     use crate::network_cert::{canonical_cert_body, encode_cert_blob};
     use ed25519_dalek::{Signer, SigningKey};
-    use rand_core::OsRng;
     use veil_types::MEMBERSHIP_CERT_VERSION;
 
     fn sign_admin_cert(
@@ -395,9 +394,9 @@ mod tests {
 
     #[test]
     fn valid_ban_verifies() {
-        let owner_sk = SigningKey::generate(&mut OsRng);
+        let owner_sk = veil_crypto::generate_ed25519_signing_key();
         let owner_pk = owner_sk.verifying_key().to_bytes().to_vec();
-        let admin_sk = SigningKey::generate(&mut OsRng);
+        let admin_sk = veil_crypto::generate_ed25519_signing_key();
         let net = [0x11u8; 32];
         let ban = make_ban(&owner_sk, &admin_sk, net, [0xBBu8; 32], "abuse");
         let cert =
@@ -407,9 +406,9 @@ mod tests {
 
     #[test]
     fn ban_for_wrong_network_rejected() {
-        let owner_sk = SigningKey::generate(&mut OsRng);
+        let owner_sk = veil_crypto::generate_ed25519_signing_key();
         let owner_pk = owner_sk.verifying_key().to_bytes().to_vec();
-        let admin_sk = SigningKey::generate(&mut OsRng);
+        let admin_sk = veil_crypto::generate_ed25519_signing_key();
         let net = [0x11u8; 32];
         let other_net = [0x99u8; 32];
         let ban = make_ban(&owner_sk, &admin_sk, net, [0xBBu8; 32], "abuse");
@@ -426,9 +425,9 @@ mod tests {
 
     #[test]
     fn tampered_banned_node_rejected() {
-        let owner_sk = SigningKey::generate(&mut OsRng);
+        let owner_sk = veil_crypto::generate_ed25519_signing_key();
         let owner_pk = owner_sk.verifying_key().to_bytes().to_vec();
-        let admin_sk = SigningKey::generate(&mut OsRng);
+        let admin_sk = veil_crypto::generate_ed25519_signing_key();
         let net = [0x11u8; 32];
         let mut ban = make_ban(&owner_sk, &admin_sk, net, [0xBBu8; 32], "abuse");
         ban.banned_node_id = [0xCCu8; 32]; // attacker swaps target
@@ -439,9 +438,9 @@ mod tests {
 
     #[test]
     fn non_admin_cert_rejected() {
-        let owner_sk = SigningKey::generate(&mut OsRng);
+        let owner_sk = veil_crypto::generate_ed25519_signing_key();
         let owner_pk = owner_sk.verifying_key().to_bytes().to_vec();
-        let admin_sk = SigningKey::generate(&mut OsRng);
+        let admin_sk = veil_crypto::generate_ed25519_signing_key();
         let net = [0x11u8; 32];
         let mut ban = make_ban(&owner_sk, &admin_sk, net, [0xBBu8; 32], "abuse");
         // Replace cert with a non-admin one (re-sign for cert sig
@@ -462,10 +461,10 @@ mod tests {
     #[test]
     fn wrong_admin_pubkey_rejected() {
         // Admin tries to present someone else's cert.
-        let owner_sk = SigningKey::generate(&mut OsRng);
+        let owner_sk = veil_crypto::generate_ed25519_signing_key();
         let owner_pk = owner_sk.verifying_key().to_bytes().to_vec();
-        let admin_a = SigningKey::generate(&mut OsRng);
-        let admin_b = SigningKey::generate(&mut OsRng);
+        let admin_a = veil_crypto::generate_ed25519_signing_key();
+        let admin_b = veil_crypto::generate_ed25519_signing_key();
         let net = [0x11u8; 32];
         let mut ban = make_ban(&owner_sk, &admin_a, net, [0xBBu8; 32], "abuse");
         // Swap pubkey to admin_b's; cert binding to admin_a remains.
@@ -477,8 +476,8 @@ mod tests {
 
     #[test]
     fn blob_round_trip() {
-        let owner_sk = SigningKey::generate(&mut OsRng);
-        let admin_sk = SigningKey::generate(&mut OsRng);
+        let owner_sk = veil_crypto::generate_ed25519_signing_key();
+        let admin_sk = veil_crypto::generate_ed25519_signing_key();
         let net = [0x11u8; 32];
         let banned = [0xCCu8; 32];
         let entry = make_ban(&owner_sk, &admin_sk, net, banned, "spam");
@@ -505,8 +504,8 @@ mod tests {
 
     #[test]
     fn blob_decode_rejects_truncated() {
-        let owner_sk = SigningKey::generate(&mut OsRng);
-        let admin_sk = SigningKey::generate(&mut OsRng);
+        let owner_sk = veil_crypto::generate_ed25519_signing_key();
+        let admin_sk = veil_crypto::generate_ed25519_signing_key();
         let entry = make_ban(&owner_sk, &admin_sk, [0x11u8; 32], [0xCCu8; 32], "x");
         let blob = encode_ban_blob(&entry);
         // truncate to just past the fixed prefix, dropping the signature
@@ -517,9 +516,9 @@ mod tests {
 
     #[test]
     fn blob_after_decode_verifies() {
-        let owner_sk = SigningKey::generate(&mut OsRng);
+        let owner_sk = veil_crypto::generate_ed25519_signing_key();
         let owner_pk = owner_sk.verifying_key().to_bytes().to_vec();
-        let admin_sk = SigningKey::generate(&mut OsRng);
+        let admin_sk = veil_crypto::generate_ed25519_signing_key();
         let net = [0x11u8; 32];
         let entry = make_ban(&owner_sk, &admin_sk, net, [0xCCu8; 32], "abuse");
         let blob = encode_ban_blob(&entry);

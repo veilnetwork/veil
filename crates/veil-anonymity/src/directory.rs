@@ -592,7 +592,7 @@ mod tests {
         let mut node_id = [0u8; NODE_ID_LEN];
         node_id.copy_from_slice(blake3::hash(&pk_bytes).as_bytes());
         // X25519 pubkey is independent — generate a fresh one.
-        let x25519_sk = x25519_dalek::StaticSecret::random_from_rng(rand_core::OsRng);
+        let x25519_sk = x25519_dalek::StaticSecret::random();
         let x25519_pk = x25519_dalek::PublicKey::from(&x25519_sk).to_bytes();
         (kp.public_key, kp.private_key, node_id, x25519_pk)
     }
@@ -778,7 +778,7 @@ mod tests {
             assert_eq!(cached_out, discovered, "the cache must not change output");
 
             // BUILD: pick (latency sort) + onion wrap for a 3-hop circuit.
-            let target_sk = x25519_dalek::StaticSecret::random_from_rng(rand_core::OsRng);
+            let target_sk = x25519_dalek::StaticSecret::random();
             let target_pk = x25519_dalek::PublicKey::from(&target_sk).to_bytes();
             let target_id = [0xEEu8; NODE_ID_LEN];
             let t = Instant::now();

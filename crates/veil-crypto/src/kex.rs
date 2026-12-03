@@ -5,7 +5,6 @@
 //! 32-byte public key into the wire payload and passing the 32-byte remote
 //! public key received from the peer.
 
-use rand_core::OsRng;
 use x25519_dalek::{EphemeralSecret, PublicKey, SharedSecret};
 use zeroize::Zeroizing;
 
@@ -36,7 +35,7 @@ pub enum KexError {
 
 /// Generate a fresh X25519 ephemeral keypair using the OS random source.
 pub fn generate_ephemeral() -> EphemeralKeypair {
-    let secret = EphemeralSecret::random_from_rng(OsRng);
+    let secret = EphemeralSecret::random();
     let public_key = PublicKey::from(&secret).to_bytes();
     EphemeralKeypair { secret, public_key }
 }

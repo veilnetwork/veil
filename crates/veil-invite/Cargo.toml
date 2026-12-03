@@ -9,7 +9,7 @@ license = "MIT OR Apache-2.0"
 blake3 = "1.5"
 ciborium = "0.2"
 data-encoding = "2"
-ed25519-dalek = { version = "2", features = ["rand_core"] }
+ed25519-dalek = "3"
 qrcode = { version = "0.14", default-features = false }
 serde = { version = "1", features = ["derive"] }
 thiserror = "2"

@@ -104,7 +104,7 @@ pub fn load_or_create(veil_dir: &Path) -> std::io::Result<x25519_dalek::StaticSe
         }
         Err(e) => return Err(e),
     }
-    let sk = x25519_dalek::StaticSecret::random_from_rng(rand_core::OsRng);
+    let sk = x25519_dalek::StaticSecret::random();
     match save_new(veil_dir, &sk) {
         Ok(()) => Ok(sk),
         Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
@@ -248,7 +248,7 @@ pub fn load_or_derive(
     //    the real identity arrived.
     if ephemeral_identity {
         return Ok((
-            x25519_dalek::StaticSecret::random_from_rng(rand_core::OsRng),
+            x25519_dalek::StaticSecret::random(),
             AnonymityKeySource::EphemeralStub,
         ));
     }
@@ -306,7 +306,7 @@ mod tests {
             let dir = dir.clone();
             std::thread::spawn(move || {
                 std::thread::sleep(std::time::Duration::from_millis(20));
-                let sk = x25519_dalek::StaticSecret::random_from_rng(rand_core::OsRng);
+                let sk = x25519_dalek::StaticSecret::random();
                 std::fs::write(key_path(&dir), sk.to_bytes()).unwrap();
                 sk.to_bytes()
             })
@@ -409,7 +409,7 @@ mod tests {
     #[test]
     fn t1_4_p0_save_then_load_round_trips() {
         let tmp = tempfile::tempdir().unwrap();
-        let sk = x25519_dalek::StaticSecret::random_from_rng(rand_core::OsRng);
+        let sk = x25519_dalek::StaticSecret::random();
         save(tmp.path(), &sk).unwrap();
         let loaded = load(tmp.path()).unwrap().unwrap();
         // StaticSecret has no PartialEq; compare via derived public keys
@@ -452,7 +452,7 @@ mod tests {
     fn t1_4_p0_save_writes_owner_only_mode() {
         use std::os::unix::fs::PermissionsExt;
         let tmp = tempfile::tempdir().unwrap();
-        let sk = x25519_dalek::StaticSecret::random_from_rng(rand_core::OsRng);
+        let sk = x25519_dalek::StaticSecret::random();
         save(tmp.path(), &sk).unwrap();
         let meta = std::fs::metadata(key_path(tmp.path())).unwrap();
         let mode = meta.permissions().mode() & 0o777;
@@ -467,7 +467,7 @@ mod tests {
     #[test]
     fn load_or_derive_prefers_existing_persisted_key() {
         let tmp = tempfile::tempdir().unwrap();
-        let existing = x25519_dalek::StaticSecret::random_from_rng(rand_core::OsRng);
+        let existing = x25519_dalek::StaticSecret::random();
         save(tmp.path(), &existing).unwrap();
         // Also drop an identity seed so the derive branch WOULD be eligible.
         let seed = veil_util::sensitive_bytes::SensitiveBytesN::<32>::from_bytes([0x11u8; 32]);

@@ -25,6 +25,7 @@ pub use pow::{
     search_nonce,
 };
 pub use signature::{
-    GeneratedKeyPair, ed25519_keypair_from_seed, generate_keypair, sign_message, verify_message,
+    GeneratedKeyPair, ed25519_keypair_from_seed, generate_ed25519_signing_key, generate_keypair,
+    sign_message, verify_message,
 };
 pub use types::{Base64Nonce, Base64PrivateKey, Base64PublicKey};

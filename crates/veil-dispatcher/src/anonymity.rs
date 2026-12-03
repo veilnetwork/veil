@@ -2097,12 +2097,11 @@ mod cell_trace_tests;
 #[cfg(test)]
 mod tests {
     use super::*;
-    use rand_core::OsRng;
     use veil_anonymity::{cell::pack, circuit::Hop, packet::build_anonymous_cell};
     use x25519_dalek::{PublicKey, StaticSecret};
 
     fn fresh_hop(id_byte: u8) -> (StaticSecret, Hop) {
-        let sk = StaticSecret::random_from_rng(OsRng);
+        let sk = StaticSecret::random();
         let pk = PublicKey::from(&sk).to_bytes();
         let mut node_id = [0u8; 32];
         node_id[0] = id_byte;
@@ -2191,7 +2190,7 @@ mod tests {
     fn epic482_7_dispatch_drops_silently_on_peel_aead_failure() {
         let mut dispatcher = crate::make_test_dispatcher(veil_cfg::NodeRole::Core);
         // Wire an SK so the handler doesn't take the no-SK fast path.
-        let local_sk = StaticSecret::random_from_rng(OsRng);
+        let local_sk = StaticSecret::random();
         dispatcher.anonymity_x25519_sk = Some(Arc::new(local_sk));
 
         // Build a cell intended for SOMEONE ELSE. Our local SK can't
@@ -2218,7 +2217,7 @@ mod tests {
         use veil_anonymity::rendezvous::final_hop_kind;
         use veil_proto::AppDeliverPayload;
         let mut dispatcher = crate::make_test_dispatcher(veil_cfg::NodeRole::Core);
-        let local_sk = StaticSecret::random_from_rng(OsRng);
+        let local_sk = StaticSecret::random();
         let local_pk = PublicKey::from(&local_sk).to_bytes();
         dispatcher.anonymity_x25519_sk = Some(Arc::new(local_sk));
 
@@ -2290,7 +2289,7 @@ mod tests {
     fn epic482_7_dispatch_drops_silently_on_malformed_app_deliver() {
         use veil_anonymity::rendezvous::final_hop_kind;
         let mut dispatcher = crate::make_test_dispatcher(veil_cfg::NodeRole::Core);
-        let local_sk = StaticSecret::random_from_rng(OsRng);
+        let local_sk = StaticSecret::random();
         let local_pk = PublicKey::from(&local_sk).to_bytes();
         dispatcher.anonymity_x25519_sk = Some(Arc::new(local_sk));
 
@@ -2323,7 +2322,7 @@ mod tests {
     async fn auth_deliver_final_hop_enqueues_to_verify_task() {
         use veil_anonymity::rendezvous::final_hop_kind;
         let mut dispatcher = crate::make_test_dispatcher(veil_cfg::NodeRole::Core);
-        let local_sk = StaticSecret::random_from_rng(OsRng);
+        let local_sk = StaticSecret::random();
         let local_pk = PublicKey::from(&local_sk).to_bytes();
         dispatcher.anonymity_x25519_sk = Some(Arc::new(local_sk));
 
@@ -2386,7 +2385,7 @@ mod tests {
     async fn auth_deliver_final_hop_drops_when_verify_task_unwired() {
         use veil_anonymity::rendezvous::final_hop_kind;
         let mut dispatcher = crate::make_test_dispatcher(veil_cfg::NodeRole::Core);
-        let local_sk = StaticSecret::random_from_rng(OsRng);
+        let local_sk = StaticSecret::random();
         let local_pk = PublicKey::from(&local_sk).to_bytes();
         dispatcher.anonymity_x25519_sk = Some(Arc::new(local_sk));
 
@@ -2505,7 +2504,7 @@ mod tests {
         };
 
         let mut dispatcher = crate::make_test_dispatcher(veil_cfg::NodeRole::Core);
-        let local_sk = StaticSecret::random_from_rng(OsRng);
+        let local_sk = StaticSecret::random();
         let local_pk = PublicKey::from(&local_sk).to_bytes();
         dispatcher.anonymity_x25519_sk = Some(Arc::new(local_sk));
         let (tx, mut rx) = tokio::sync::mpsc::channel(4);
@@ -2712,7 +2711,7 @@ mod tests {
             !d.abuse.service_budget.is_unmetered(),
             "an unmetered budget records nothing, so nothing below is tested"
         );
-        let sk = StaticSecret::random_from_rng(OsRng);
+        let sk = StaticSecret::random();
         let pk = PublicKey::from(&sk).to_bytes();
         d.anonymity_x25519_sk = Some(std::sync::Arc::new(sk));
         d.circuit_table = Some(std::sync::Arc::new(CircuitTable::new()));
@@ -2737,7 +2736,7 @@ mod tests {
                 },
                 CircuitSetupHop {
                     node_id: next_id,
-                    pubkey: PublicKey::from(&StaticSecret::random_from_rng(OsRng)).to_bytes(),
+                    pubkey: PublicKey::from(&StaticSecret::random()).to_bytes(),
                     circuit_id_in: 9,
                     circuit_id_out: 0,
                     circuit_key: [8u8; 32],
@@ -2844,7 +2843,7 @@ mod tests {
             !d.abuse.service_budget.is_unmetered(),
             "an unmetered budget cannot be spent, so nothing below is tested"
         );
-        let sk = StaticSecret::random_from_rng(OsRng);
+        let sk = StaticSecret::random();
         let pk = PublicKey::from(&sk).to_bytes();
         d.anonymity_x25519_sk = Some(std::sync::Arc::new(sk));
         d.circuit_table = Some(std::sync::Arc::new(CircuitTable::new()));
@@ -2863,7 +2862,7 @@ mod tests {
                     },
                     CircuitSetupHop {
                         node_id: [0xAB; 32],
-                        pubkey: PublicKey::from(&StaticSecret::random_from_rng(OsRng)).to_bytes(),
+                        pubkey: PublicKey::from(&StaticSecret::random()).to_bytes(),
                         circuit_id_in: 9,
                         circuit_id_out: 0,
                         circuit_key: [8u8; 32],
@@ -2949,7 +2948,7 @@ mod tests {
         use veil_anonymity::circuit_wire::CircuitTeardownPayload;
 
         let mut d = crate::make_test_dispatcher(veil_cfg::NodeRole::Core);
-        let sk = StaticSecret::random_from_rng(OsRng);
+        let sk = StaticSecret::random();
         let pk = PublicKey::from(&sk).to_bytes();
         d.anonymity_x25519_sk = Some(std::sync::Arc::new(sk));
         d.circuit_table = Some(std::sync::Arc::new(CircuitTable::new()));
@@ -3012,7 +3011,7 @@ mod tests {
         use veil_types::SignatureAlgorithm;
 
         let mut d = crate::make_test_dispatcher(veil_cfg::NodeRole::Core);
-        let sk = StaticSecret::random_from_rng(OsRng);
+        let sk = StaticSecret::random();
         let pk = PublicKey::from(&sk).to_bytes();
         d.anonymity_x25519_sk = Some(std::sync::Arc::new(sk));
         d.circuit_table = Some(std::sync::Arc::new(CircuitTable::new()));
@@ -3219,7 +3218,7 @@ mod tests {
         // a registration with an optionally-corrupted signature.
         let run = |corrupt_sig: bool| -> (bool, bool) {
             let mut d = crate::make_test_dispatcher(veil_cfg::NodeRole::Core);
-            let sk = StaticSecret::random_from_rng(OsRng);
+            let sk = StaticSecret::random();
             let pk = PublicKey::from(&sk).to_bytes();
             d.anonymity_x25519_sk = Some(std::sync::Arc::new(sk));
             d.circuit_table = Some(std::sync::Arc::new(CircuitTable::new()));
@@ -3312,7 +3311,7 @@ mod tests {
         use veil_proto::AppDeliverPayload;
 
         let mut d = crate::make_test_dispatcher(veil_cfg::NodeRole::Core);
-        let local_sk = StaticSecret::random_from_rng(OsRng);
+        let local_sk = StaticSecret::random();
         let local_pk = PublicKey::from(&local_sk).to_bytes();
         d.anonymity_x25519_sk = Some(std::sync::Arc::new(local_sk));
         d.circuit_origin = Some(std::sync::Arc::new(OriginCircuitTable::new()));
@@ -3621,7 +3620,7 @@ mod tests {
         use veil_types::SignatureAlgorithm;
 
         let mut d = crate::make_test_dispatcher(veil_cfg::NodeRole::Core);
-        let sk = StaticSecret::random_from_rng(OsRng);
+        let sk = StaticSecret::random();
         let pk = PublicKey::from(&sk).to_bytes();
         d.anonymity_x25519_sk = Some(std::sync::Arc::new(sk));
         d.circuit_table = Some(std::sync::Arc::new(CircuitTable::new()));
@@ -3858,7 +3857,7 @@ mod tests {
         use veil_types::SignatureAlgorithm;
 
         let mut d = crate::make_test_dispatcher(veil_cfg::NodeRole::Core);
-        let sk = StaticSecret::random_from_rng(OsRng);
+        let sk = StaticSecret::random();
         let pk = PublicKey::from(&sk).to_bytes();
         d.anonymity_x25519_sk = Some(std::sync::Arc::new(sk));
         // Bucket cap 1: the reply binding owns the whole bucket, so the later
@@ -4127,7 +4126,7 @@ mod tests {
             final_hop_kind,
         };
         let mut dispatcher = crate::make_test_dispatcher(veil_cfg::NodeRole::Core);
-        let local_sk = StaticSecret::random_from_rng(OsRng);
+        let local_sk = StaticSecret::random();
         let local_pk = PublicKey::from(&local_sk).to_bytes();
         dispatcher.anonymity_x25519_sk = Some(Arc::new(local_sk));
 
@@ -4224,7 +4223,7 @@ mod tests {
         use veil_anonymity::rendezvous::final_hop_kind;
         use veil_proto::AppDeliverPayload;
         let mut dispatcher = crate::make_test_dispatcher(veil_cfg::NodeRole::Core);
-        let local_sk = StaticSecret::random_from_rng(OsRng);
+        let local_sk = StaticSecret::random();
         let local_pk = PublicKey::from(&local_sk).to_bytes();
         dispatcher.anonymity_x25519_sk = Some(Arc::new(local_sk));
 

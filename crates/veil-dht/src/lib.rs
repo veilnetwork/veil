@@ -243,7 +243,6 @@ mod tests {
     #[test]
     fn handle_store_signed_isolates_origins_under_per_origin_cap() {
         use ed25519_dalek::{Signer as _, SigningKey};
-        use rand_core::OsRng;
         use veil_proto::discovery::StorePayload;
 
         let svc = KademliaService::with_config(
@@ -254,10 +253,10 @@ mod tests {
                 ..DhtRuntimeConfig::default()
             },
         );
-        let alice_sk = SigningKey::generate(&mut OsRng);
+        let alice_sk = veil_crypto::generate_ed25519_signing_key();
         let alice_pk: [u8; 32] = *alice_sk.verifying_key().as_bytes();
         let alice_key: [u8; 32] = *blake3::hash(&alice_pk).as_bytes();
-        let bob_sk = SigningKey::generate(&mut OsRng);
+        let bob_sk = veil_crypto::generate_ed25519_signing_key();
         let bob_pk: [u8; 32] = *bob_sk.verifying_key().as_bytes();
         let bob_key: [u8; 32] = *blake3::hash(&bob_pk).as_bytes();
 

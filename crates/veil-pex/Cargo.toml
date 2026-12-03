@@ -13,7 +13,7 @@ veil-util = { path = "../veil-util" }
 
 base64 = "0.22"
 blake3 = "1.5"
-ed25519-dalek = { version = "2", features = ["rand_core"] }
+ed25519-dalek = "3"
 rand_core = { version = "0.6", features = ["std"] }
 tokio = { version = "1.42", features = ["sync", "time", "rt", "macros"] }
 

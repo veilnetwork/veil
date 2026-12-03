@@ -3649,9 +3649,7 @@ mod tests {
     /// Build a signed StorePayload using an ephemeral Ed25519 keypair.
     /// The key is `BLAKE3(pubkey)` and the signature covers `key || value`.
     fn signed_store_payload(value: &[u8]) -> (StorePayload, ed25519_dalek::SigningKey) {
-        use ed25519_dalek::SigningKey;
-        use rand_core::OsRng;
-        let signing_key = SigningKey::generate(&mut OsRng);
+        let signing_key = veil_crypto::generate_ed25519_signing_key();
         let pk_bytes: [u8; 32] = signing_key.verifying_key().to_bytes();
         let key = *blake3::hash(&pk_bytes).as_bytes();
         let mut msg = Vec::with_capacity(32 + value.len());
@@ -3748,9 +3746,8 @@ mod tests {
 
     #[test]
     fn verify_store_ownership_fn_roundtrip() {
-        use ed25519_dalek::{Signer as _, SigningKey};
-        use rand_core::OsRng;
-        let sk = SigningKey::generate(&mut OsRng);
+        use ed25519_dalek::Signer as _;
+        let sk = veil_crypto::generate_ed25519_signing_key();
         let pk: [u8; 32] = sk.verifying_key().to_bytes();
         let key = *blake3::hash(&pk).as_bytes();
         let value = b"payload";
@@ -4030,9 +4027,7 @@ mod tests {
         ed25519_dalek::SigningKey,
         veil_proto::discovery::SignedTransportAnnouncement,
     ) {
-        use ed25519_dalek::SigningKey;
-        use rand_core::OsRng;
-        let sk = SigningKey::generate(&mut OsRng);
+        let sk = veil_crypto::generate_ed25519_signing_key();
         let now = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .unwrap()
@@ -4308,13 +4303,11 @@ mod tests {
     fn epic475_3b_restore_drops_expired_entries() {
         // Sign for `now - 1` so the announcement is already expired
         // by the time `restore_transport_announcements(now)` runs.
-        use ed25519_dalek::SigningKey;
-        use rand_core::OsRng;
         let now = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .unwrap()
             .as_secs();
-        let sk = SigningKey::generate(&mut OsRng);
+        let sk = veil_crypto::generate_ed25519_signing_key();
 
         // One valid + one expired.
         let valid = veil_proto::discovery::sign_transport_announcement(
@@ -4323,7 +4316,7 @@ mod tests {
             now + 600,
         );
         // Generate a separate key for the expired one so node_ids differ.
-        let sk_expired = SigningKey::generate(&mut OsRng);
+        let sk_expired = veil_crypto::generate_ed25519_signing_key();
         let expired = veil_proto::discovery::sign_transport_announcement(
             &sk_expired,
             "tcp://expired:9000".to_owned(),
@@ -4360,10 +4353,8 @@ mod tests {
     /// > ANNOUNCEMENT_VALIDITY_SECS / 2 of validity remaining.
     #[test]
     fn epic475_remint_fresh_announcement_skipped() {
-        use ed25519_dalek::SigningKey;
-        use rand_core::OsRng;
         let svc = make_test_kademlia_service([0u8; 32]);
-        let sk = Arc::new(SigningKey::generate(&mut OsRng));
+        let sk = Arc::new(veil_crypto::generate_ed25519_signing_key());
         svc.configure_local_announcement_source(Arc::clone(&sk), "tcp://node:9000".to_owned());
 
         let initial = svc.local_announcement().expect("source configures bundle");
@@ -4384,10 +4375,8 @@ mod tests {
     /// the new bundle has a fresh expiry and verifies.
     #[test]
     fn epic475_remint_half_expired_triggers_remint() {
-        use ed25519_dalek::SigningKey;
-        use rand_core::OsRng;
         let svc = make_test_kademlia_service([0u8; 32]);
-        let sk = Arc::new(SigningKey::generate(&mut OsRng));
+        let sk = Arc::new(veil_crypto::generate_ed25519_signing_key());
         svc.configure_local_announcement_source(Arc::clone(&sk), "tcp://node:9000".to_owned());
 
         let initial = svc.local_announcement().unwrap();
@@ -4426,10 +4415,8 @@ mod tests {
     /// again (the new bundle has full validity left).
     #[test]
     fn epic475_remint_idempotent_after_remint() {
-        use ed25519_dalek::SigningKey;
-        use rand_core::OsRng;
         let svc = make_test_kademlia_service([0u8; 32]);
-        let sk = Arc::new(SigningKey::generate(&mut OsRng));
+        let sk = Arc::new(veil_crypto::generate_ed25519_signing_key());
         svc.configure_local_announcement_source(Arc::clone(&sk), "tcp://node:9000".to_owned());
 
         let initial_expiry = svc.local_announcement().unwrap().expiry_unix;

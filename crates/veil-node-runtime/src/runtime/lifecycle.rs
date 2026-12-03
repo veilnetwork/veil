@@ -1555,9 +1555,7 @@ pub(crate) fn rederive_identity_bound_keys(
                      from — minted a random anonymity keypair rather than keeping the \
                      previous identity's",
                 );
-                Arc::new(x25519_dalek::StaticSecret::random_from_rng(
-                    rand_core::OsRng,
-                ))
+                Arc::new(x25519_dalek::StaticSecret::random())
             }
         }
     });

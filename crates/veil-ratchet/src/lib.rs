@@ -169,11 +169,8 @@ pub enum RatchetError {
 
 /// Source of randomness for key generation.
 ///
-/// Deliberately not `rand_core::RngCore`: the two halves of this crate sit on
-/// opposite sides of a `rand_core` major version (`x25519-dalek` is on 0.6,
-/// `ml-kem` is on 0.10), and everything here consumes raw bytes anyway. A
-/// one-method trait lets both halves share one source and lets the tests pin
-/// known-answer vectors against a deterministic one.
+/// The ratchet consumes random bytes for both key agreement algorithms.
+/// This interface also lets tests supply deterministic known-answer vectors.
 pub trait RatchetRng {
     /// Fill `dest` with cryptographically secure random bytes.
     fn fill_bytes(&mut self, dest: &mut [u8]);

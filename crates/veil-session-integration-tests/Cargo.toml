@@ -45,7 +45,7 @@ veil-anonymity = { path = "../veil-anonymity" }
 veil-app = { path = "../veil-app" }
 base64 = "0.22"
 blake3 = "1"
-ed25519-dalek = "2"
+ed25519-dalek = "3"
 tokio = { version = "1.42", features = ["full", "test-util"] }
 # Same PoW knob mirror as veilcore [dev-dependencies]: feature is forwarded
 # for test runs so that quality session tests inherit the 16-bit PoW

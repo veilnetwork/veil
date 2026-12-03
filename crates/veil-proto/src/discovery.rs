@@ -2553,9 +2553,7 @@ mod tests {
 
     #[test]
     fn epic475_resolve_transport_response_found_roundtrip() {
-        use ed25519_dalek::SigningKey;
-        use rand_core::OsRng;
-        let sk = SigningKey::generate(&mut OsRng);
+        let sk = veil_crypto::generate_ed25519_signing_key();
         let ann = sign_transport_announcement(&sk, "tcp://10.0.0.5:9001".to_owned(), 1_900_000_000);
         let r = ResolveTransportResponse {
             node_id: ann.node_id,
@@ -2581,9 +2579,7 @@ mod tests {
     /// verification at the same instant.
     #[test]
     fn epic475_4c_sign_verify_roundtrip() {
-        use ed25519_dalek::SigningKey;
-        use rand_core::OsRng;
-        let sk = SigningKey::generate(&mut OsRng);
+        let sk = veil_crypto::generate_ed25519_signing_key();
         let ann =
             sign_transport_announcement(&sk, "tcp://node.example:7000".to_owned(), 1_900_000_000);
         assert!(
@@ -2596,9 +2592,7 @@ mod tests {
     /// encode → decode → equality, verify signature still passes.
     #[test]
     fn epic475_4c_signed_announcement_wire_roundtrip() {
-        use ed25519_dalek::SigningKey;
-        use rand_core::OsRng;
-        let sk = SigningKey::generate(&mut OsRng);
+        let sk = veil_crypto::generate_ed25519_signing_key();
         let ann = sign_transport_announcement(&sk, "tcp://10.1.2.3:9000".to_owned(), 1_800_000_000);
         let encoded = ann.encode();
         let decoded = SignedTransportAnnouncement::decode(&encoded).unwrap();
@@ -2609,9 +2603,7 @@ mod tests {
     /// Tampered transport URI invalidates the signature.
     #[test]
     fn epic475_4c_tampered_transport_fails_verify() {
-        use ed25519_dalek::SigningKey;
-        use rand_core::OsRng;
-        let sk = SigningKey::generate(&mut OsRng);
+        let sk = veil_crypto::generate_ed25519_signing_key();
         let mut ann = sign_transport_announcement(&sk, "tcp://real:7000".to_owned(), 1_900_000_000);
         ann.transport = "tcp://attacker:7000".to_owned();
         assert!(
@@ -2624,9 +2616,7 @@ mod tests {
     /// can't resurrect an expired announcement by bumping the expiry).
     #[test]
     fn epic475_4c_tampered_expiry_fails_verify() {
-        use ed25519_dalek::SigningKey;
-        use rand_core::OsRng;
-        let sk = SigningKey::generate(&mut OsRng);
+        let sk = veil_crypto::generate_ed25519_signing_key();
         let mut ann = sign_transport_announcement(&sk, "tcp://node:7000".to_owned(), 1_700_000_001);
         ann.expiry_unix = 9_999_999_999; // far future, but signature was over original
         assert!(
@@ -2640,9 +2630,7 @@ mod tests {
     /// is rejected. This is what blocks "I'll claim to be Alice" attacks.
     #[test]
     fn epic475_4c_pubkey_node_id_mismatch_fails_verify() {
-        use ed25519_dalek::SigningKey;
-        use rand_core::OsRng;
-        let sk = SigningKey::generate(&mut OsRng);
+        let sk = veil_crypto::generate_ed25519_signing_key();
         let mut ann = sign_transport_announcement(&sk, "tcp://node:7000".to_owned(), 1_900_000_000);
         ann.node_id = [0xFFu8; 32]; // detach from pubkey
         assert!(
@@ -2654,9 +2642,7 @@ mod tests {
     /// Expired announcement is rejected (bounds replay window).
     #[test]
     fn epic475_4c_expired_announcement_rejected() {
-        use ed25519_dalek::SigningKey;
-        use rand_core::OsRng;
-        let sk = SigningKey::generate(&mut OsRng);
+        let sk = veil_crypto::generate_ed25519_signing_key();
         let ann = sign_transport_announcement(&sk, "tcp://node:7000".to_owned(), 1_500_000_000);
         assert!(
             !verify_transport_announcement(&ann, 1_700_000_000),
@@ -2671,10 +2657,8 @@ mod tests {
     /// verification.
     #[test]
     fn epic475_4c_cross_key_forgery_rejected() {
-        use ed25519_dalek::SigningKey;
-        use rand_core::OsRng;
-        let sk_a = SigningKey::generate(&mut OsRng);
-        let sk_b = SigningKey::generate(&mut OsRng);
+        let sk_a = veil_crypto::generate_ed25519_signing_key();
+        let sk_b = veil_crypto::generate_ed25519_signing_key();
         let mut ann =
             sign_transport_announcement(&sk_a, "tcp://node:7000".to_owned(), 1_900_000_000);
         ann.identity_pubkey = sk_b.verifying_key().to_bytes();

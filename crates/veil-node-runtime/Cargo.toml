@@ -76,7 +76,7 @@ base64 = "0.22"
 bip39 = { version = "2", default-features = false, features = ["std"] }
 blake3 = "1.5"
 chacha20poly1305 = "0.10"
-ed25519-dalek = { version = "2", features = ["rand_core"] }
+ed25519-dalek = "3"
 futures = "0.3"
 hickory-resolver = { version = "0.26", features = ["tokio", "system-config"] }
 hkdf = "0.12"
@@ -86,13 +86,7 @@ ml-kem = { version = "0.3.0-rc.1", features = ["getrandom"] }
 pqcrypto-falcon = { version = "0.4", default-features = false, features = ["std"] }
 pqcrypto-traits = "0.3"
 quinn = { version = "0.11", default-features = false, features = ["runtime-tokio", "rustls-aws-lc-rs"] }
-# `rand_core` 0.6 (not the high-level `rand`): all randomness here goes through
-# `rand_core::OsRng`. Pinned to 0.6 because `OsRng` is handed to the dalek-2
-# ecosystem — `x25519_dalek::StaticSecret::random_from_rng(OsRng)` and
-# `ed25519_dalek::SigningKey::generate(&mut OsRng)` — whose `RngCore`/`CryptoRng`
-# bounds are rand_core-0.6-based (curve25519-dalek 4.x). Bumping to rand_core 0.9
-# (where `OsRng` is `TryRngCore`) breaks those call sites and yields no dedup
-# (curve25519-dalek pins 0.6 regardless). Migrate when dalek moves to 0.9.
+# Random identifiers and nonces use the existing operating-system RNG.
 rand_core = { version = "0.6", features = ["getrandom"] }
 rcgen = "0.13"
 rpassword = "7"
@@ -110,7 +104,7 @@ tokio-socks = "0.5"
 tokio-tungstenite = "0.24"
 toml = "0.9"
 url = "2.5"
-x25519-dalek = { version = "2", features = ["static_secrets"] }
+x25519-dalek = { version = "3", features = ["getrandom", "static_secrets"] }
 zeroize = "1"
 
 [dev-dependencies]

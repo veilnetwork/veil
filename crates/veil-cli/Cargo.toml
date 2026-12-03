@@ -60,7 +60,7 @@ bip39 = { version = "2", default-features = false, features = ["std"] }
 blake3 = "1.5"
 clap = { version = "4.6.0", features = ["derive", "env"] }
 ctrlc = "3.4"
-ed25519-dalek = { version = "2.1", features = ["rand_core"] }
+ed25519-dalek = "3"
 futures = "0.3"
 libc = "0.2"
 log = "0.4"

@@ -503,8 +503,7 @@ mod tests {
     // ── Epic 489.10 slice 4.4: relay-side wake-HMAC mint ────────────────
 
     fn fixture_relay_x25519() -> (x25519_dalek::StaticSecret, [u8; 32]) {
-        use rand_core::OsRng;
-        let sk = x25519_dalek::StaticSecret::random_from_rng(OsRng);
+        let sk = x25519_dalek::StaticSecret::random();
         let pk = x25519_dalek::PublicKey::from(&sk).to_bytes();
         (sk, pk)
     }

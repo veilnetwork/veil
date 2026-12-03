@@ -416,7 +416,7 @@ mod tests {
     use x25519_dalek::{PublicKey, StaticSecret};
 
     fn hop() -> (StaticSecret, OriginHop) {
-        let sk = StaticSecret::random_from_rng(OsRng);
+        let sk = StaticSecret::random();
         let pk = PublicKey::from(&sk).to_bytes();
         let h = OriginHop {
             node_id: {

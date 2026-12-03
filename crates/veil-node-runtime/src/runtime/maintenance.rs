@@ -2003,7 +2003,7 @@ mod tests {
     #[test]
     fn epic482_4_publish_helper_is_noop_when_capability_disabled() {
         let identity = fresh_identity();
-        let sk = x25519_dalek::StaticSecret::random_from_rng(rand_core::OsRng);
+        let sk = x25519_dalek::StaticSecret::random();
         let dht = Arc::new(KademliaService::new(*identity.node_id.as_bytes()));
         let logger = Arc::new(NodeLogger::new_noop());
         let dht_keys_before = dht.stored_keys();
@@ -2034,7 +2034,7 @@ mod tests {
         use veil_anonymity::directory::{decode_entry, relay_directory_dht_key, verify_entry};
 
         let identity = fresh_identity();
-        let sk = x25519_dalek::StaticSecret::random_from_rng(rand_core::OsRng);
+        let sk = x25519_dalek::StaticSecret::random();
         let expected_pk = x25519_dalek::PublicKey::from(&sk).to_bytes();
         let dht = Arc::new(KademliaService::new(*identity.node_id.as_bytes()));
         let logger = Arc::new(NodeLogger::new_noop());
@@ -2077,7 +2077,7 @@ mod tests {
     #[test]
     fn epic482_5_publish_rendezvous_noop_when_empty() {
         let identity = fresh_identity();
-        let sk = x25519_dalek::StaticSecret::random_from_rng(rand_core::OsRng);
+        let sk = x25519_dalek::StaticSecret::random();
         let dht = Arc::new(KademliaService::new(*identity.node_id.as_bytes()));
         let logger = Arc::new(NodeLogger::new_noop());
         let entries = Arc::new(Mutex::new(Vec::new()));
@@ -2114,7 +2114,7 @@ mod tests {
         };
 
         let identity = fresh_identity();
-        let sk = x25519_dalek::StaticSecret::random_from_rng(rand_core::OsRng);
+        let sk = x25519_dalek::StaticSecret::random();
         let expected_pk = x25519_dalek::PublicKey::from(&sk).to_bytes();
         let dht = Arc::new(KademliaService::new(*identity.node_id.as_bytes()));
         let logger = Arc::new(NodeLogger::new_noop());
@@ -2170,7 +2170,7 @@ mod tests {
         use veil_mailbox::capability::MailboxCapabilityToken;
 
         let identity = fresh_identity();
-        let sk = x25519_dalek::StaticSecret::random_from_rng(rand_core::OsRng);
+        let sk = x25519_dalek::StaticSecret::random();
         let dht = Arc::new(KademliaService::new(*identity.node_id.as_bytes()));
         let logger = Arc::new(NodeLogger::new_noop());
 
@@ -2244,7 +2244,7 @@ mod tests {
         use veil_anonymity::rendezvous::{RendezvousPublisherEntry, rendezvous_ad_dht_key};
 
         let identity = fresh_identity();
-        let sk = x25519_dalek::StaticSecret::random_from_rng(rand_core::OsRng);
+        let sk = x25519_dalek::StaticSecret::random();
         let dht = Arc::new(KademliaService::new(*identity.node_id.as_bytes()));
         let logger = Arc::new(NodeLogger::new_noop());
 
@@ -2405,7 +2405,7 @@ mod tests {
         };
 
         let identity = fresh_identity();
-        let sk = x25519_dalek::StaticSecret::random_from_rng(rand_core::OsRng);
+        let sk = x25519_dalek::StaticSecret::random();
         let dht = Arc::new(KademliaService::new(*identity.node_id.as_bytes()));
         let logger = Arc::new(NodeLogger::new_noop());
         let old_relay = [0x11; 32];
@@ -2562,7 +2562,7 @@ mod tests {
         };
 
         let identity = fresh_identity();
-        let sk = x25519_dalek::StaticSecret::random_from_rng(rand_core::OsRng);
+        let sk = x25519_dalek::StaticSecret::random();
         let dht = Arc::new(KademliaService::new(*identity.node_id.as_bytes()));
         let logger = Arc::new(NodeLogger::new_noop());
 
@@ -2624,7 +2624,7 @@ mod tests {
         use veil_anonymity::directory::{decode_entry, relay_directory_dht_key};
 
         let identity = fresh_identity();
-        let sk = x25519_dalek::StaticSecret::random_from_rng(rand_core::OsRng);
+        let sk = x25519_dalek::StaticSecret::random();
         let dht = Arc::new(KademliaService::new(*identity.node_id.as_bytes()));
         let logger = Arc::new(NodeLogger::new_noop());
 

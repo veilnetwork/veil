@@ -23,10 +23,10 @@ chacha20poly1305 = "0.10"
 ctrlc = "3.4"
 # `hazmat` exposes ExpandedSecretKey + raw_sign for Ed25519 key BLINDING
 # (Tor-v3-style blinded descriptors — onion-registration #3).
-ed25519-dalek = { version = "2.1", features = ["rand_core", "hazmat"] }
+ed25519-dalek = { version = "3", features = ["digest", "hazmat"] }
 # Scalar + Edwards point arithmetic for the blinding factor (h·A). Must match
-# ed25519-dalek's internal curve25519-dalek version (4.x).
-curve25519-dalek = "4"
+# Share ed25519-dalek's curve implementation and require the fixed backend.
+curve25519-dalek = "5.1"
 hkdf = "0.12"
 hmac = "0.12"
 thiserror = "2.0"
@@ -35,7 +35,7 @@ pqcrypto-falcon = { version = "0.4", default-features = false, features = ["std"
 pqcrypto-traits = "0.3"
 rand_core = { version = "0.6", features = ["getrandom"] }
 sha2 = "0.10"
-x25519-dalek = { version = "2", features = ["static_secrets"] }
+x25519-dalek = { version = "3", features = ["getrandom", "static_secrets"] }
 zeroize = "1"
 
 [lints]

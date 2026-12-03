@@ -98,7 +98,7 @@ pub fn sign_blinded(identity_sk: &[u8; 32], period: u64, msg: &[u8]) -> Option<[
         scalar: a_prime,
         hash_prefix: prefix,
     };
-    Some(raw_sign::<Sha512>(&blinded, msg, &a_prime_vk).to_bytes())
+    Some(raw_sign::<ed25519_dalek::Sha512>(&blinded, msg, &a_prime_vk).to_bytes())
 }
 
 /// Verify a blinded signature against the BLINDED key derived from the service's
@@ -128,11 +128,31 @@ pub fn verify_under_blinded_pub(blinded_pub: &[u8; 32], msg: &[u8], sig: &[u8; 6
 #[cfg(test)]
 mod tests {
     use super::*;
-    use rand_core::OsRng;
+
+    #[test]
+    fn blinded_descriptor_signature_matches_the_previous_dalek_version() {
+        use base64::{Engine as _, engine::general_purpose::STANDARD};
+
+        let seed = [0x37; 32];
+        let period = 16_013;
+        let message = b"veil descriptor compatibility fixture";
+        let identity_key = ed25519_public_from_seed(&seed);
+        let blinded_key = blinded_public(&identity_key, period).unwrap();
+        let signature = sign_blinded(&seed, period, message).unwrap();
+        assert_eq!(
+            STANDARD.encode(blinded_key),
+            "ZUZS2FLMPWvQoYfAJ3L9tFFrQf461WJrEu2cFk4X+P0="
+        );
+        assert_eq!(
+            STANDARD.encode(signature),
+            "9ZiihwS4NuuzpuJ6+tF00JlqMc32EPTZBVxvHue12IVBS40grIAvMAXh7NfZEyp5wbrik8TkK82ZnS2N4OE7AA==",
+        );
+        assert!(verify_blinded(&identity_key, period, message, &signature));
+    }
 
     #[test]
     fn blinded_sign_verify_roundtrip() {
-        let sk = SigningKey::generate(&mut OsRng);
+        let sk = crate::generate_ed25519_signing_key();
         let identity_sk = sk.to_bytes();
         let identity_vk = sk.verifying_key().to_bytes();
         let period = 42u64;
@@ -148,13 +168,15 @@ mod tests {
         // Tampered message → fails.
         assert!(!verify_blinded(&identity_vk, period, b"other", &sig));
         // A different identity → fails.
-        let other_vk = SigningKey::generate(&mut OsRng).verifying_key().to_bytes();
+        let other_vk = crate::generate_ed25519_signing_key()
+            .verifying_key()
+            .to_bytes();
         assert!(!verify_blinded(&other_vk, period, msg, &sig));
     }
 
     #[test]
     fn blinded_public_rotates_per_period_and_hides_identity() {
-        let sk = SigningKey::generate(&mut OsRng);
+        let sk = crate::generate_ed25519_signing_key();
         let vk = sk.verifying_key().to_bytes();
         let b1 = blinded_public(&vk, 1).unwrap();
         assert_eq!(
@@ -185,13 +207,15 @@ mod tests {
             "y=0 small-order point must be rejected"
         );
         // A legitimate key still blinds fine.
-        let vk = SigningKey::generate(&mut OsRng).verifying_key().to_bytes();
+        let vk = crate::generate_ed25519_signing_key()
+            .verifying_key()
+            .to_bytes();
         assert!(blinded_public(&vk, 1).is_some());
     }
 
     #[test]
     fn ed25519_public_from_seed_matches_dalek() {
-        let sk = SigningKey::generate(&mut OsRng);
+        let sk = crate::generate_ed25519_signing_key();
         assert_eq!(
             ed25519_public_from_seed(&sk.to_bytes()),
             sk.verifying_key().to_bytes(),

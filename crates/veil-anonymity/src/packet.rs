@@ -180,11 +180,10 @@ pub fn peel_anonymous_cell(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use rand_core::OsRng;
     use x25519_dalek::{PublicKey as XPub, StaticSecret as XSec};
 
     fn fresh_hop(id_byte: u8) -> (XSec, Hop) {
-        let sk = XSec::random_from_rng(OsRng);
+        let sk = XSec::random();
         let pk = XPub::from(&sk).to_bytes();
         let mut node_id = [0u8; NEXT_HOP_ID_LEN];
         node_id[0] = id_byte;

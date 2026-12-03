@@ -15,7 +15,7 @@ veil-bloom = { path = "../veil-bloom" }
 # crate (~50 LoC); avoids a fat edge to veil-identity for what is
 # functionally a small standalone primitive.
 blake3 = "1.5"
-ed25519-dalek = { version = "2", features = ["std"] }
+ed25519-dalek = "3"
 pqcrypto-traits = "0.3"
 redb = "2"
 thiserror = "2.0"

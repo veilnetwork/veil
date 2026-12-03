@@ -99,7 +99,6 @@ use chacha20poly1305::{
     ChaCha20Poly1305, Key, Nonce,
     aead::{Aead, KeyInit, Payload},
 };
-use rand_core::OsRng;
 use x25519_dalek::{
     EphemeralSecret, PublicKey as X25519PublicKey, StaticSecret as X25519StaticSecret,
 };
@@ -171,7 +170,7 @@ pub fn wrap_for_hop_kind(
     layer_kind: u8,
 ) -> Vec<u8> {
     // Fresh ephemeral keypair for this layer.
-    let ephemeral_sk = EphemeralSecret::random_from_rng(OsRng);
+    let ephemeral_sk = EphemeralSecret::random();
     let ephemeral_pk = X25519PublicKey::from(&ephemeral_sk).to_bytes();
     let hop_pk = X25519PublicKey::from(*hop_pk_bytes);
     let shared = ephemeral_sk.diffie_hellman(&hop_pk);
@@ -327,7 +326,7 @@ mod tests {
     use super::*;
 
     fn fresh_hop() -> (X25519StaticSecret, [u8; 32]) {
-        let sk = X25519StaticSecret::random_from_rng(OsRng);
+        let sk = X25519StaticSecret::random();
         let pk = X25519PublicKey::from(&sk).to_bytes();
         (sk, pk)
     }

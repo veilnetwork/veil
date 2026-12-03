@@ -25,7 +25,7 @@ base64 = "0.22"
 bip39 = { version = "2", default-features = false, features = ["std"] }
 blake3 = "1.5"
 chacha20poly1305 = "0.10"
-ed25519-dalek = { version = "2.1", features = ["rand_core"] }
+ed25519-dalek = "3"
 ipnet = { version = "2.12", features = ["serde"] }
 log = "0.4"
 pqcrypto-falcon = { version = "0.4", default-features = false, features = ["std"] }
@@ -35,7 +35,7 @@ serde = { version = "1.0", features = ["derive"] }
 subtle = "2"
 thiserror = "2.0"
 tokio = { version = "1.42", features = ["sync", "rt", "macros", "time", "io-util", "net"] }
-x25519-dalek = { version = "2", features = ["static_secrets"] }
+x25519-dalek = { version = "3", features = ["getrandom", "static_secrets"] }
 zeroize = "1"
 
 [target.'cfg(unix)'.dependencies]

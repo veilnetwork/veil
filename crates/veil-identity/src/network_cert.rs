@@ -252,10 +252,9 @@ mod tests {
     use super::*;
     use base64::{Engine as _, engine::general_purpose::STANDARD};
     use ed25519_dalek::{Signer, SigningKey};
-    use rand_core::OsRng;
 
     fn ed25519_signer() -> (SigningKey, Vec<u8>) {
-        let sk = SigningKey::generate(&mut OsRng);
+        let sk = veil_crypto::generate_ed25519_signing_key();
         let pk = sk.verifying_key().to_bytes().to_vec();
         (sk, pk)
     }

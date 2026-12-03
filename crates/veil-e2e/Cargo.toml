@@ -20,7 +20,7 @@ ml-kem = { version = "0.3.0-rc.1", features = ["getrandom"] }
 rand_core = { version = "0.6", features = ["getrandom"] }
 sha2 = "0.10"
 thiserror = "2.0"
-x25519-dalek = { version = "2", features = ["static_secrets"] }
+x25519-dalek = { version = "3", features = ["getrandom", "static_secrets"] }
 zeroize = "1.8"
 
 [dev-dependencies]

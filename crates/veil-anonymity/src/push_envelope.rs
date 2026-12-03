@@ -125,7 +125,7 @@ pub fn seal_push_envelope(
     if token.len() > MAX_PUSH_TOKEN_LEN {
         return Err(PushEnvelopeError::TokenTooLarge { got: token.len() });
     }
-    let ephemeral_sk = EphemeralSecret::random_from_rng(OsRng);
+    let ephemeral_sk = EphemeralSecret::random();
     let ephemeral_pk = X25519PublicKey::from(&ephemeral_sk).to_bytes();
     let relay = X25519PublicKey::from(*relay_pk);
     let shared = ephemeral_sk.diffie_hellman(&relay);
@@ -244,7 +244,7 @@ mod tests {
     use super::*;
 
     fn fixture_relay_keypair() -> (X25519StaticSecret, [u8; 32]) {
-        let sk = X25519StaticSecret::random_from_rng(OsRng);
+        let sk = X25519StaticSecret::random();
         let pk = X25519PublicKey::from(&sk).to_bytes();
         (sk, pk)
     }
@@ -309,7 +309,7 @@ mod tests {
     #[test]
     fn t1_1_wrong_relay_sk_aead_failure() {
         let (_relay_sk, relay_pk) = fixture_relay_keypair();
-        let attacker_sk = X25519StaticSecret::random_from_rng(OsRng);
+        let attacker_sk = X25519StaticSecret::random();
         let envelope = seal_push_envelope(b"secret-fcm-token", &relay_pk).unwrap();
         let err = unseal_push_envelope(&envelope, &attacker_sk).unwrap_err();
         assert_eq!(err, PushEnvelopeError::Aead);

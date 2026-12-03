@@ -4003,9 +4003,6 @@ async fn bootstrap_find_node_contacts_added_to_dht() {
     use veil_dht::{iterative::PeerQuerier, network_querier::NetworkPeerQuerier, routing::Contact};
     use veil_session::outbox::SessionOutbox;
 
-    use ed25519_dalek::SigningKey;
-    use rand_core::OsRng;
-
     let outbox = SessionOutbox::new();
     let peer_node_id = [0xBBu8; 32];
     let local_node_id = [0xAAu8; 32];
@@ -4014,7 +4011,7 @@ async fn bootstrap_find_node_contacts_added_to_dht() {
     // announcement so the walker accepts the resolved transport.
     // Generate a fresh ed25519 key for the discovered peer; node_id
     // is derived as BLAKE3(pubkey).
-    let discovered_sk = SigningKey::generate(&mut OsRng);
+    let discovered_sk = veil_crypto::generate_ed25519_signing_key();
     let now = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .unwrap()

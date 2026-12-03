@@ -809,7 +809,7 @@ mod tests {
         let dht = Arc::new(veil_dht::KademliaService::new(
             *device_identity.node_id.as_bytes(),
         ));
-        let x25519_sk = x25519_dalek::StaticSecret::random_from_rng(rand_core::OsRng);
+        let x25519_sk = x25519_dalek::StaticSecret::random();
         let logger = Arc::new(NodeLogger::new_noop());
         let entries = Arc::new(Mutex::new(vec![RendezvousPublisherEntry {
             rendezvous_node_id: [0xCC; 32],
@@ -1042,7 +1042,7 @@ mod tests {
             }]
         };
         let logger = Arc::new(NodeLogger::new_noop());
-        let x25519 = x25519_dalek::StaticSecret::random_from_rng(rand_core::OsRng);
+        let x25519 = x25519_dalek::StaticSecret::random();
         let publish_for = |who: &crate::local_identity::HandshakeIdentity,
                            relay: u8,
                            window: u64,

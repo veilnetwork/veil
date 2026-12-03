@@ -1454,7 +1454,7 @@ pub fn encrypt_introduce(
     use rand_core::{OsRng, RngCore};
     use x25519_dalek::{EphemeralSecret, PublicKey};
 
-    let eph_sk = EphemeralSecret::random_from_rng(OsRng);
+    let eph_sk = EphemeralSecret::random();
     let eph_pk = PublicKey::from(&eph_sk);
     let recipient_pk = PublicKey::from(*recipient_x25519_pk);
     let shared = eph_sk.diffie_hellman(&recipient_pk);
@@ -2986,9 +2986,8 @@ mod tests {
 
     #[test]
     fn epic482_5_encrypt_decrypt_roundtrip() {
-        use rand_core::OsRng;
         use x25519_dalek::{PublicKey, StaticSecret};
-        let receiver_sk = StaticSecret::random_from_rng(OsRng);
+        let receiver_sk = StaticSecret::random();
         let receiver_pk = PublicKey::from(&receiver_sk).to_bytes();
         let plaintext = b"hello rendezvous";
         let ciphertext = encrypt_introduce(plaintext, &receiver_pk).unwrap();
@@ -3000,9 +2999,8 @@ mod tests {
     fn epic482_5_encrypt_two_calls_yield_distinct_ciphertexts() {
         // Anti-correlation: same plaintext + same recipient must
         // produce distinct ciphertexts (fresh ephemeral per call).
-        use rand_core::OsRng;
         use x25519_dalek::{PublicKey, StaticSecret};
-        let sk = StaticSecret::random_from_rng(OsRng);
+        let sk = StaticSecret::random();
         let pk = PublicKey::from(&sk).to_bytes();
         let pt = b"same payload";
         let c1 = encrypt_introduce(pt, &pk).unwrap();
@@ -3015,10 +3013,9 @@ mod tests {
 
     #[test]
     fn epic482_5_decrypt_with_wrong_key_fails() {
-        use rand_core::OsRng;
         use x25519_dalek::{PublicKey, StaticSecret};
-        let receiver_sk = StaticSecret::random_from_rng(OsRng);
-        let other_sk = StaticSecret::random_from_rng(OsRng);
+        let receiver_sk = StaticSecret::random();
+        let other_sk = StaticSecret::random();
         let receiver_pk = PublicKey::from(&receiver_sk).to_bytes();
         let ciphertext = encrypt_introduce(b"secret", &receiver_pk).unwrap();
         let result = decrypt_introduce(&ciphertext, &other_sk);
@@ -3027,9 +3024,8 @@ mod tests {
 
     #[test]
     fn epic482_5_decrypt_tampered_ciphertext_fails() {
-        use rand_core::OsRng;
         use x25519_dalek::{PublicKey, StaticSecret};
-        let sk = StaticSecret::random_from_rng(OsRng);
+        let sk = StaticSecret::random();
         let pk = PublicKey::from(&sk).to_bytes();
         let mut ct = encrypt_introduce(b"data", &pk).unwrap();
         let last = ct.len() - 1;
@@ -3042,7 +3038,7 @@ mod tests {
 
     #[test]
     fn epic482_5_decrypt_truncated_fails() {
-        let sk = x25519_dalek::StaticSecret::random_from_rng(rand_core::OsRng);
+        let sk = x25519_dalek::StaticSecret::random();
         let result = decrypt_introduce(&[0u8; 10], &sk);
         assert!(matches!(result, Err(RendezvousError::Malformed(_))));
     }
@@ -3846,7 +3842,7 @@ mod tests {
     #[test]
     fn phase647_c1_introduce_replay_rejected() {
         use x25519_dalek::StaticSecret;
-        let receiver_sk = StaticSecret::random_from_rng(rand_core::OsRng);
+        let receiver_sk = StaticSecret::random();
         let receiver_pk = x25519_dalek::PublicKey::from(&receiver_sk);
         let plaintext = b"introduce payload bytes";
         let ct = encrypt_introduce(plaintext, receiver_pk.as_bytes()).unwrap();
@@ -3873,7 +3869,7 @@ mod tests {
         assert_eq!(INTRODUCE_REPLAY_TTL_SECS, MAX_VALIDITY_WINDOW_SECS);
 
         use x25519_dalek::StaticSecret;
-        let receiver_sk = StaticSecret::random_from_rng(rand_core::OsRng);
+        let receiver_sk = StaticSecret::random();
         let receiver_pk = x25519_dalek::PublicKey::from(&receiver_sk);
         let ct = encrypt_introduce(b"intro", receiver_pk.as_bytes()).unwrap();
 
@@ -3895,7 +3891,7 @@ mod tests {
     #[test]
     fn phase647_c1_distinct_introduces_each_decrypt() {
         use x25519_dalek::StaticSecret;
-        let receiver_sk = StaticSecret::random_from_rng(rand_core::OsRng);
+        let receiver_sk = StaticSecret::random();
         let receiver_pk = x25519_dalek::PublicKey::from(&receiver_sk);
         let cache = IntroduceReplayCache::new();
         let now = 1_700_000_000u64;
@@ -3913,7 +3909,7 @@ mod tests {
     async fn phase647_c1_concurrent_replay_only_one_wins() {
         use std::sync::Arc;
         use x25519_dalek::StaticSecret;
-        let receiver_sk = Arc::new(StaticSecret::random_from_rng(rand_core::OsRng));
+        let receiver_sk = Arc::new(StaticSecret::random());
         let receiver_pk = x25519_dalek::PublicKey::from(receiver_sk.as_ref());
         let ct = Arc::new(encrypt_introduce(b"payload", receiver_pk.as_bytes()).unwrap());
         let cache = Arc::new(IntroduceReplayCache::new());
@@ -3942,7 +3938,7 @@ mod tests {
     #[test]
     fn phase647_c1_expired_entries_gced() {
         use x25519_dalek::StaticSecret;
-        let receiver_sk = StaticSecret::random_from_rng(rand_core::OsRng);
+        let receiver_sk = StaticSecret::random();
         let receiver_pk = x25519_dalek::PublicKey::from(&receiver_sk);
         let ct = encrypt_introduce(b"payload", receiver_pk.as_bytes()).unwrap();
 
@@ -3963,7 +3959,7 @@ mod tests {
     #[test]
     fn phase647_c1_malformed_does_not_record() {
         use x25519_dalek::StaticSecret;
-        let receiver_sk = StaticSecret::random_from_rng(rand_core::OsRng);
+        let receiver_sk = StaticSecret::random();
         let cache = IntroduceReplayCache::new();
         let err = decrypt_introduce_checked(&[0u8; 10], &receiver_sk, &cache, 0).unwrap_err();
         assert!(matches!(err, RendezvousError::Malformed(_)));
@@ -3983,7 +3979,7 @@ mod tests {
     #[test]
     fn phase647_h2_low_order_eph_pk_rejected() {
         use x25519_dalek::StaticSecret;
-        let receiver_sk = StaticSecret::random_from_rng(rand_core::OsRng);
+        let receiver_sk = StaticSecret::random();
 
         // Canonical X25519 small-order point: all-zeros pubkey.
         // `diffie_hellman` against this returns shared=[0;32] which is

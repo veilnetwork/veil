@@ -4300,7 +4300,7 @@ mod push_owned_tests {
     };
 
     fn new_signer() -> (SigningKey, [u8; 32], [u8; 32]) {
-        let sk = SigningKey::generate(&mut rand_core::OsRng);
+        let sk = veil_crypto::generate_ed25519_signing_key();
         let pk = sk.verifying_key().to_bytes();
         let node_id: NodeIdBytes = *blake3::hash(&pk).as_bytes();
         (sk, pk, node_id)
@@ -4914,7 +4914,7 @@ mod push_owned_tests {
         // shared leading bits < 16.
         let target_key = [0xAAu8; 32];
         let (sk, pk_bytes) = loop {
-            let sk = SigningKey::generate(&mut rand_core::OsRng);
+            let sk = veil_crypto::generate_ed25519_signing_key();
             let pk: [u8; 32] = sk.verifying_key().to_bytes();
             let id: [u8; 32] = *blake3::hash(&pk).as_bytes();
             if (id[0] & 0x80) != (target_key[0] & 0x80) {

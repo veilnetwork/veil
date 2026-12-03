@@ -416,11 +416,10 @@ where
 mod tests {
     use super::super::packet::{CellPeelResult, peel_anonymous_cell};
     use super::*;
-    use rand_core::OsRng;
     use x25519_dalek::{PublicKey, StaticSecret};
 
     fn fresh_keypair() -> (StaticSecret, [u8; 32]) {
-        let sk = StaticSecret::random_from_rng(OsRng);
+        let sk = StaticSecret::random();
         let pk = PublicKey::from(&sk).to_bytes();
         (sk, pk)
     }

@@ -20,7 +20,7 @@ blake3 = "1"
 # Ed25519 used by `advertise_signed` to bind the record to the local node's
 # identity key. Required public API; pulled in directly here rather than
 # re-exporting from veil-proto to keep dependency layering explicit.
-ed25519-dalek = { version = "2", features = ["rand_core"] }
+ed25519-dalek = "3"
 
 [lints]
 workspace = true

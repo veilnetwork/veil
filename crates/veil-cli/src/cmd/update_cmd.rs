@@ -668,9 +668,7 @@ mod tests {
         // and persist as TOML (same shape as IdentityConfig). Reused
         // across the tests below.
         use base64::Engine;
-        use ed25519_dalek::SigningKey;
-        use rand_core::OsRng;
-        let sk = SigningKey::generate(&mut OsRng);
+        let sk = veil_crypto::generate_ed25519_signing_key();
         let vk = sk.verifying_key();
         let path = dir.join("release-key.toml");
         let toml = format!(

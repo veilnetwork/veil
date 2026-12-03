@@ -2,7 +2,7 @@ use base64::{Engine as _, engine::general_purpose::STANDARD};
 use ed25519_dalek::{Signature, Signer as _, SigningKey, Verifier as _, VerifyingKey};
 use pqcrypto_falcon::{falcon512, falcon1024};
 use pqcrypto_traits::sign::{DetachedSignature as _, PublicKey as _, SecretKey as _};
-use rand_core::OsRng;
+use rand_core::{OsRng, RngCore};
 use zeroize::Zeroizing;
 
 use veil_error::{ConfigError, Result};
@@ -93,6 +93,13 @@ impl std::fmt::Debug for GeneratedKeyPair {
     }
 }
 
+/// Generate a fresh Ed25519 signing key from the operating system CSPRNG.
+pub fn generate_ed25519_signing_key() -> SigningKey {
+    let mut seed = Zeroizing::new([0; 32]);
+    OsRng.fill_bytes(seed.as_mut());
+    SigningKey::from_bytes(&seed)
+}
+
 /// Deterministic Ed25519 keypair from a 32-byte SK seed (e.g. an HKDF-derived
 /// seed — see `identity::derive_onion_reg_seed`). Same encoding as
 /// [`generate_keypair`]; the caller owns the seed's derivation domain.
@@ -108,7 +115,7 @@ pub fn ed25519_keypair_from_seed(seed: &[u8; 32]) -> GeneratedKeyPair {
 pub fn generate_keypair(algo: SignatureAlgorithm) -> GeneratedKeyPair {
     match algo {
         SignatureAlgorithm::Ed25519 => {
-            let signing_key = SigningKey::generate(&mut OsRng);
+            let signing_key = crate::generate_ed25519_signing_key();
             GeneratedKeyPair {
                 algo,
                 public_key: STANDARD.encode(signing_key.verifying_key().to_bytes()),
@@ -134,7 +141,7 @@ pub fn generate_keypair(algo: SignatureAlgorithm) -> GeneratedKeyPair {
             // underlying implementation (some emit 1281 bytes, some
             // 1280); the length prefix makes the wire format
             // self-describing across pqcrypto-falcon version bumps.
-            let ed = SigningKey::generate(&mut OsRng);
+            let ed = crate::generate_ed25519_signing_key();
             let (fal_pk, fal_sk) = falcon512::keypair();
             let fal_pk_bytes = fal_pk.as_bytes();
             let fal_sk_bytes = fal_sk.as_bytes();
@@ -175,7 +182,7 @@ pub fn generate_keypair(algo: SignatureAlgorithm) -> GeneratedKeyPair {
             // for Falcon-1024.  pk layout = ed_pk(32) || falcon_pk(1793)
             // (HYBRID_1024_PK_LEN = 1825); sk layout = ed_sk(32) ||
             // u16_le(falcon_sk_len) || falcon_sk (typically ~2305 bytes).
-            let ed = SigningKey::generate(&mut OsRng);
+            let ed = crate::generate_ed25519_signing_key();
             let (fal_pk, fal_sk) = falcon1024::keypair();
             let fal_pk_bytes = fal_pk.as_bytes();
             let fal_sk_bytes = fal_sk.as_bytes();

@@ -616,13 +616,12 @@ mod tests {
     #[test]
     fn epic482_6_compose_with_packet_build() {
         use super::super::packet::{CellPeelResult, build_anonymous_cell, peel_anonymous_cell};
-        use rand_core::OsRng;
 
         // Generate 4 fresh "relays" with real keys.
         let mut sks = Vec::new();
         let mut candidates = Vec::new();
         for i in 0..4u8 {
-            let sk = x25519_dalek::StaticSecret::random_from_rng(OsRng);
+            let sk = x25519_dalek::StaticSecret::random();
             let pk = x25519_dalek::PublicKey::from(&sk).to_bytes();
             let mut node_id = [0u8; 32];
             node_id[0] = i + 1;
