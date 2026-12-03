@@ -646,10 +646,12 @@ pub(crate) fn spawn_outbound_peers_with_sessions(
                         // Wait only while enough other live relays still own
                         // our recipient registrations. A loss wakes the dial
                         // immediately instead of waiting out the pause.
-                        if use_economy && enough_live_rendezvous_relays(
-                            &rlock!(access.session_tx_registry),
-                            &relays.borrow(),
-                        ) {
+                        if use_economy
+                            && enough_live_rendezvous_relays(
+                                &rlock!(access.session_tx_registry),
+                                &relays.borrow(),
+                            )
+                        {
                             tokio::select! {
                                 _ = shutdown_rx.changed() => break,
                                 _ = forced.as_mut() => discovery_retry = DiscoveryReconnectBackoff::default(),

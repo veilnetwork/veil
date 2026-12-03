@@ -1411,7 +1411,10 @@ async fn a_contact_endpoint_that_answers_as_this_device_waits_for_a_changed_addr
     runtime.stop().await.unwrap();
     let _ = fs::remove_dir_all(path.parent().unwrap());
     assert!(!retried_unchanged, "unchanged advice redialled this device");
-    assert!(rechecked_on_network_change, "a network change did not wake the dial");
+    assert!(
+        rechecked_on_network_change,
+        "a network change did not wake the dial"
+    );
     assert!(
         reached_new_endpoint,
         "a new contact address did not wake the dial",

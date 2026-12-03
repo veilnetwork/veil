@@ -83,7 +83,8 @@ pub(crate) fn mobile_fallback_target_met(
     economy: bool,
 ) -> bool {
     registry.has_at_least_live_peers(target)
-        || economy && target == veil_cfg::GlobalConfig::default_meeting_min_peers() as usize
+        || economy
+            && target == veil_cfg::GlobalConfig::default_meeting_min_peers() as usize
             && registered
                 .iter()
                 .filter(|(relay, registration)| {
@@ -1230,10 +1231,16 @@ mod tests {
         }
         // Asking for a reduced feed does not advertise the ability to offer one.
         assert!(registry.set_route_gossip_owned(&relays[2], &owner, true, false));
-        assert!(!mobile_fallback_target_met(&registry, &published, target, true));
+        assert!(!mobile_fallback_target_met(
+            &registry, &published, target, true
+        ));
         assert!(registry.set_route_gossip_owned(&relays[2], &owner, false, true));
-        assert!(mobile_fallback_target_met(&registry, &published, target, true));
-        assert!(!mobile_fallback_target_met(&registry, &published, target, false));
+        assert!(mobile_fallback_target_met(
+            &registry, &published, target, true
+        ));
+        assert!(!mobile_fallback_target_met(
+            &registry, &published, target, false
+        ));
         assert!(!mobile_fallback_target_met(
             &registry,
             &published,
@@ -1242,16 +1249,24 @@ mod tests {
         ));
 
         drop(third);
-        assert!(!mobile_fallback_target_met(&registry, &published, target, true));
+        assert!(!mobile_fallback_target_met(
+            &registry, &published, target, true
+        ));
         let new_owner = [6; 32];
         let _replacement = registry.register_owned(relays[2], new_owner);
         assert!(!registry.set_route_gossip_owned(&relays[2], &owner, false, true));
         assert!(registry.set_route_gossip_owned(&relays[2], &new_owner, false, true));
-        assert!(!mobile_fallback_target_met(&registry, &published, target, true));
+        assert!(!mobile_fallback_target_met(
+            &registry, &published, target, true
+        ));
         published.insert(relays[2], registry.live_registration(&relays[2]).unwrap());
-        assert!(mobile_fallback_target_met(&registry, &published, target, true));
+        assert!(mobile_fallback_target_met(
+            &registry, &published, target, true
+        ));
         let _fifth = registry.register([7; 32]);
-        assert!(mobile_fallback_target_met(&registry, &published, target, false));
+        assert!(mobile_fallback_target_met(
+            &registry, &published, target, false
+        ));
     }
 
     #[tokio::test]

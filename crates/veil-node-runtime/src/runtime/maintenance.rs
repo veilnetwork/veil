@@ -1095,10 +1095,10 @@ impl NodeRuntime {
                     replicas: &replicas,
                 }),
             );
-            if replicas != live_ad_replicas(dht, registry, receiver) {
-                if let Some(batch) = batch {
-                    batch.replicas.clear();
-                }
+            if replicas != live_ad_replicas(dht, registry, receiver)
+                && let Some(batch) = batch
+            {
+                batch.replicas.clear();
             }
         }
         count
