@@ -1375,6 +1375,10 @@ class LowLatencyFieldTrials final : public webrtc::FieldTrialsView {
     // budgets still set their own minima; allow the endpoint policy to go
     // down to 1 kbit/s without altering audio or any transport/relay metadata.
     if (key == "WebRTC-Video-MinVideoBitrate") return "Enabled,br:1kbps";
+    if (kind_ == MediaTransportKind::Video &&
+        key == "WebRTC-Video-BalancedDegradationSettings") {
+      return "pixels:76800|172800|307200,fps:7|10|18,fps_diff:-100|1|1";
+    }
     if (kind_ == MediaTransportKind::Video && key == "WebRTC-VideoRateControl")
       return veil_media::vp8_rate_control_trial();
     // Small frames still need at least one RTP packet each. A payload/MTU
