@@ -351,22 +351,20 @@ mod tests {
                 &recv_until(&mut a, LocalAppMsg::StreamOpenOk as u16).await,
             )
             .unwrap();
-            let stream_id = ok.stream_id;
+            let opener_id = ok.stream_id;
 
-            // B sees the inbound-stream notification for the same stream_id.
+            // B receives the handle used by its local IPC client.
             let inb = StreamOpenInboundPayload::decode(
                 &recv_until(&mut b, LocalAppMsg::StreamOpenInbound as u16).await,
             )
             .unwrap();
-            assert_eq!(
-                inb.stream_id, stream_id,
-                "acceptor stream_id must match opener"
-            );
+            let acceptor_id = inb.stream_id;
+            assert_ne!(acceptor_id, opener_id, "each role has its own IPC handle");
             assert_eq!(inb.src_node_id, a_node_id, "inbound src must be node A");
 
             // ── A → B data ──────────────────────────────────────────────────────
             let ping = StreamDataPayload {
-                stream_id,
+                stream_id: opener_id,
                 data: b"ping".to_vec(),
             };
             send_frame(&mut a, LocalAppMsg::StreamData as u16, &ping.encode()).await;
@@ -374,11 +372,12 @@ mod tests {
                 &recv_until(&mut b, LocalAppMsg::StreamData as u16).await,
             )
             .unwrap();
+            assert_eq!(d1.stream_id, acceptor_id);
             assert_eq!(d1.data, b"ping", "B must receive A's bytes");
 
             // ── B → A data (reply direction) ────────────────────────────────────
             let pong = StreamDataPayload {
-                stream_id,
+                stream_id: acceptor_id,
                 data: b"pong".to_vec(),
             };
             send_frame(&mut b, LocalAppMsg::StreamData as u16, &pong.encode()).await;
@@ -386,16 +385,19 @@ mod tests {
                 &recv_until(&mut a, LocalAppMsg::StreamData as u16).await,
             )
             .unwrap();
+            assert_eq!(d2.stream_id, opener_id);
             assert_eq!(d2.data, b"pong", "A must receive B's reply bytes");
 
             // ── A closes; both sides observe STREAM_CLOSE ───────────────────────
-            let close = StreamClosePayload { stream_id };
+            let close = StreamClosePayload {
+                stream_id: opener_id,
+            };
             send_frame(&mut a, LocalAppMsg::StreamClose as u16, &close.encode()).await;
             let cb = StreamClosePayload::decode(
                 &recv_until(&mut b, LocalAppMsg::StreamClose as u16).await,
             )
             .unwrap();
-            assert_eq!(cb.stream_id, stream_id, "acceptor must observe close");
+            assert_eq!(cb.stream_id, acceptor_id, "acceptor must observe close");
         }
     }
 
