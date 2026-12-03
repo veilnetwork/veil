@@ -712,6 +712,7 @@ dependencies = [
  "curve25519-dalek",
  "ed25519",
  "sha2 0.11.1",
+ "signature",
  "subtle",
  "zeroize",
 ]
