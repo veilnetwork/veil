@@ -30,6 +30,7 @@
 #include <cstring>
 #include <deque>
 #include <functional>
+#include <limits>
 #include <map>
 #include <memory>
 #include <mutex>
@@ -4617,6 +4618,7 @@ char* veil_media_engine_get_stats(VeilMediaEngine* engine) {
     uint32_t audio_jb_target_ms = 0;
     int video_delay_ms = 0;
     int video_encoder_target_bps = 0;
+    std::string video_encoder_stats;
     int64_t video_tx_key_frames = -1;
     int video_jb_ms = 0;
     // Sender-side standing queue: RTCP bypasses the pacer, so a video RTP
@@ -4756,6 +4758,22 @@ char* veil_media_engine_get_stats(VeilMediaEngine* engine) {
           if (ws->video_send_stream) {
             const auto video = ws->video_send_stream->GetStats();
             video_encoder_target_bps = video.target_media_bitrate_bps;
+            video_encoder_stats =
+                ",\"video_encoder_input_frames\":" + std::to_string(video.frames) +
+                ",\"video_encoder_output_frames\":" + std::to_string(video.frames_encoded) +
+                ",\"video_encoder_drop_queue\":" + std::to_string(video.frames_dropped_by_encoder_queue) +
+                ",\"video_encoder_drop_rate\":" + std::to_string(video.frames_dropped_by_rate_limiter) +
+                ",\"video_encoder_drop_congestion\":" + std::to_string(video.frames_dropped_by_congestion_window) +
+                ",\"video_encoder_drop_codec\":" + std::to_string(video.frames_dropped_by_encoder) +
+                ",\"video_encoder_avg_ms\":" + std::to_string(video.avg_encode_time_ms) +
+                ",\"video_encoder_cpu_fps_limit\":" + std::to_string(video.cpu_limited_framerate) +
+                ",\"video_encoder_bw_fps_limit\":" + std::to_string(video.bw_limited_framerate) +
+                ",\"video_encoder_limit_reason\":" + std::to_string(static_cast<int>(video.quality_limitation_reason));
+            if (ws->video_source) {
+              const int fps = ws->video_source->wants().max_framerate_fps;
+              video_encoder_stats += ",\"video_source_sink_fps\":" +
+                  std::to_string(fps == std::numeric_limits<int>::max() ? 0 : fps);
+            }
             video_tx_key_frames = 0;
             for (const auto& entry : video.substreams)
               video_tx_key_frames += entry.second.frame_counts.key_frames;
@@ -4972,6 +4990,7 @@ char* veil_media_engine_get_stats(VeilMediaEngine* engine) {
         snapshot += ",\"video_cc_stats_at_us\":" +
             std::to_string(video_cc_stats_at_us);
 #endif
+      if (video_sampled) snapshot += video_encoder_stats;
       const auto frame_budget = ws->video_frame_budget->snapshot();
       snapshot += ",\"video_frame_budget_bytes\":" + std::to_string(frame_budget.bytes) +
                   ",\"video_frame_pixel_cap\":" + std::to_string(frame_budget.max_pixels) +
