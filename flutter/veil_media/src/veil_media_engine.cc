@@ -3073,6 +3073,7 @@ char* veil_media_group_engine_get_stats(VeilGroupMediaEngine* engine) {
   snapshot += ",\"video_audio_feedback_state\":" + std::to_string(frame_budget.audio_state) +
       ",\"video_audio_pixel_cuts\":" + std::to_string(frame_budget.audio_cuts) +
       ",\"video_audio_pixel_recoveries\":" + std::to_string(frame_budget.audio_recoveries) +
+      ",\"video_audio_rate_recoveries\":" + std::to_string(frame_budget.audio_rate_recoveries) +
       ",\"video_audio_growth_holds\":" + std::to_string(frame_budget.growth_holds);
   snapshot += ",\"video_tx_retransmitted_pkts\":" + std::to_string(video_retransmitted_packets) +
               ",\"video_tx_retransmitted_bytes\":" + std::to_string(video_retransmitted_bytes) +
@@ -4980,6 +4981,7 @@ char* veil_media_engine_get_stats(VeilMediaEngine* engine) {
   snapshot += ",\"video_audio_feedback_state\":" + std::to_string(frame_budget.audio_state) +
       ",\"video_audio_pixel_cuts\":" + std::to_string(frame_budget.audio_cuts) +
       ",\"video_audio_pixel_recoveries\":" + std::to_string(frame_budget.audio_recoveries) +
+      ",\"video_audio_rate_recoveries\":" + std::to_string(frame_budget.audio_rate_recoveries) +
       ",\"video_audio_growth_holds\":" + std::to_string(frame_budget.growth_holds);
       snapshot += ",\"audio_latency_recovery_count\":" +
           std::to_string(ws->recovery_stats->count.load(std::memory_order_acquire));

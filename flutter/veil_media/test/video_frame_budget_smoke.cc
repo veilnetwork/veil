@@ -259,6 +259,37 @@ int main(int argc, char** argv) {
   funded.Observe(1000, 320, 240, 5, 2'100'000);
   assert(funded.snapshot().max_pixels == 0); // Original source ceiling, not beyond.
   assert(funded.snapshot().audio_cuts == 0);
+  // A real audio cut remains recoverable once the encoder has a larger
+  // per-frame allocation and new frames corroborate fresh audio recovery.
+  veil_media::VideoFrameBudget audio_funded;
+  audio_funded.SetProfile(300000);
+  audio_funded.SetRate(60000, 8);
+  audio_funded.Observe(800, 640, 480, 1, 1'000'000);
+  audio_funded.SetAudioPressure(1, 1'100'000);
+  const int audio_funded_cap = audio_funded.snapshot().max_pixels;
+  auto audio_sample = [&](int n, int state = 0) {
+    audio_funded.Observe(500, 320, 240, n, n * 1'000'000);
+    audio_funded.SetAudioPressure(state, n * 1'000'000);
+  };
+  audio_funded.SetRate(120000, 16); // Twice the bitrate at the same bytes/frame.
+  audio_sample(2);
+  audio_sample(3);
+  assert(audio_funded.snapshot().max_pixels == audio_funded_cap);
+  audio_funded.SetRate(240000, 16);
+  audio_sample(4, -1); // Unknown audio interrupts recovery.
+  audio_sample(5);
+  assert(audio_funded.snapshot().max_pixels == audio_funded_cap);
+  audio_funded.SetAudioPressure(0, 5'950'000); // No intervening encode.
+  assert(audio_funded.snapshot().max_pixels == audio_funded_cap);
+  audio_sample(6);
+  assert(audio_funded.snapshot().max_pixels == 0);
+  assert(audio_funded.snapshot().audio_rate_recoveries == 1);
+  audio_funded.Observe(500, 640, 480, 7, 7'000'000);
+  audio_funded.SetAudioPressure(1, 7'100'000);
+  audio_sample(8);
+  audio_sample(9);
+  assert(audio_funded.snapshot().max_pixels == audio_funded_cap);
+  assert(audio_funded.snapshot().audio_rate_recoveries == 1);
   for (int state : {-1, 1}) {
     veil_media::VideoFrameBudget blocked;
     low_rate_start(blocked);

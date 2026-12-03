@@ -55,6 +55,7 @@ class VideoFrameBudget {
     int audio_state;
     uint64_t audio_cuts;
     uint64_t audio_recoveries;
+    uint64_t audio_rate_recoveries;
     uint64_t growth_holds;
   };
 
@@ -99,8 +100,11 @@ class VideoFrameBudget {
     // A suspended encoder emits no frames. Preserve its last positive budget
     // rather than reopening a large keyframe window when capture resumes.
     if (payload_bps) payload_bps_ = payload_bps;
-    if (payload_bps && std::isfinite(framerate_fps) && framerate_fps > 0)
+    measured_frame_bytes_ = 0;
+    if (payload_bps && std::isfinite(framerate_fps) && framerate_fps > 0) {
       framerate_fps_ = std::clamp(framerate_fps, 0.02, 240.0);
+      measured_frame_bytes_ = FrameBytes();
+    }
     UpdateBytes();
     const auto cadence = CadenceBudget();
     // Only a material increase in funded bytes per frame can release this
@@ -173,16 +177,17 @@ class VideoFrameBudget {
   Snapshot snapshot() const {
     std::lock_guard lock(mu_);
     return {bytes_, max_pixels_, oversize_frames_, last_pixels_, last_bytes_,
-            audio_state_, audio_cuts_, audio_recoveries_, growth_holds_};
+            audio_state_, audio_cuts_, audio_recoveries_, audio_rate_recoveries_,
+            growth_holds_};
   }
 
  private:
   // A startup low-rate sizing bound must follow a genuinely larger encoder
-  // allocation. Audio cuts keep their original slow recovery. Each fresh
+  // allocation. Audio-limited frames recover through the audio window. Each fresh
   // healthy audio observation permits at most one bounded area probe; rate
   // jitter, pauses and holds cannot manufacture or bank probe credit.
   void RecoverFundedRateBound(int64_t at_us) {
-    if (!max_pixels_ || !resize_rate_basis_ || audio_cuts_) return;
+    if (!max_pixels_ || !resize_rate_basis_ || audio_limited_) return;
     const uint32_t rate = effective_rate();
     if (audio_state_ != 0 || !FreshAudio(at_us) || growth_held_since_us_) {
       resize_rate_basis_ = std::max(resize_rate_basis_, rate);
@@ -236,12 +241,31 @@ class VideoFrameBudget {
       last_healthy_frame_ = encoded_frames_;
       if (!healthy_since_us_) healthy_since_us_ = at_us;
       ++healthy_samples_;
-      if (healthy_samples_ >= 4 && at_us - healthy_since_us_ >= 3'000'000) {
+      const auto frame_bytes = std::min(measured_frame_bytes_, FrameBytes());
+      // Spend the new per-frame allocation once, after two healthy reports
+      // with fresh encoded frames. A bitrate request or a proportional FPS
+      // increase cannot buy a larger image by itself.
+      const bool funded = audio_limited_ && audio_cut_frame_bytes_ > 0 &&
+          effective_rate() >= 60000 &&
+          frame_bytes * 4 >= audio_cut_frame_bytes_ * 5 &&
+          healthy_samples_ >= 2 && at_us - healthy_since_us_ >= 950'000;
+      if (funded || (healthy_samples_ >= 4 && at_us - healthy_since_us_ >= 3'000'000)) {
         const int ceiling = cadence_pixels_ ? std::min(cadence_pixels_, largest_pixels_)
                                            : largest_pixels_;
         if (max_pixels_ > 0 && ceiling > max_pixels_) {
-          max_pixels_ = std::min(ceiling, max_pixels_ + max_pixels_ / 4);
-          if (max_pixels_ == largest_pixels_) max_pixels_ = 0;
+          const uint64_t growth = funded
+              ? uint64_t(max_pixels_) * std::min(frame_bytes, audio_cut_frame_bytes_ * 2)
+                  / audio_cut_frame_bytes_
+              : max_pixels_ + max_pixels_ / 4;
+          max_pixels_ = static_cast<int>(std::min<uint64_t>(ceiling, growth));
+          if (funded) {
+            audio_cut_frame_bytes_ = frame_bytes;
+            ++audio_rate_recoveries_;
+          }
+          if (max_pixels_ == largest_pixels_) {
+            max_pixels_ = 0;
+            audio_limited_ = false;
+          }
           ++audio_recoveries_;
         }
         healthy_since_us_ = at_us;
@@ -255,6 +279,9 @@ class VideoFrameBudget {
                         : static_cast<uint32_t>(selected_bps_);
   }
   bool enabled() const { return effective_rate() > 0 && effective_rate() <= 30000; }
+  uint64_t FrameBytes() const {
+    return framerate_fps_ > 0 ? uint64_t(effective_rate() / (8 * framerate_fps_)) : 0;
+  }
   size_t CadenceBudget() const {
     // Faster sources can amortize an occasional large image over short
     // intervals. Do not impose this low-cadence rule without a real FPS rate.
@@ -272,6 +299,8 @@ class VideoFrameBudget {
     if (!max_pixels_ || desired < max_pixels_) {
       max_pixels_ = desired;
       last_audio_cut_us_ = at_us;
+      audio_limited_ = true;
+      audio_cut_frame_bytes_ = std::min(measured_frame_bytes_, FrameBytes());
       ++audio_cuts_;
     }
   }
@@ -320,6 +349,7 @@ class VideoFrameBudget {
   int selected_bps_ = 0;
   uint32_t payload_bps_ = 0;
   double framerate_fps_ = 0;
+  uint64_t measured_frame_bytes_ = 0, audio_cut_frame_bytes_ = 0;
   int cadence_pixels_ = 0;
   size_t cadence_basis_ = 0;
   size_t single_packet_bytes_ = 1;
@@ -333,11 +363,12 @@ class VideoFrameBudget {
   size_t last_bytes_ = 0;
   static constexpr int64_t kFeedbackLifetimeUs = 3'000'000;
   bool audio_feedback_enabled_ = false;
+  bool audio_limited_ = false;
   int audio_state_ = -1;
   int64_t audio_feedback_us_ = 0, last_audio_cut_us_ = 0;
   int64_t healthy_since_us_ = 0;
   unsigned healthy_samples_ = 0;
-  uint64_t audio_cuts_ = 0, audio_recoveries_ = 0;
+  uint64_t audio_cuts_ = 0, audio_recoveries_ = 0, audio_rate_recoveries_ = 0;
   int64_t growth_held_since_us_ = 0, growth_hold_until_us_ = 0;
   uint64_t growth_holds_ = 0;
   int64_t last_encoded_us_ = 0;
