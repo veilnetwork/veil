@@ -1444,11 +1444,19 @@ async fn private_routes_negotiate_splice_and_repair_while_video_ingress_is_stall
     let reverse = packet(111, 0x73);
     assert_eq!(send(cc.id, &reverse), 0);
     expect_packet(&mut ca.rx, &reverse).await;
+    let old_receive_cookie = ca.routes.receive_addresses_for_test()[0].1;
     assert_eq!(unsafe { veil_media_repair_channel(ca.id) }, 0);
     tokio::time::timeout(Duration::from_secs(15), async {
         loop {
             let new = ca.routes.outgoing_for_test().await;
+            let receive_cookie = ca.routes.receive_addresses_for_test()[0].1;
+            let peer_uses_new_receive_route =
+                receive_cookie != old_receive_cookie
+                    && cc.routes.outgoing_for_test().await.iter().any(|route| {
+                        route.plane == 0 && route.destination_cookie == receive_cookie
+                    });
             if new.len() == 3
+                && peer_uses_new_receive_route
                 && new.iter().all(|r| {
                     r.origin
                         != outgoing
@@ -1465,6 +1473,10 @@ async fn private_routes_negotiate_splice_and_repair_while_video_ingress_is_stall
     })
     .await
     .unwrap();
+    assert!(registry.lookup(&old_receive_cookie).is_some());
+    let reverse_after_repair = packet(111, 0x78);
+    assert_eq!(send(cc.id, &reverse_after_repair), 0);
+    expect_packet(&mut ca.rx, &reverse_after_repair).await;
     assert_eq!(
         registry.lookup(&incoming[0].1).unwrap().circuit_id_in,
         primary_r.circuit_id_in
@@ -1530,6 +1542,7 @@ async fn private_routes_negotiate_splice_and_repair_while_video_ingress_is_stall
     assert_eq!(send(ca.id, &camera_after_screen), 0);
     expect_packet(&mut cc.rx, &camera_after_screen).await;
     let mut cookies = ca.routes.receive_addresses_for_test();
+    cookies.push((0, old_receive_cookie));
     cookies.extend(cc.routes.receive_addresses_for_test());
     let mut returns = ca.routes.outgoing_for_test().await;
     returns.extend(cc.routes.outgoing_for_test().await);

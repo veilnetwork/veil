@@ -11,6 +11,7 @@ const PROBE_STALE_AFTER: Duration = Duration::from_secs(12);
 const PROBE_IDLE_AFTER: Duration = Duration::from_secs(2);
 const PROBE_RETRY_AFTER: Duration = Duration::from_secs(6);
 const DATAGRAM_WARM_TIMEOUT: Duration = Duration::from_secs(3);
+const BOOTSTRAP_RETRY_AFTER: Duration = Duration::from_secs(12);
 pub(crate) const BOOTSTRAP_MAX_BYTES: usize =
     1 + crate::media::MEDIA_SEAL_OVERHEAD + 21 + ROUTE_BYTES * 4;
 
@@ -18,18 +19,33 @@ pub(crate) const BOOTSTRAP_MAX_BYTES: usize =
 struct BootstrapBudget {
     revision: u64,
     sent: u8,
+    retry_at: Option<tokio::time::Instant>,
 }
 
 impl BootstrapBudget {
-    fn admit(&mut self, revision: u64) -> bool {
+    fn admit(
+        &mut self,
+        revision: u64,
+        now: tokio::time::Instant,
+        peer_reached_primary: bool,
+    ) -> bool {
         if self.revision != revision {
             self.revision = revision;
             self.sent = 0;
+            self.retry_at = None;
         }
-        if self.sent >= 4 {
+        if self
+            .retry_at
+            .is_some_and(|retry_at| peer_reached_primary || now < retry_at)
+        {
             return false;
         }
-        self.sent += 1;
+        if self.sent < 4 {
+            self.sent += 1;
+        }
+        if self.sent == 4 {
+            self.retry_at = Some(now + BOOTSTRAP_RETRY_AFTER);
+        }
         true
     }
 }
@@ -192,6 +208,7 @@ struct PinnedRoute {
     last_activity: Mutex<(u64, Instant)>,
     last_probe: Mutex<Option<Instant>>,
     receive_activity: Arc<AtomicU64>,
+    peer_delivered: Arc<AtomicBool>,
     probe_task: Mutex<Option<tokio::task::JoinHandle<()>>>,
     local_datagram_lane: u8,
 }
@@ -351,6 +368,7 @@ async fn open_private_route(
         .ok()?;
     let circuit = Arc::new(circuit);
     let receive_activity = Arc::new(AtomicU64::new(0));
+    let peer_delivered = Arc::new(AtomicBool::new(false));
     let feed = tokio::spawn(run_circuit_feed(
         core.services.clone(),
         rx,
@@ -364,6 +382,7 @@ async fn open_private_route(
             channel: owner.channel,
             cipher: Arc::clone(&owner.cipher),
             receive_activity: Arc::clone(&receive_activity),
+            peer_delivered: Arc::clone(&peer_delivered),
             #[cfg(test)]
             received_cells: Some(Arc::clone(
                 &owner.received_cells[owner
@@ -386,6 +405,7 @@ async fn open_private_route(
         last_activity: Mutex::new((0, Instant::now())),
         last_probe: Mutex::new(None),
         receive_activity,
+        peer_delivered,
         probe_task: Mutex::new(None),
         local_datagram_lane: core.local_datagram_lane,
     };
@@ -411,7 +431,7 @@ pub(crate) struct MediaRoutes {
     secondary_active: AtomicBool,
     screen_active: AtomicBool,
     control_active: AtomicBool,
-    incoming: Mutex<([Option<ReceiveAddress>; 4], u64)>,
+    incoming: Mutex<IncomingRoutes>,
     tasks: Mutex<Vec<tokio::task::JoinHandle<()>>>,
     #[cfg(test)]
     legacy_peer: AtomicBool,
@@ -421,6 +441,13 @@ pub(crate) struct MediaRoutes {
     private_sent: [AtomicU64; 4],
     #[cfg(test)]
     fallback_attempts: [AtomicU64; 4],
+}
+
+#[derive(Default)]
+struct IncomingRoutes {
+    addresses: [Option<ReceiveAddress>; 4],
+    revision: u64,
+    primary_delivered: Option<Arc<AtomicBool>>,
 }
 
 impl MediaRoutes {
@@ -444,7 +471,7 @@ impl MediaRoutes {
             secondary_active: AtomicBool::new(false),
             screen_active: AtomicBool::new(false),
             control_active: AtomicBool::new(false),
-            incoming: Mutex::new((std::array::from_fn(|_| None), 0)),
+            incoming: Mutex::new(IncomingRoutes::default()),
             tasks: Mutex::new(Vec::new()),
             #[cfg(test)]
             legacy_peer: AtomicBool::new(false),
@@ -777,6 +804,7 @@ impl MediaRoutes {
             return;
         };
         let mut incoming: Option<PinnedRoute> = None;
+        let mut incoming_generation = 0;
         let mut retired = Vec::<(Instant, PinnedRoute)>::new();
         let mut tick = tokio::time::interval(Duration::from_secs(2));
         tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
@@ -786,17 +814,30 @@ impl MediaRoutes {
                 break;
             }
             retired.retain(|(since, _)| since.elapsed() < PRIVATE_RETIRE_GRACE);
-            if !incoming.as_ref().is_some_and(PinnedRoute::is_live) {
+            let generation = self.repair_generation[i].load(Ordering::Acquire);
+            let repairing = generation != incoming_generation;
+            if repairing || !incoming.as_ref().is_some_and(PinnedRoute::is_live) {
                 let mut relays = core.services.local_published_rendezvous_relays();
                 retain_stream_circuit_relays(&core.services, &mut relays);
+                if repairing && let Some(old) = &incoming {
+                    // The peer may be unable to reach the old terminus even
+                    // though our probe through it still answers.
+                    relays.sort_by_key(|relay| *relay == old.relay);
+                }
                 for relay in relays {
                     if let Some(route) = open_private_route(core, relay, &self).await {
+                        if self.closed.load(Ordering::Acquire)
+                            || self.repair_generation[i].load(Ordering::Acquire) != generation
+                        {
+                            break;
+                        }
                         let address = ReceiveAddress {
                             plane: i as u8,
                             relay: route.relay,
                             cookie: route.cookie,
                             intro_key,
                         };
+                        let peer_delivered = Arc::clone(&route.peer_delivered);
                         if let Some(old) = incoming.replace(route) {
                             // A bounded grace period admits packets still travelling
                             // through the old address. Drop retires the receive sink.
@@ -805,9 +846,13 @@ impl MediaRoutes {
                             }
                             retired.push((Instant::now(), old));
                         }
+                        incoming_generation = generation;
                         let mut published = self.incoming.lock().unwrap_or_else(|p| p.into_inner());
-                        published.0[i] = Some(address);
-                        published.1 += 1;
+                        published.addresses[i] = Some(address);
+                        if i == 0 {
+                            published.primary_delivered = Some(peer_delivered);
+                        }
+                        published.revision += 1;
                         break;
                     }
                 }
@@ -831,23 +876,33 @@ impl MediaRoutes {
             if self.closed.load(Ordering::Acquire) {
                 break;
             }
-            let offer = {
+            let (offer, peer_reached_primary) = {
                 let published = self.incoming.lock().unwrap_or_else(|p| p.into_inner());
-                if published.0[0].is_none() {
+                if published.addresses[0].is_none() {
                     continue;
                 }
-                Offer {
-                    channel: self.channel,
-                    revision: published.1,
-                    routes: published.0.iter().flatten().cloned().collect(),
-                }
+                (
+                    Offer {
+                        channel: self.channel,
+                        revision: published.revision,
+                        routes: published.addresses.iter().flatten().cloned().collect(),
+                    },
+                    published
+                        .primary_delivered
+                        .as_ref()
+                        .is_some_and(|received| received.load(Ordering::Acquire)),
+                )
             };
             // A family identity's public stream cookie may still belong to a
             // sibling which did not answer. Bootstrap only the opaque per-call
             // receive offer through authenticated family delivery as well.
             // It discloses no physical device id and changes no relay header.
-            if bootstrap.admit(offer.revision)
-                && let Some(sender) = &self.bootstrap_sender
+            if let Some(sender) = &self.bootstrap_sender
+                && bootstrap.admit(
+                    offer.revision,
+                    tokio::time::Instant::now(),
+                    peer_reached_primary,
+                )
                 && let Some(sealed) = self.cipher.seal_call_control(&offer.encode())
             {
                 let mut body = vec![crate::media::MEDIA_MAGIC];
@@ -1047,7 +1102,7 @@ impl MediaRoutes {
         self.incoming
             .lock()
             .unwrap_or_else(|p| p.into_inner())
-            .0
+            .addresses
             .iter()
             .flatten()
             .map(|r| (r.plane, r.cookie))
@@ -1119,6 +1174,7 @@ mod tests {
             last_activity: Mutex::new((0, Instant::now())),
             last_probe: Mutex::new(None),
             receive_activity: Arc::new(AtomicU64::new(0)),
+            peer_delivered: Arc::default(),
             probe_task: Mutex::new(None),
             local_datagram_lane: veil_proto::priority::REALTIME,
         };
@@ -1163,18 +1219,18 @@ mod tests {
     }
 
     #[test]
-    fn bootstrap_is_bounded_per_receive_publication() {
+    fn bootstrap_retries_until_peer_reaches_receive_route() {
         let mut budget = BootstrapBudget::default();
+        let start = tokio::time::Instant::now();
         for _ in 0..4 {
-            assert!(budget.admit(1));
+            assert!(budget.admit(1, start, false));
         }
-        for _ in 0..100 {
-            assert!(!budget.admit(1));
-        }
-        assert!(
-            budget.admit(2),
-            "a new receive address needs a new bounded announcement"
-        );
+        let retry = start + BOOTSTRAP_RETRY_AFTER;
+        assert!(!budget.admit(1, retry - Duration::from_secs(1), false));
+        assert!(budget.admit(1, retry, false));
+        assert!(!budget.admit(1, retry, false));
+        assert!(!budget.admit(1, retry + BOOTSTRAP_RETRY_AFTER, true));
+        assert!(budget.admit(2, retry, true), "announce a new publication");
         assert_eq!(BOOTSTRAP_MAX_BYTES, 382);
     }
 

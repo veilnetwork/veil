@@ -207,6 +207,32 @@ fn rank_stream_rendezvous_ads(
     });
 }
 
+fn prefer_fresh_stream_rendezvous_ads(
+    ads: &mut Vec<veil_anonymity::rendezvous::RendezvousAd>,
+    desired_pool_target: usize,
+) -> (u64, usize) {
+    let newest = ads
+        .iter()
+        .map(|ad| ad.valid_from_unix)
+        .max()
+        .unwrap_or_default();
+    let is_fresh = |ad: &veil_anonymity::rendezvous::RendezvousAd| {
+        ad.valid_from_unix
+            .saturating_add(STREAM_RENDEZVOUS_AD_FRESH_GRACE_SECS)
+            >= newest
+    };
+    let fresh_relays = ads
+        .iter()
+        .filter(|ad| is_fresh(ad))
+        .map(|ad| ad.rendezvous_node_id)
+        .collect::<HashSet<_>>()
+        .len();
+    if fresh_relays >= desired_pool_target {
+        ads.retain(is_fresh);
+    }
+    (newest, fresh_relays)
+}
+
 fn short_cookie(cookie: &[u8; COOKIE_LEN]) -> String {
     let mut s = String::with_capacity(8);
     for b in &cookie[..4] {
@@ -614,7 +640,7 @@ type SharedOutboundPeerTags = Arc<Mutex<HashMap<[u8; 32], [u8; CIRCUIT_PEER_TAG_
 type OutboundCircuitPool = HashMap<[u8; 32], Vec<CircuitEntry>>;
 type StreamRouteKey = ([u8; 32], u32, RouteClass);
 type StreamReceiverKey = ([u8; 32], u32);
-type SharedStreamReceivers = Arc<Mutex<HashMap<StreamReceiverKey, StreamReceiverBinding>>>;
+type SharedStreamReceivers = Arc<Mutex<HashMap<StreamReceiverKey, StreamReceiverState>>>;
 const MAX_STREAM_ROUTE_ENTRIES: usize = 4096;
 const MAX_STREAM_RECEIVER_BINDINGS: usize = 4096;
 
@@ -624,6 +650,23 @@ const MAX_STREAM_RECEIVER_BINDINGS: usize = 4096;
 struct StreamReceiverBinding {
     cookie: [u8; COOKIE_LEN],
     protected_key: Option<[u8; 32]>,
+}
+
+struct StreamReceiverState {
+    binding: StreamReceiverBinding,
+    // Keep retry history local to this stream. Silence on a SYN does not
+    // disqualify a circuit carrying data for other streams.
+    failed_handshakes: std::collections::VecDeque<[u8; 32]>,
+}
+
+impl StreamReceiverState {
+    fn note_failed_handshake(&mut self, relay: [u8; 32]) {
+        self.failed_handshakes.retain(|previous| *previous != relay);
+        if self.failed_handshakes.len() == MAX_CIRCUIT_OUTBOUND_POOL {
+            self.failed_handshakes.pop_front();
+        }
+        self.failed_handshakes.push_back(relay);
+    }
 }
 
 impl StreamReceiverBinding {
@@ -824,7 +867,7 @@ struct CircuitCells {
     /// this hub. The inbound registration may be refreshed after a quiet period,
     /// but never while a file transfer is actively moving DATA/ACK cells.
     activity: Arc<Mutex<Instant>>,
-    /// Last RECEIVED cell (feeds only — sends never move it). Input to the
+    /// Last valid stream cell admitted to the mux. Input to the
     /// inbound-starvation refresh (see CIRCUIT_INBOUND_STARVATION_AFTER).
     inbound_activity: Arc<Mutex<Instant>>,
     /// Filled by the background open task once this node's receiving circuit(s)
@@ -1573,7 +1616,9 @@ impl CellSender for CircuitCells {
         let Some(route) = route else {
             return;
         };
-        let remapped = self.remap_stream_route(dst.node, stream_id, &route).await;
+        let remapped = self
+            .remap_stream_route(dst.node, stream_id, &route, true)
+            .await;
         diag_node(
             &self.me,
             &format!(
@@ -2558,7 +2603,7 @@ impl CircuitCells {
             .lock()
             .unwrap_or_else(|p| p.into_inner())
             .get(&(dst_node, stream_id))
-            .copied()
+            .map(|state| state.binding)
     }
 
     fn remember_stream_receiver(
@@ -2571,8 +2616,8 @@ impl CircuitCells {
             .stream_receivers
             .lock()
             .unwrap_or_else(|p| p.into_inner());
-        if let Some(binding) = receivers.get(&(dst_node, stream_id)) {
-            return Ok(*binding);
+        if let Some(state) = receivers.get(&(dst_node, stream_id)) {
+            return Ok(state.binding);
         }
         if receivers.len() >= MAX_STREAM_RECEIVER_BINDINGS {
             return Err(veil_onion_stream::send_backpressure(Duration::from_millis(
@@ -2580,7 +2625,13 @@ impl CircuitCells {
             )));
         }
         let binding = StreamReceiverBinding::from_route(route);
-        receivers.insert((dst_node, stream_id), binding);
+        receivers.insert(
+            (dst_node, stream_id),
+            StreamReceiverState {
+                binding,
+                failed_handshakes: Default::default(),
+            },
+        );
         Ok(binding)
     }
 
@@ -3134,6 +3185,7 @@ impl CircuitCells {
         dst_node: [u8; 32],
         stream_id: u32,
         old: &CircuitRoute,
+        handshake_retry: bool,
     ) -> bool {
         let now = Instant::now();
         let cooled_relays = self
@@ -3152,6 +3204,33 @@ impl CircuitCells {
         let mut pool = self.outbound_circuits.lock().await;
         let Some(entries) = pool.get_mut(&dst_node) else {
             return false;
+        };
+        let mut routes = self.stream_routes.lock().await;
+        let key = (dst_node, stream_id, RouteClass::Bulk);
+        if routes
+            .get(&key)
+            .is_none_or(|current| !Arc::ptr_eq(&current.circuit, &old.circuit))
+        {
+            return false;
+        }
+        let failed_handshakes = if handshake_retry && let Some(relay) = old.rendezvous_node {
+            if self
+                .remember_stream_receiver(dst_node, stream_id, old)
+                .is_err()
+            {
+                return false;
+            }
+            let mut receivers = self
+                .stream_receivers
+                .lock()
+                .unwrap_or_else(|p| p.into_inner());
+            let Some(state) = receivers.get_mut(&(dst_node, stream_id)) else {
+                return false;
+            };
+            state.note_failed_handshake(relay);
+            state.failed_handshakes.clone()
+        } else {
+            std::collections::VecDeque::new()
         };
         let target = {
             entries
@@ -3173,6 +3252,9 @@ impl CircuitCells {
                 })
                 .min_by_key(|entry| {
                     (
+                        failed_handshakes
+                            .iter()
+                            .position(|relay| *relay == entry.rendezvous_node),
                         entry.circuit.first_hop() == old.circuit.first_hop(),
                         entry.stats.active_streams(),
                     )
@@ -3183,14 +3265,6 @@ impl CircuitCells {
             return false;
         };
         {
-            let mut routes = self.stream_routes.lock().await;
-            let key = (dst_node, stream_id, RouteClass::Bulk);
-            if routes
-                .get(&key)
-                .is_none_or(|current| !Arc::ptr_eq(&current.circuit, &old.circuit))
-            {
-                return false;
-            }
             if let Some(stats) = target.stats.as_ref() {
                 stats.record_stream_open();
             }
@@ -3244,7 +3318,9 @@ impl CircuitCells {
         let quarantine_route = route_local_evidence
             && (consec_rto >= 3 || stream_rto_events > CIRCUIT_ROUTE_NO_PROGRESS_RTO_EVENTS);
         if !quarantine_route {
-            let remapped = self.remap_stream_route(dst_node, stream_id, route).await;
+            let remapped = self
+                .remap_stream_route(dst_node, stream_id, route, false)
+                .await;
             let stats = route
                 .stats
                 .as_ref()
@@ -5390,11 +5466,6 @@ async fn open_outbound_circuit(
         return Err("resolve receiver ads: no stream rendezvous ad".to_string());
     }
     ads = stream_ads;
-    let freshest_stream_valid_from = ads
-        .iter()
-        .map(|ad| ad.valid_from_unix)
-        .max()
-        .unwrap_or_default();
     let before_fresh_filter = ads.len();
     // Stream rendezvous ads are published one relay at a time, so their
     // valid_from timestamps can legitimately differ by a few seconds on a cold
@@ -5403,19 +5474,9 @@ async fn open_outbound_circuit(
     // route. Keep the stale-ad filter, but allow modest publication skew; older
     // receive circuits are retained for CIRCUIT_RETIRE_GRACE to protect
     // in-flight streams.
-    let fresh_ads = ads
-        .iter()
-        .filter(|ad| {
-            ad.valid_from_unix
-                .saturating_add(STREAM_RENDEZVOUS_AD_FRESH_GRACE_SECS)
-                >= freshest_stream_valid_from
-        })
-        .cloned()
-        .collect::<Vec<_>>();
-    let fresh_count = fresh_ads.len();
-    if fresh_count >= desired_pool_target || fresh_count == 0 {
-        ads = fresh_ads;
-    } else {
+    let (freshest_stream_valid_from, fresh_count) =
+        prefer_fresh_stream_rendezvous_ads(&mut ads, desired_pool_target);
+    if fresh_count < desired_pool_target {
         // A quick app restart can publish one fresh stream-cookie ad while the
         // other rendezvous relays still expose older-but-valid ads. The inbound
         // side deliberately keeps retired receive circuits alive for
@@ -5424,7 +5485,7 @@ async fn open_outbound_circuit(
         diag_node(
             &me,
             &format!(
-                "outbound stream rendezvous fresh filter underfilled for {} ({}/{}); retaining older valid ads",
+                "outbound stream rendezvous fresh filter underfilled for {} ({}/{} relays); retaining older valid ads",
                 short_node(&dst_node),
                 fresh_count,
                 desired_pool_target
@@ -5434,12 +5495,11 @@ async fn open_outbound_circuit(
     diag_node(
         &me,
         &format!(
-            "outbound stream rendezvous filter for {} stream_ads={} ads {}->{} fresh={}->{} max_valid_from={} resolve_ms={resolve_ms}",
+            "outbound stream rendezvous filter for {} stream_ads={} ads {}->{} fresh_relays={} max_valid_from={} resolve_ms={resolve_ms}",
             short_node(&dst_node),
             before_fresh_filter,
             resolved_ads,
-            before_fresh_filter,
-            before_fresh_filter,
+            ads.len(),
             fresh_count,
             freshest_stream_valid_from,
         ),
@@ -6053,6 +6113,7 @@ enum CircuitFeedMode {
         channel: u64,
         cipher: Arc<crate::media::MediaCipher>,
         receive_activity: Arc<std::sync::atomic::AtomicU64>,
+        peer_delivered: Arc<std::sync::atomic::AtomicBool>,
         #[cfg(test)]
         received_cells: Option<Arc<AtomicU64>>,
     },
@@ -6102,15 +6163,9 @@ async fn run_circuit_feed(
         if recv_rx.recv_many(&mut batch, 256).await == 0 {
             break;
         }
-        if let Some(activity) = activity.as_ref() {
-            mark_circuit_activity(activity);
-        }
-        // RECEIVE-only stamp for the inbound-starvation detector: sends
-        // also move `activity`, so it can't distinguish "network answers
-        // us" from "we keep shouting into a void".
-        if let Some(inbound) = inbound_activity.as_ref() {
-            mark_circuit_activity(inbound);
-        }
+        let mut received_stream_cell = false;
+        let track_activity = activity.is_some() || inbound_activity.is_some();
+        let trace = veil_session::rt_trace::rt_trace_enabled();
         for framed in batch.drain(..) {
             if veil_anonymity::circuit_data::is_probe_echo(&framed) {
                 // Loopback splice-probe echo: the terminus binding is
@@ -6185,6 +6240,7 @@ async fn run_circuit_feed(
                 channel,
                 cipher,
                 receive_activity,
+                peer_delivered,
                 ..
             } = &mode
             {
@@ -6220,6 +6276,7 @@ async fn run_circuit_feed(
                         // Never refresh on the clear envelope, failed seals,
                         // replays, file data or local sends.
                         receive_activity.fetch_add(1, std::sync::atomic::Ordering::Release);
+                        peer_delivered.store(true, std::sync::atomic::Ordering::Release);
                     }
                 }
                 continue;
@@ -6245,8 +6302,10 @@ async fn run_circuit_feed(
                     // A congested stream must not spend media's receive time
                     // allocating payloads that will immediately be discarded.
                     let app = veil_app::address::app_id(&node, STREAM_NAMESPACE, STREAM_NAME);
-                    if veil_session::rt_trace::rt_trace_enabled() {
-                        match Frame::decode(&framed[cell_offset..]) {
+                    if trace || (track_activity && !received_stream_cell) {
+                        let frame = Frame::decode(&framed[cell_offset..]);
+                        received_stream_cell |= frame.is_some();
+                        match frame {
                             Some(Frame::Syn { .. }) => {
                                 trace_stream_ingress("syn_admitted", &mut syn_received);
                             }
@@ -6273,6 +6332,16 @@ async fn run_circuit_feed(
                     }
                 }
                 Err(mpsc::error::TrySendError::Closed(_)) => break 'feed,
+            }
+        }
+        // A relay's loopback probe confirms the local circuit, not the peer's
+        // stream. Only a decodable, admitted stream cell ends the silence.
+        if received_stream_cell {
+            if let Some(activity) = activity.as_ref() {
+                mark_circuit_activity(activity);
+            }
+            if let Some(inbound) = inbound_activity.as_ref() {
+                mark_circuit_activity(inbound);
             }
         }
     }
@@ -6968,6 +7037,7 @@ mod tests {
                 channel: registration.chan,
                 cipher: Arc::clone(&registration.cipher),
                 receive_activity: Arc::default(),
+                peer_delivered: Arc::default(),
                 received_cells: None,
             },
         )
@@ -7003,18 +7073,24 @@ mod tests {
         *corrupt.last_mut().unwrap() ^= 1;
         let activity = Arc::new(AtomicU64::new(0));
         let cases = [
-            (peer, b"file cell".to_vec(), false),
-            ([0xbe; 32], valid.clone(), false),
-            (peer, corrupt, false),
-            (peer, valid.clone(), true),
-            (peer, valid, false), // Authenticated replay is not fresh receipt.
-            (peer, fresh, true),
+            (
+                veil_anonymity::circuit_data::CIRCUIT_PROBE_MAGIC.to_vec(),
+                true,
+                false,
+            ),
+            (feed_envelope(peer, b"file cell"), false, false),
+            (feed_envelope([0xbe; 32], &valid), false, false),
+            (feed_envelope(peer, &corrupt), false, false),
+            (feed_envelope(peer, &valid), true, true),
+            (feed_envelope(peer, &valid), false, false), // Authenticated replay.
+            (feed_envelope(peer, &fresh), true, true),
         ];
-        for (source, bytes, expected) in cases {
+        for (bytes, local_activity, peer_activity) in cases {
             let before = activity.load(Ordering::Acquire);
+            let peer_delivered = Arc::new(std::sync::atomic::AtomicBool::new(false));
             let (tx, rx) = tokio::sync::mpsc::channel(1);
             let (stream_tx, mut stream_rx) = tokio::sync::mpsc::channel(1);
-            tx.try_send(feed_envelope(source, &bytes)).unwrap();
+            tx.try_send(bytes).unwrap();
             drop(tx);
             super::run_circuit_feed(
                 services.clone(),
@@ -7029,11 +7105,13 @@ mod tests {
                     channel: registration.chan,
                     cipher: Arc::clone(&registration.cipher),
                     receive_activity: Arc::clone(&activity),
+                    peer_delivered: Arc::clone(&peer_delivered),
                     received_cells: None,
                 },
             )
             .await;
-            assert_eq!(activity.load(Ordering::Acquire) != before, expected);
+            assert_eq!(activity.load(Ordering::Acquire) != before, local_activity);
+            assert_eq!(peer_delivered.load(Ordering::Acquire), peer_activity);
             assert!(stream_rx.try_recv().is_err());
         }
         assert_eq!(media_rx.try_recv().unwrap(), packet);

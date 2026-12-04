@@ -3707,3 +3707,129 @@ async fn slow_confirmation_does_not_delay_other_inbound_feeds() {
         "ready circuit did not deliver while its neighbour was unconfirmed"
     );
 }
+#[tokio::test]
+async fn handshake_retries_visit_every_compatible_relay_before_repeating() {
+    let mut f = fixture().await;
+    let destination = [0xb9; 32];
+    let (second, _, _second_outbox) = add_circuit(&f.cells.services);
+    let (third, _, _third_outbox) = add_circuit(&f.cells.services);
+    let paths = [&f.circuit, &second, &third].map(|circuit| protected_route(circuit, f.cells.me));
+    paths[0].stats.as_ref().unwrap().record_stream_open();
+    f.cells.outbound_circuits.lock().await.insert(
+        destination,
+        vec![
+            entry(&paths[0], &[71]),
+            entry(&paths[1], &[]),
+            entry(&paths[2], &[]),
+        ],
+    );
+    let key = (destination, 71, RouteClass::Bulk);
+    f.cells
+        .stream_routes
+        .lock()
+        .await
+        .insert(key, paths[0].clone());
+
+    for next in [1, 2, 0, 1, 2, 0] {
+        let current = f.cells.stream_routes.lock().await[&key].clone();
+        assert!(
+            f.cells
+                .remap_stream_route(destination, 71, &current, true)
+                .await
+        );
+        assert!(Arc::ptr_eq(
+            &f.cells.stream_routes.lock().await[&key].circuit,
+            &paths[next].circuit
+        ));
+    }
+
+    f.runtime.stop().await.unwrap();
+}
+
+#[test]
+fn fresh_stream_ads_count_distinct_relays() {
+    let key = veil_crypto::generate_keypair(veil_types::SignatureAlgorithm::Ed25519);
+    let peer = *blake3::hash(&STANDARD.decode(&key.public_key).unwrap()).as_bytes();
+    let now = veil_util::unix_secs_now_u64();
+    let ad = |relay: u8, stamp, cookie: u8| {
+        let signed = sign_rendezvous_ad_v5(
+            peer,
+            [relay; 32],
+            [cookie; COOKIE_LEN],
+            [0x33; 32],
+            stamp,
+            now + 3600,
+            &[],
+            &[],
+            &[],
+            0,
+            &[],
+            &key.public_key,
+            &key.private_key,
+            veil_types::SignatureAlgorithm::Ed25519,
+        )
+        .unwrap();
+        veil_anonymity::rendezvous::decode_rendezvous_ad(&signed).unwrap()
+    };
+    let older = now - STREAM_RENDEZVOUS_AD_FRESH_GRACE_SECS - 1;
+    let mut ads = vec![
+        ad(1, now, 0x11),
+        ad(1, now, 0x12),
+        ad(1, now, 0x13),
+        ad(2, older, 0x21),
+    ];
+    assert_eq!(prefer_fresh_stream_rendezvous_ads(&mut ads, 3), (now, 1));
+    assert!(ads.iter().any(|ad| ad.rendezvous_node_id == [2; 32]));
+
+    ads.extend([ad(3, now, 0x31), ad(4, now, 0x41)]);
+    assert_eq!(prefer_fresh_stream_rendezvous_ads(&mut ads, 3), (now, 3));
+    assert!(ads.iter().all(|ad| ad.rendezvous_node_id != [2; 32]));
+}
+
+#[tokio::test]
+async fn receive_starvation_clock_ignores_local_echoes_and_invalid_frames() {
+    let mut f = fixture().await;
+    let before = Instant::now() - CIRCUIT_INBOUND_STARVATION_AFTER - Duration::from_secs(5);
+    let inbound = Arc::new(Mutex::new(before));
+    let confirmed = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let valid = Frame::Syn {
+        stream_id: 91,
+        isn: 500,
+        win: 8192,
+    }
+    .encode();
+    for expect_activity in [false, true] {
+        let (feed_tx, feed_rx) = mpsc::channel(4);
+        let (stream_tx, mut stream_rx) = mpsc::channel(4);
+        feed_tx
+            .try_send(veil_anonymity::circuit_data::CIRCUIT_PROBE_MAGIC.to_vec())
+            .unwrap();
+        feed_tx
+            .try_send(vec![0x81; CIRCUIT_PEER_TAG_LEN + 1])
+            .unwrap();
+        if expect_activity {
+            let mut cell = [0x81; CIRCUIT_PEER_TAG_LEN].to_vec();
+            cell.extend_from_slice(&valid);
+            feed_tx.try_send(cell).unwrap();
+        }
+        drop(feed_tx);
+        run_circuit_feed(
+            f.cells.services.clone(),
+            feed_rx,
+            stream_tx,
+            None,
+            Some(Arc::clone(&inbound)),
+            Arc::clone(&f.cells.peer_tags),
+            Some(Arc::clone(&confirmed)),
+            CircuitFeedMode::Streams,
+        )
+        .await;
+        assert_eq!(*inbound.lock().unwrap() > before, expect_activity);
+        assert_eq!(
+            std::iter::from_fn(|| stream_rx.try_recv().ok()).any(|(_, cell)| cell == valid),
+            expect_activity
+        );
+    }
+    assert!(confirmed.load(Ordering::Acquire));
+    f.runtime.stop().await.unwrap();
+}
