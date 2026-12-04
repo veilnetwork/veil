@@ -2057,11 +2057,6 @@ impl NodeServices {
         let mut trace = StreamTrace::new(&self.logger, StreamStage::RelayDirectory);
 
         let relay_key = relay_directory_dht_key(&relay);
-        let gate = self.anonymity.stream_directory_lookup_gate(relay);
-        let mut wait_trace = StreamTrace::new(&self.logger, StreamStage::DirectoryWarmLock);
-        let _lookup = gate.lock().await;
-        wait_trace.finish(true, 1);
-        drop(wait_trace);
         if self
             .dht
             .get_local(&relay_key)
@@ -2072,32 +2067,49 @@ impl NodeServices {
             return true;
         }
 
-        // A stream circuit to an exact rendezvous R needs R's relay-directory
-        // entry (its onion X25519 key). In the sparse pinned/mobile topology, R
-        // is often a directly-connected relay while the local DHT shard is still
-        // cold. Ask that exact connected peer first; it answers authoritatively
-        // from its own store_local, and the signature/node-id binding below keeps
-        // a malicious peer from poisoning the cache.
-        if let Some(bytes) = crate::mlkem_resolver::recursive_dht_get(
-            &self.dht,
-            &self.session_tx_registry,
-            &self.dispatcher.pending_recursive,
-            *self.identity.local_identity.node_id.as_bytes(),
-            relay_key,
-            RELAY_RESOLVE_TIMEOUT,
-            Some(relay),
-            move |bytes| Self::valid_stream_relay_directory_entry(relay, bytes),
-        )
-        .await
-            && Self::valid_stream_relay_directory_entry(relay, &bytes)
-        {
-            self.dht.store_local(relay_key, bytes);
-            trace.finish(true, 1);
-            return true;
-        }
+        let (wave, shared) = self.anonymity.stream_directory_lookup_wave(relay);
+        let mut wait_trace =
+            shared.then(|| StreamTrace::new(&self.logger, StreamStage::DirectoryWarmLock));
+        let found = *wave
+            .result
+            .get_or_init(|| async {
+                // If the original waiter was cancelled, any replacement shares
+                // the remaining budget of this wave.
+                let remaining = RELAY_RESOLVE_TIMEOUT.saturating_sub(wave.started.elapsed());
+                if remaining.is_zero() {
+                    return false;
+                }
+                // A stream circuit to an exact rendezvous R needs R's relay-directory
+                // entry (its onion X25519 key). In the sparse pinned/mobile topology, R
+                // is often a directly-connected relay while the local DHT shard is still
+                // cold. Ask that exact connected peer first; it answers authoritatively
+                // from its own store_local, and the signature/node-id binding below keeps
+                // a malicious peer from poisoning the cache.
+                if let Some(bytes) = crate::mlkem_resolver::recursive_dht_get(
+                    &self.dht,
+                    &self.session_tx_registry,
+                    &self.dispatcher.pending_recursive,
+                    *self.identity.local_identity.node_id.as_bytes(),
+                    relay_key,
+                    remaining,
+                    Some(relay),
+                    move |bytes| Self::valid_stream_relay_directory_entry(relay, bytes),
+                )
+                .await
+                    && Self::valid_stream_relay_directory_entry(relay, &bytes)
+                {
+                    self.dht.store_local(relay_key, bytes);
+                    return true;
+                }
 
-        trace.finish(false, 0);
-        false
+                false
+            })
+            .await;
+        if let Some(wait_trace) = &mut wait_trace {
+            wait_trace.finish(found, usize::from(found));
+        }
+        trace.finish(found, usize::from(found));
+        found
     }
 
     async fn cache_stream_relay_directories_for_path(
