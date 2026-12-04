@@ -2051,7 +2051,7 @@ async fn private_receive_repair_visits_every_live_terminus() {
         tokio::time::timeout(Duration::from_secs(30), async {
             loop {
                 let current = routes.receive_addresses_for_test();
-                if let Some((_, cookie)) = current.first()
+                if let Some((_, cookie)) = current.iter().find(|(plane, _)| *plane == 0)
                     && Some(*cookie) != previous
                     && let Some(index) = termini.iter().copied().find(|&index| {
                         services[index]
@@ -2085,6 +2085,13 @@ async fn private_receive_repair_visits_every_live_terminus() {
     let (control, _) = observe(Some(cookie)).await;
     drop(ca);
     stand.stop().await;
-    assert_eq!(visited, [termini[0], termini[1], termini[2], termini[0]]);
+    // The hedge can select any ready candidate. Require each distinct
+    // terminus to be used before one is revisited, regardless of ACK order.
+    let mut before_reuse = [visited[0], visited[1], visited[2]];
+    before_reuse.sort_unstable();
+    let mut all = termini;
+    all.sort_unstable();
+    assert_eq!(before_reuse, all);
+    assert!(all.contains(&visited[3]));
     assert_eq!(control, termini[2]);
 }

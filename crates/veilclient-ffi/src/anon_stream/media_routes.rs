@@ -190,8 +190,14 @@ impl OfferInbox {
         self.highest = Some(offer.clone());
     }
 
+    #[cfg(test)]
     fn is_current(&self, offer: &Offer) -> bool {
         self.highest.as_ref() == Some(offer)
+    }
+
+    fn destination(&self, plane: usize) -> Option<(u64, &ReceiveAddress)> {
+        let offer = self.highest.as_ref()?;
+        Some((offer.channel, offer.receive_address(plane)?))
     }
 }
 
@@ -458,6 +464,7 @@ pub(crate) struct MediaRoutes {
     bootstrap_sender: Option<Arc<AppSender>>,
     outgoing: [tokio::sync::Mutex<Option<(ReceiveAddress, PinnedRoute, u64)>>; 4],
     repair_generation: [AtomicU64; 4],
+    outgoing_changes: [tokio::sync::watch::Sender<()>; 4],
     offers: Mutex<OfferInbox>,
     closed: AtomicBool,
     secondary_active: AtomicBool,
@@ -498,6 +505,7 @@ impl MediaRoutes {
             bootstrap_sender,
             outgoing: std::array::from_fn(|_| tokio::sync::Mutex::new(None)),
             repair_generation: std::array::from_fn(|_| AtomicU64::new(0)),
+            outgoing_changes: std::array::from_fn(|_| tokio::sync::watch::channel(()).0),
             offers: Mutex::new(OfferInbox::default()),
             closed: AtomicBool::new(false),
             secondary_active: AtomicBool::new(false),
@@ -586,7 +594,15 @@ impl MediaRoutes {
         }
         let mut offers = self.offers.lock().unwrap_or_else(|p| p.into_inner());
         if !self.closed.load(Ordering::Acquire) {
+            let previous = OfferInbox {
+                highest: offers.highest.clone(),
+            };
             offers.accept(offer);
+            for (i, changes) in self.outgoing_changes.iter().enumerate() {
+                if previous.destination(i) != offers.destination(i) {
+                    changes.send_modify(|_| {});
+                }
+            }
         }
     }
 
@@ -637,6 +653,7 @@ impl MediaRoutes {
             if let Ok(mut route) = self.outgoing[i].try_lock() {
                 route.take();
             }
+            self.outgoing_changes[i].send_modify(|_| {});
         }
     }
 
@@ -792,7 +809,7 @@ impl MediaRoutes {
             if !ready && let Some(route) = open_private_route(core, address.relay, self).await {
                 let mut outgoing = self.outgoing[i].lock().await;
                 let offers = self.offers.lock().unwrap_or_else(|p| p.into_inner());
-                if offers.is_current(&offer)
+                if offers.destination(i) == Some((offer.channel, address))
                     && !self.closed.load(Ordering::Acquire)
                     && self.repair_generation[i].load(Ordering::Acquire) == repair_generation
                 {
@@ -815,15 +832,33 @@ impl MediaRoutes {
     }
 
     async fn run_sender(self: Arc<Self>, i: usize) {
+        self.run_sender_with(i, || self.refresh_outgoing(i)).await;
+    }
+
+    async fn run_sender_with<F: std::future::Future<Output = ()>>(
+        &self,
+        i: usize,
+        mut refresh: impl FnMut() -> F,
+    ) {
         let mut tick = tokio::time::interval(Duration::from_secs(2));
         tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        let mut changes = self.outgoing_changes[i].subscribe();
         loop {
-            tick.tick().await;
+            tokio::select! {
+                _ = tick.tick() => {}
+                _ = changes.changed() => {}
+            }
             if self.closed.load(Ordering::Acquire) {
                 break;
             }
-            if self.outgoing_active(i) {
-                self.refresh_outgoing(i).await;
+            while self.outgoing_active(i) {
+                // The in-progress route owns its cleanup. Drop it as soon as
+                // this plane gets a different address or a repair generation.
+                tokio::select! {
+                    biased;
+                    _ = changes.changed() => {}
+                    _ = refresh() => break,
+                }
             }
         }
     }
@@ -1466,6 +1501,64 @@ mod tests {
         inbox.accept(rebuilt.clone());
         inbox.accept(offer(1, u64::MAX));
         assert!(inbox.is_current(&rebuilt));
+    }
+
+    #[tokio::test]
+    async fn outgoing_route_replacement_cancels_the_old_open() {
+        let peer = [0xe8; 32];
+        let cipher =
+            Arc::new(crate::media::cipher_for_test(&peer, &[0x21; 32], &[0x22; 32]).unwrap());
+        let (_dir, mut node, routes) = fixture(peer, 0xe801, cipher).await;
+        let (attempts, mut started) = tokio::sync::mpsc::unbounded_channel();
+        let old = extended_offer(1, 1);
+        routes.accept_control(&old.encode());
+        let runner = Arc::clone(&routes);
+        let worker = tokio::spawn(async move {
+            runner
+                .run_sender_with(0, || {
+                    let cookie = runner
+                        .offers
+                        .lock()
+                        .unwrap()
+                        .destination(0)
+                        .unwrap()
+                        .1
+                        .cookie;
+                    let attempts = attempts.clone();
+                    async move {
+                        attempts.send(cookie).unwrap();
+                        std::future::pending::<()>().await;
+                    }
+                })
+                .await;
+        });
+        assert_eq!(
+            tokio::time::timeout(Duration::from_secs(1), started.recv())
+                .await
+                .unwrap(),
+            Some([1; 16]),
+        );
+        let mut auxiliary = extended_offer(1, 2);
+        auxiliary.routes[1].cookie = [6; 16];
+        routes.accept_control(&auxiliary.encode());
+        assert!(
+            tokio::time::timeout(Duration::from_millis(50), started.recv())
+                .await
+                .is_err()
+        );
+        let mut replacement = extended_offer(1, 3);
+        replacement.routes[0].cookie = [7; 16];
+        routes.accept_control(&replacement.encode());
+        assert_eq!(
+            tokio::time::timeout(Duration::from_secs(1), started.recv())
+                .await
+                .unwrap(),
+            Some([7; 16]),
+        );
+        worker.abort();
+        let _ = worker.await;
+        routes.stop();
+        node.stop().await.unwrap();
     }
 
     #[tokio::test]
