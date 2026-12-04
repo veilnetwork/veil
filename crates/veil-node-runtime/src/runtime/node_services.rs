@@ -2057,6 +2057,11 @@ impl NodeServices {
         let mut trace = StreamTrace::new(&self.logger, StreamStage::RelayDirectory);
 
         let relay_key = relay_directory_dht_key(&relay);
+        let gate = self.anonymity.stream_directory_lookup_gate(relay);
+        let mut wait_trace = StreamTrace::new(&self.logger, StreamStage::DirectoryWarmLock);
+        let _lookup = gate.lock().await;
+        wait_trace.finish(true, 1);
+        drop(wait_trace);
         if self
             .dht
             .get_local(&relay_key)
@@ -2151,12 +2156,29 @@ impl NodeServices {
             }
         }
 
+        use futures::StreamExt as _;
         let mut cached = 0usize;
-        for relay in relays {
-            if self.cache_stream_relay_directory(relay).await {
+        let requests = futures::stream::iter(relays)
+            .map(|relay| self.cache_stream_relay_directory(relay))
+            .buffer_unordered(3);
+        futures::pin_mut!(requests);
+        while let Some(found) = requests.next().await {
+            if found {
                 cached += 1;
             }
+            if self
+                .select_onion_relay_path_to(rendezvous_node_id, hop_count)
+                .is_ok()
+            {
+                return cached;
+            }
         }
+
+        // The opportunistic, broader search is shared. A cold exact route
+        // never waits for another destination's optional search.
+        let Ok(_warm_guard) = self.anonymity.stream_relay_directory_warm_lock.try_lock() else {
+            return cached;
+        };
 
         // Mirror the MIDDLE-selector's candidate set so every relay
         // `select_onion_relay_path_to` might pick as a middle has its RD warmed
@@ -2214,6 +2236,21 @@ impl NodeServices {
                 std::time::Duration::from_secs(5),
             )
             .await;
+        if self
+            .select_onion_relay_path_to(rendezvous_node_id, hop_count)
+            .is_err()
+        {
+            let outbox: Arc<dyn veil_dht::FrameRouter> =
+                Arc::clone(&self.session_outbox) as Arc<dyn veil_dht::FrameRouter>;
+            cached += service_tasks::warm_connected_relay_directory(
+                &self.live_sessions,
+                &self.dht,
+                &outbox,
+                &self.logger,
+                Some(&self.dispatcher.crypto.peer_cap_flags),
+            )
+            .await;
+        }
         cached
     }
 
@@ -2259,49 +2296,20 @@ impl NodeServices {
         let relay_path = match self.select_onion_relay_path_to(rendezvous_node_id, hop_count) {
             Ok(path) => path,
             Err(_) => {
-                let mut wait_trace = StreamTrace::new(&self.logger, StreamStage::DirectoryWarmLock);
-                let _warm_guard = self.anonymity.stream_relay_directory_warm_lock.lock().await;
-                wait_trace.finish(true, 1);
-                drop(wait_trace);
-
-                // Another parallel stream worker may have completed the
-                // cold-start warm while we waited for the single-flight
-                // guard. Re-check before doing any network DHT work.
-                match self.select_onion_relay_path_to(rendezvous_node_id, hop_count) {
-                    Ok(path) => path,
-                    Err(_) => {
-                        let mut warm_trace =
-                            StreamTrace::new(&self.logger, StreamStage::DirectoryWarm);
-                        let cached = self
-                            .cache_stream_relay_directories_for_path(rendezvous_node_id, hop_count)
-                            .await;
-
-                        let outbox: Arc<dyn veil_dht::FrameRouter> =
-                            Arc::clone(&self.session_outbox) as Arc<dyn veil_dht::FrameRouter>;
-                        service_tasks::warm_connected_relay_directory(
-                            &self.live_sessions,
-                            &self.dht,
-                            &outbox,
-                            &self.logger,
-                            Some(&self.dispatcher.crypto.peer_cap_flags),
-                        )
-                        .await;
-
-                        warm_trace.finish(true, cached);
-                        drop(warm_trace);
-
-                        let path =
-                            self.select_onion_relay_path_to(rendezvous_node_id, hop_count)?;
-                        if cached > 0 {
-                            log::debug!(
-                                "onion-stream.relay-directory.prewarmed cached={} R={}",
-                                cached,
-                                veil_util::hex_short(&rendezvous_node_id),
-                            );
-                        }
-                        path
-                    }
+                let mut warm_trace = StreamTrace::new(&self.logger, StreamStage::DirectoryWarm);
+                let cached = self
+                    .cache_stream_relay_directories_for_path(rendezvous_node_id, hop_count)
+                    .await;
+                warm_trace.finish(true, cached);
+                let path = self.select_onion_relay_path_to(rendezvous_node_id, hop_count)?;
+                if cached > 0 {
+                    log::debug!(
+                        "onion-stream.relay-directory.prewarmed cached={} R={}",
+                        cached,
+                        veil_util::hex_short(&rendezvous_node_id),
+                    );
                 }
+                path
             }
         };
         if let Some(group) = group {

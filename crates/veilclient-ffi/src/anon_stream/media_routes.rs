@@ -454,6 +454,17 @@ where
     None
 }
 
+async fn open_until_receive_repair<T>(
+    repairs: &mut tokio::sync::watch::Receiver<()>,
+    opening: impl std::future::Future<Output = T>,
+) -> Option<T> {
+    tokio::select! {
+        biased;
+        _ = repairs.changed() => None,
+        route = opening => Some(route),
+    }
+}
+
 /// The fallback pools are used only while a peer is older or a private route
 /// is not yet ready. Dedicated send/receive handles belong to this call.
 pub(crate) struct MediaRoutes {
@@ -465,6 +476,7 @@ pub(crate) struct MediaRoutes {
     outgoing: [tokio::sync::Mutex<Option<(ReceiveAddress, PinnedRoute, u64)>>; 4],
     repair_generation: [AtomicU64; 4],
     outgoing_changes: [tokio::sync::watch::Sender<()>; 4],
+    incoming_repairs: tokio::sync::watch::Sender<()>,
     offers: Mutex<OfferInbox>,
     closed: AtomicBool,
     secondary_active: AtomicBool,
@@ -506,6 +518,7 @@ impl MediaRoutes {
             outgoing: std::array::from_fn(|_| tokio::sync::Mutex::new(None)),
             repair_generation: std::array::from_fn(|_| AtomicU64::new(0)),
             outgoing_changes: std::array::from_fn(|_| tokio::sync::watch::channel(()).0),
+            incoming_repairs: tokio::sync::watch::channel(()).0,
             offers: Mutex::new(OfferInbox::default()),
             closed: AtomicBool::new(false),
             secondary_active: AtomicBool::new(false),
@@ -655,6 +668,7 @@ impl MediaRoutes {
             }
             self.outgoing_changes[i].send_modify(|_| {});
         }
+        self.incoming_repairs.send_modify(|_| {});
     }
 
     pub(crate) async fn send(&self, plane: LocalMediaPlane, sealed: &SealedMediaCell) -> bool {
@@ -877,8 +891,17 @@ impl MediaRoutes {
         let mut retired = Vec::<(Instant, PinnedRoute)>::new();
         let mut tick = tokio::time::interval(Duration::from_secs(2));
         tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        let mut repairs = self.incoming_repairs.subscribe();
+        let mut repair_now = false;
         loop {
-            tick.tick().await;
+            if !repair_now {
+                tokio::select! {
+                    biased;
+                    _ = repairs.changed() => {}
+                    _ = tick.tick() => {}
+                }
+            }
+            repair_now = false;
             if self.closed.load(Ordering::Acquire) {
                 break;
             }
@@ -907,16 +930,23 @@ impl MediaRoutes {
                     .into_iter()
                     .partition(|relay| !repairing || !failed_relays.contains(relay));
                 let opener = |relay| open_private_route(core, relay, &self);
-                let mut route = first_ready_private_route(untried, opener).await;
-                if route.is_none()
-                    && self.repair_generation[i].load(Ordering::Acquire) == generation
-                {
-                    route = first_ready_private_route(tried, opener).await;
-                }
+                let opening = async {
+                    let route = first_ready_private_route(untried, opener).await;
+                    if route.is_some() {
+                        route
+                    } else {
+                        first_ready_private_route(tried, opener).await
+                    }
+                };
+                let Some(route) = open_until_receive_repair(&mut repairs, opening).await else {
+                    repair_now = true;
+                    continue;
+                };
                 if let Some(route) = route {
                     if self.closed.load(Ordering::Acquire)
                         || self.repair_generation[i].load(Ordering::Acquire) != generation
                     {
+                        repair_now = true;
                         continue;
                     }
                     let address = ReceiveAddress {
@@ -1593,6 +1623,31 @@ mod tests {
         .unwrap();
         node.stop().await.unwrap();
     }
+}
+
+#[cfg(test)]
+#[tokio::test]
+async fn incoming_private_route_repair_supersedes_a_pending_open() {
+    let (wake, mut repairs) = tokio::sync::watch::channel(());
+    let (entered, started) = tokio::sync::oneshot::channel();
+    let worker = tokio::spawn(async move {
+        let old = open_until_receive_repair(&mut repairs, async {
+            entered.send(()).unwrap();
+            std::future::pending::<()>().await;
+        })
+        .await;
+        assert!(old.is_none());
+        open_until_receive_repair(&mut repairs, async { 7 }).await
+    });
+    started.await.unwrap();
+    wake.send_modify(|_| {});
+    assert_eq!(
+        tokio::time::timeout(Duration::from_secs(1), worker)
+            .await
+            .unwrap()
+            .unwrap(),
+        Some(7),
+    );
 }
 
 #[cfg(test)]

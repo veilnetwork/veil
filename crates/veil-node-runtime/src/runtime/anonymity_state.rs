@@ -24,7 +24,9 @@
 //! read-once per loop iteration).
 
 use std::collections::HashMap;
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, Weak};
+
+type DirectoryLookupGates = Mutex<HashMap<[u8; 32], Weak<tokio::sync::Mutex<()>>>>;
 
 use veil_anonymity::relay_reputation::RelayReputation;
 use veil_anonymity::rendezvous::{RendezvousAd, RendezvousPublisherEntry, is_currently_valid};
@@ -810,11 +812,10 @@ pub struct AnonymityState {
     /// a republished entry is a different key; freshness is never cached.
     pub relay_entry_verify_cache: Arc<veil_anonymity::directory::VerifiedEntryCache>,
 
-    /// Single-flight guard for cold relay-directory warming on stream circuit
-    /// open. A file download can start several parallel stream workers; without
-    /// coalescing, each worker probes the same relay-directory DHT keys at once
-    /// and legitimate traffic can trip recursive-query abuse limits.
+    /// Optional broad warm-up of shared middle relays.
     pub stream_relay_directory_warm_lock: Arc<tokio::sync::Mutex<()>>,
+    /// Independent lookups share a gate only when probing the same DHT key.
+    stream_directory_lookup_gates: Arc<DirectoryLookupGates>,
 
     /// Per-node anonymity-relay failure ledger (Epic 482.3/482.4 Phase A).
     /// Records relays observed to misbehave — a chosen first hop with no live
@@ -938,6 +939,23 @@ pub struct OnionServiceEntry {
 }
 
 impl AnonymityState {
+    pub(crate) fn stream_directory_lookup_gate(
+        &self,
+        relay: [u8; 32],
+    ) -> Arc<tokio::sync::Mutex<()>> {
+        let mut gates = self
+            .stream_directory_lookup_gates
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if let Some(gate) = gates.get(&relay).and_then(Weak::upgrade) {
+            return gate;
+        }
+        gates.retain(|_, gate| gate.strong_count() > 0);
+        let gate = Arc::new(tokio::sync::Mutex::new(()));
+        gates.insert(relay, Arc::downgrade(&gate));
+        gate
+    }
+
     /// Construct fresh state from operator config + a freshly-generated
     /// X25519 keypair. Caller decides which key (e.g. random, OR
     /// device-stable cached one — see `node/identity/anonymity_x25519.rs`).
@@ -960,6 +978,7 @@ impl AnonymityState {
             onion_resolve_cache: Arc::new(RendezvousResolveCache::new()),
             relay_entry_verify_cache: Arc::new(veil_anonymity::directory::VerifiedEntryCache::new()),
             stream_relay_directory_warm_lock: Arc::new(tokio::sync::Mutex::new(())),
+            stream_directory_lookup_gates: Arc::new(Mutex::new(HashMap::new())),
             relay_reputation: Arc::new(RelayReputation::new()),
             reply_block_store: Arc::new(ReplyBlockStore::new()),
             auth_deliver_replay_cache: Arc::new(
@@ -998,6 +1017,7 @@ impl AnonymityState {
             onion_resolve_cache: Arc::clone(&self.onion_resolve_cache),
             relay_entry_verify_cache: Arc::clone(&self.relay_entry_verify_cache),
             stream_relay_directory_warm_lock: Arc::clone(&self.stream_relay_directory_warm_lock),
+            stream_directory_lookup_gates: Arc::clone(&self.stream_directory_lookup_gates),
             relay_reputation: Arc::clone(&self.relay_reputation),
             reply_block_store: Arc::clone(&self.reply_block_store),
             auth_deliver_replay_cache: Arc::clone(&self.auth_deliver_replay_cache),
@@ -1013,6 +1033,26 @@ impl AnonymityState {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn stream_directory_lookup_coalesces_only_the_same_relay() {
+        let state = AnonymityState::new(
+            false,
+            0,
+            Arc::new(x25519_dalek::StaticSecret::from([1; 32])),
+            None,
+            Vec::new(),
+        );
+        let first = state.stream_directory_lookup_gate([2; 32]);
+        let held = first.try_lock().unwrap();
+        let same = state.stream_directory_lookup_gate([2; 32]);
+        assert!(Arc::ptr_eq(&first, &same));
+        assert!(same.try_lock().is_err());
+        let other = state.stream_directory_lookup_gate([3; 32]);
+        assert!(other.try_lock().is_ok());
+        drop(held);
+        assert!(same.try_lock().is_ok());
+    }
 
     fn ad(receiver: u8, relay: u8, valid_from: u64, valid_until: u64) -> RendezvousAd {
         RendezvousAd {
