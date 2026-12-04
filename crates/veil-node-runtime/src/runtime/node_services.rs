@@ -1908,24 +1908,20 @@ impl NodeServices {
     /// node-level mailbox publisher entry: senders resolve the receiver's ad to
     /// learn `R` and the receiver X25519 key, then address circuit cells to the
     /// deterministic stream cookie.
-    pub fn publish_stream_rendezvous_ad(&self, relay: [u8; 32], cookie: [u8; 16]) {
-        if !service_tasks::rendezvous_register_publisher(
-            &self.anonymity,
-            &relay,
-            cookie,
-            service_tasks::RENDEZVOUS_AD_VALIDITY_SECS,
-            None,
-        ) {
-            // Said out loud rather than swallowed: this receiver's stream ad
-            // will not be published, and every sender resolving it finds
-            // nothing (report17 V17-M6).
-            self.logger.warn(
+    /// Returns whether the route has a local publisher slot. Replication to
+    /// DHT peers is asynchronous.
+    pub fn publish_stream_rendezvous_ad(&self, relay: [u8; 32], cookie: [u8; 16]) -> bool {
+        if !service_tasks::rendezvous_register_stream_publisher(&self.anonymity, &relay, cookie) {
+            self.logger.info(
                 "anonymity.rendezvous_ad.slots_full",
-                "no publisher slot left for the stream rendezvous ad — it will \
-                 not be published",
+                format!(
+                    "no stream publisher slot for relay={}",
+                    veil_util::hex_short(&relay)
+                ),
             );
+            return false;
         }
-        let published = NodeRuntime::publish_live_rendezvous_ads(
+        NodeRuntime::publish_live_rendezvous_ads(
             &self.anonymity,
             self.identity.local_identity.as_ref(),
             &self.identity.sovereign_identity,
@@ -1933,19 +1929,7 @@ impl NodeServices {
             &self.logger,
             &self.session_tx_registry,
         );
-        if published > 0 {
-            self.logger.info(
-                "anonymity.stream_rendezvous_ad.published",
-                format!(
-                    "relay={} cookie={}",
-                    veil_util::hex_short(&relay),
-                    cookie
-                        .iter()
-                        .map(|b| format!("{b:02x}"))
-                        .collect::<String>(),
-                ),
-            );
-        }
+        true
     }
 
     /// Decrypt a small onion-stream peer-introduction payload sealed to this

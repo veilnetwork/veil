@@ -372,6 +372,11 @@ fn process_anonymous_deliver(
 /// `Lagged`; event-driven wakes do the bulk of the work.
 const RENDEZVOUS_RECIPIENT_CHECK_INTERVAL: std::time::Duration = std::time::Duration::from_secs(15);
 pub(crate) const MIN_MOBILE_RECIPIENT_RELAYS: usize = 3;
+// Ordinary recipient registrations share the live DHT slots with confirmed
+// stream circuits. Reserve room for both regardless of which starts first.
+const MAX_ORDINARY_RECIPIENT_RELAYS: usize = MIN_MOBILE_RECIPIENT_RELAYS;
+const MAX_STREAM_PUBLISHERS: usize =
+    veil_anonymity::rendezvous::MAX_RENDEZVOUS_AD_SLOTS as usize - MAX_ORDINARY_RECIPIENT_RELAYS;
 /// Min-interval debounce gate for event-driven re-checks: coalesces a burst of
 /// `SESSIONS_CHANGED` events into at most one re-check per window.
 const RENDEZVOUS_SESSION_EVENT_DEBOUNCE: std::time::Duration =
@@ -888,7 +893,35 @@ pub(crate) fn rendezvous_register_publisher(
     validity_window_secs: u64,
     ephemeral_ad_identity: Option<veil_anonymity::rendezvous::EphemeralAdIdentity>,
 ) -> bool {
-    let entry = veil_anonymity::rendezvous::RendezvousPublisherEntry {
+    let entry = plain_publisher_entry(relay, cookie, validity_window_secs, ephemeral_ad_identity);
+    insert_publisher_entry(&mut lock!(anonymity.rendezvous_publisher_entries), entry)
+}
+
+pub(crate) fn rendezvous_register_stream_publisher(
+    anonymity: &super::anonymity_state::AnonymityState,
+    relay: &[u8; 32],
+    cookie: [u8; 16],
+) -> bool {
+    let mut entries = lock!(anonymity.rendezvous_publisher_entries);
+    if entries
+        .iter()
+        .filter(|entry| entry.rendezvous_node_id != *relay && is_recipient_publisher(entry, cookie))
+        .count()
+        >= MAX_STREAM_PUBLISHERS
+    {
+        return false;
+    }
+    let entry = plain_publisher_entry(relay, cookie, RENDEZVOUS_AD_VALIDITY_SECS, None);
+    insert_publisher_entry(&mut entries, entry)
+}
+
+fn plain_publisher_entry(
+    relay: &[u8; 32],
+    cookie: [u8; 16],
+    validity_window_secs: u64,
+    ephemeral_ad_identity: Option<veil_anonymity::rendezvous::EphemeralAdIdentity>,
+) -> veil_anonymity::rendezvous::RendezvousPublisherEntry {
+    veil_anonymity::rendezvous::RendezvousPublisherEntry {
         rendezvous_node_id: *relay,
         auth_cookie: cookie,
         validity_window_secs,
@@ -900,8 +933,7 @@ pub(crate) fn rendezvous_register_publisher(
         rendezvous_kem_pk: Vec::new(),
         ephemeral_ad_identity,
         rendezvous_kem_valid_until_unix: 0,
-    };
-    insert_publisher_entry(&mut lock!(anonymity.rendezvous_publisher_entries), entry)
+    }
 }
 
 /// Register an app's independently discovered mailbox relay for sealed PUTs.
@@ -1041,11 +1073,7 @@ fn rendezvous_recipient_recheck(
     // Queue registrations for the new set before publishing its ads. If a
     // queue is unavailable, keep a working relay lower in the list. Existing
     // sessions remain available to senders with older ads.
-    let maximum = if keep_working {
-        MIN_MOBILE_RECIPIENT_RELAYS
-    } else {
-        targets.len()
-    };
+    let maximum = MAX_ORDINARY_RECIPIENT_RELAYS;
     let expected = &targets[..targets.len().min(maximum)];
     if !refresh
         && !recovering

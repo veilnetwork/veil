@@ -1405,6 +1405,55 @@ impl NodeRuntime {
             && stamps
                 .windows(2)
                 .all(|w| w[0].map(|s| s.0) == w[1].map(|s| s.0));
+        // A locally fresh batch may have been signed before its DHT replicas
+        // connected, or offered on sessions that have since been replaced.
+        // Retry placement with the same signed generation so a late replica
+        // does not have to wait for the ad's half-life to learn the routes.
+        if plain_batch_fresh
+            && !same_placement
+            && let Some(plan) = live.as_ref()
+            && !plan.replicas.is_empty()
+            && plan.replicas.len() <= veil_proto::budget::DHT_REPLICATION_K
+            && let Some(tx_reg) = session_tx_registry
+            && let Some((generation, true)) = stamps.first().copied().flatten()
+            && stamps
+                .iter()
+                .all(|stamp| *stamp == Some((generation, true)))
+        {
+            let mut complete = true;
+            for idx in 0..snapshot.len() {
+                let key = namespace.key(&receiver_node_id, idx as u8);
+                let Some(bytes) = dht.get_local(&key) else {
+                    complete = false;
+                    continue;
+                };
+                let admitted = crate::identity_local::publisher_dht::replicate_latest_dht_value(
+                    dht,
+                    tx_reg,
+                    receiver_node_id,
+                    key,
+                    bytes,
+                    generation,
+                );
+                complete &= admitted == plan.replicas.len();
+            }
+            if complete && let Some(plan) = live {
+                let slots = plan.batch.as_ref().map_or(snapshot.len(), |batch| {
+                    if batch.generation == generation {
+                        batch.slots
+                    } else {
+                        snapshot.len()
+                    }
+                });
+                *plan.batch = Some(LiveAdBatch {
+                    generation,
+                    slots,
+                    replicas: plan.replicas.to_vec(),
+                    appendable: false,
+                });
+            }
+            return 0;
+        }
         let mut all_admitted = live.as_ref().is_some_and(|plan| {
             !plan.replicas.is_empty()
                 && plan.replicas.len() <= veil_proto::budget::DHT_REPLICATION_K
@@ -2305,8 +2354,6 @@ mod tests {
         let dht = Arc::new(KademliaService::new(receiver));
         let logger = Arc::new(NodeLogger::new_noop());
         let registry = Arc::new(RwLock::new(SessionTxRegistry::new()));
-        let first = wlock!(registry).register_owned([1; 32], [11; 32]);
-        let second = wlock!(registry).register_owned([2; 32], [12; 32]);
         let mut batch = None;
         let mut publish = |entries: &[RendezvousPublisherEntry], now| {
             let replicas = live_ad_replicas(&dht, &registry, receiver);
@@ -2346,6 +2393,18 @@ mod tests {
         let mut entries = vec![entry(10)];
         assert_eq!(publish(&entries, 80), 1);
         let first_ad = bytes(0);
+        let mut first = wlock!(registry).register_owned([1; 32], [11; 32]);
+        let second = wlock!(registry).register_owned([2; 32], [12; 32]);
+        assert_eq!(publish(&entries, 80), 0);
+        let (_, frame) = tokio::time::timeout(std::time::Duration::from_secs(2), first.recv())
+            .await
+            .unwrap()
+            .expect("fresh ad offered to the late replica");
+        let replica_store =
+            veil_proto::routing::RecursiveQueryPayload::decode(&frame[veil_proto::HEADER_SIZE..])
+                .unwrap();
+        assert_eq!(replica_store.target_key, Live.key(&receiver, 0));
+        assert_eq!(replica_store.payload, first_ad);
         entries.push(entry(12));
         assert_eq!(publish(&entries, 80), 1);
         assert_eq!(bytes(0), first_ad);

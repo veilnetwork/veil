@@ -4646,8 +4646,15 @@ fn try_open_circuit(
                             retire_circuits_later(&services, vec![Arc::new(candidate)]);
                             return (relay, None);
                         }
-                        if let Some(relay) = relay {
-                            services.publish_stream_rendezvous_ad(relay, cookie);
+                        if let Some(relay) = relay
+                            && !services.publish_stream_rendezvous_ad(relay, cookie)
+                        {
+                            // Keep valid circuits for peers already using them.
+                            // A confirmed splice alone does not advertise an entry point.
+                            diag_node(&me, &format!(
+                                "inbound circuit confirmed without a publisher slot at R={}",
+                                short_node(&relay),
+                            ));
                         }
                         (relay, Some(Arc::new(candidate)))
                     }
