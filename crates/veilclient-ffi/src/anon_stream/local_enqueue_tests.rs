@@ -3642,7 +3642,7 @@ async fn slow_confirmation_does_not_delay_other_inbound_feeds() {
     let tasks = Arc::new(Mutex::new(Vec::new()));
     let gate = Arc::new(tokio::sync::Notify::new());
     let candidates = vec![(Arc::clone(&f.circuit), first_rx), (second, second_rx)];
-    let mut activation = Box::pin(start_then_confirm_inbound(
+    let mut activation = Box::pin(confirm_inbound_candidates(
         candidates,
         |(c, rx)| {
             started.fetch_add(1, Ordering::Relaxed);
@@ -3656,7 +3656,7 @@ async fn slow_confirmation_does_not_delay_other_inbound_feeds() {
                 Some(c.confirmed_flag()),
             );
             tasks.lock().unwrap().push(task);
-            c
+            async move { c }
         },
         |c| {
             let gate = Arc::clone(&gate);
@@ -3783,7 +3783,7 @@ fn fresh_stream_ads_count_distinct_relays() {
 
     ads.extend([ad(3, now, 0x31), ad(4, now, 0x41)]);
     assert_eq!(prefer_fresh_stream_rendezvous_ads(&mut ads, 3), (now, 3));
-    assert!(ads.iter().all(|ad| ad.rendezvous_node_id != [2; 32]));
+    assert_eq!(ads.last().unwrap().rendezvous_node_id, [2; 32]);
 }
 
 #[tokio::test]
@@ -3832,4 +3832,27 @@ async fn receive_starvation_clock_ignores_local_echoes_and_invalid_frames() {
     }
     assert!(confirmed.load(Ordering::Acquire));
     f.runtime.stop().await.unwrap();
+}
+
+#[test]
+fn silent_registration_is_repaired_independently_of_other_traffic() {
+    let now = Instant::now();
+    let old = now - CIRCUIT_INBOUND_STARVATION_AFTER;
+    let mut silent = InboundRouteHealth {
+        received: Arc::new(Mutex::new(old)),
+        pending: None,
+    };
+    let mut healthy = InboundRouteHealth {
+        received: Arc::new(Mutex::new(now)),
+        pending: None,
+    };
+    assert!(silent.poll(now, true, || true));
+    assert!(healthy.poll(now, true, || panic!("recent data needs no probe")));
+    let next = now + CIRCUIT_CONFIRM_TIMEOUT;
+    assert!(silent.poll(next, false, || true));
+    *healthy.received.lock().unwrap() = next;
+    assert!(!silent.poll(next + CIRCUIT_CONFIRM_TIMEOUT, false, || unreachable!()));
+    assert!(healthy.poll(next + CIRCUIT_CONFIRM_TIMEOUT, true, || unreachable!()));
+    *silent.received.lock().unwrap() = next + CIRCUIT_CONFIRM_TIMEOUT;
+    assert!(silent.poll(next + CIRCUIT_CONFIRM_TIMEOUT, false, || unreachable!()));
 }

@@ -805,6 +805,8 @@ impl MediaRoutes {
         };
         let mut incoming: Option<PinnedRoute> = None;
         let mut incoming_generation = 0;
+        let mut last_repair = 0;
+        let mut failed_relays = std::collections::VecDeque::new();
         let mut retired = Vec::<(Instant, PinnedRoute)>::new();
         let mut tick = tokio::time::interval(Duration::from_secs(2));
         tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
@@ -819,10 +821,20 @@ impl MediaRoutes {
             if repairing || !incoming.as_ref().is_some_and(PinnedRoute::is_live) {
                 let mut relays = core.services.local_published_rendezvous_relays();
                 retain_stream_circuit_relays(&core.services, &mut relays);
-                if repairing && let Some(old) = &incoming {
-                    // The peer may be unable to reach the old terminus even
-                    // though our probe through it still answers.
-                    relays.sort_by_key(|relay| *relay == old.relay);
+                if repairing {
+                    if generation != last_repair
+                        && let Some(old) = &incoming
+                    {
+                        failed_relays.retain(|relay| *relay != old.relay);
+                        if failed_relays.len() == MAX_CIRCUIT_OUTBOUND_POOL {
+                            failed_relays.pop_front();
+                        }
+                        failed_relays.push_back(old.relay);
+                        last_repair = generation;
+                    }
+                    // Visit every available terminus before reusing one. A
+                    // local probe does not show whether the peer can reach it.
+                    relays.sort_by_key(|relay| failed_relays.iter().position(|old| old == relay));
                 }
                 for relay in relays {
                     if let Some(route) = open_private_route(core, relay, &self).await {
