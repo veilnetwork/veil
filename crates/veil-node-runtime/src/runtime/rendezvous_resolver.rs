@@ -1017,7 +1017,8 @@ impl veil_types::AnonOnionSender for RuntimeAnonOnionSender {
         relay_kem_pk: Vec<u8>,
         relay_kem_valid_until_unix: u64,
     ) -> bool {
-        rendezvous_register_publisher_with_kem(
+        let mailbox = !relay_kem_pk.is_empty();
+        let registered = rendezvous_register_publisher_with_kem(
             &self.access.anonymity,
             &rendezvous_node_id,
             auth_cookie,
@@ -1025,7 +1026,18 @@ impl veil_types::AnonOnionSender for RuntimeAnonOnionSender {
             relay_kem_algo,
             relay_kem_pk,
             relay_kem_valid_until_unix,
-        )
+        );
+        if registered && mailbox {
+            super::NodeRuntime::tick_publish_mailbox_ads(
+                &self.access.anonymity,
+                &self.access.identity.local_identity,
+                &self.access.identity.sovereign_identity,
+                &self.access.dht,
+                &self.access.logger,
+                Some(&self.access.session_tx_registry),
+            );
+        }
+        registered
     }
 
     fn send_to_onion_service<'a>(

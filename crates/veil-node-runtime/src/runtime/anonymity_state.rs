@@ -32,7 +32,7 @@ use veil_anonymity::rendezvous::{RendezvousAd, RendezvousPublisherEntry, is_curr
 /// The two publishers have separate lifetimes. A mailbox relay can accept
 /// sealed deposits even after a live session and its INTRODUCE registration
 /// have gone away.
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
 pub(crate) enum RendezvousAdNamespace {
     Live,
     Mailbox,

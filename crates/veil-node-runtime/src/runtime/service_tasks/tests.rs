@@ -3608,6 +3608,93 @@ fn desktop_recipient_and_stream_publishers_share_slots_in_either_startup_order()
 }
 
 #[test]
+fn stream_publishers_replace_lost_routes_and_preserve_working_routes() {
+    let anonymity = Arc::new(super::super::anonymity_state::AnonymityState::new(
+        false,
+        0,
+        Arc::new(x25519_dalek::StaticSecret::from([7; 32])),
+        None,
+        Vec::new(),
+    ));
+    let stream = [0x33; 16];
+    let recipient = [0x44; 16];
+    for relay in 1..=5 {
+        assert!(rendezvous_register_stream_publisher(
+            &anonymity,
+            &[relay; 32],
+            stream
+        ));
+    }
+    assert!(rendezvous_register_publisher(
+        &anonymity, &[1; 32], recipient, 600, None
+    ));
+    assert!(!rendezvous_register_stream_publisher(
+        &anonymity, &[6; 32], stream
+    ));
+
+    let confirmed = [[2; 32], [3; 32], [4; 32], [5; 32], [6; 32]];
+    assert!(reconcile_stream_publishers(&anonymity, stream, &confirmed));
+    assert!(!reconcile_stream_publishers(&anonymity, stream, &confirmed));
+    let entries = lock!(anonymity.rendezvous_publisher_entries);
+    assert_eq!(
+        entries
+            .iter()
+            .filter(|entry| entry.auth_cookie == stream)
+            .map(|entry| entry.rendezvous_node_id)
+            .collect::<Vec<_>>(),
+        confirmed
+    );
+    assert!(entries.iter().any(|entry| entry.auth_cookie == recipient));
+}
+
+#[test]
+fn expired_mailbox_publishers_release_only_their_own_slots() {
+    let anonymity = Arc::new(super::super::anonymity_state::AnonymityState::new(
+        false,
+        0,
+        Arc::new(x25519_dalek::StaticSecret::from([7; 32])),
+        None,
+        Vec::new(),
+    ));
+    let now = veil_util::unix_secs_now_u64();
+    let cookie = [9; 16];
+    let register = |relay, expiry| {
+        rendezvous_register_publisher_with_kem(
+            &anonymity,
+            &[relay; 32],
+            cookie,
+            3600,
+            0,
+            vec![7; 32],
+            expiry,
+        )
+    };
+    for relay in 1..=8 {
+        assert!(register(relay, now + 600));
+    }
+    assert!(!register(9, now + 600));
+    assert!(rendezvous_register_publisher(
+        &anonymity, &[1; 32], cookie, 600, None
+    ));
+    lock!(anonymity.mailbox_publisher_entries)[0].rendezvous_kem_valid_until_unix = now - 1;
+    assert!(!register(10, now - 1));
+    assert!(register(9, now + 600));
+    let entries = lock!(anonymity.mailbox_publisher_entries);
+    assert_eq!(entries.len(), 8);
+    assert!(
+        !entries
+            .iter()
+            .any(|entry| entry.rendezvous_node_id == [1; 32])
+    );
+    assert!(
+        entries
+            .iter()
+            .any(|entry| entry.rendezvous_node_id == [9; 32])
+    );
+    assert_eq!(lock!(anonymity.rendezvous_publisher_entries).len(), 1);
+}
+
+#[test]
 fn rendezvous_replica_picker_requires_anonymity_relay_capability() {
     use crate::types::{LinkId, NodeId, SessionInfo, SessionSource, SessionState};
 

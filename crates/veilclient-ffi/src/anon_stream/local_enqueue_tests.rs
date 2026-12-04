@@ -3589,6 +3589,13 @@ async fn inbound_repair_ignores_backpressure_but_detects_a_closed_first_hop() {
     f.circuit.confirmed_flag().store(true, Ordering::Release);
     healthy.confirmed_flag().store(true, Ordering::Release);
     let snapshot = [Arc::clone(&f.circuit), healthy];
+    let cookie = f.cells.services.onion_stream_local_cookie();
+    assert!(f.cells.services.publish_stream_rendezvous_ad(f.hop, cookie));
+    assert!(
+        f.cells
+            .services
+            .publish_stream_rendezvous_ad(healthy_hop, cookie)
+    );
     let select = || {
         inbound_session_repair_relays(
             snapshot.iter().map(|c| {
@@ -3604,12 +3611,21 @@ async fn inbound_repair_ignores_backpressure_but_detects_a_closed_first_hop() {
     assert!(select().is_empty(), "a full queue is not a lost session");
     f._outbox.close();
     let affected = select();
+    f.cells
+        .services
+        .reconcile_stream_rendezvous_ads(cookie, &[healthy_hop]);
+    let advertised = f.cells.services.local_published_rendezvous_relays();
     f.runtime.stop().await.unwrap();
     assert_eq!(affected, [f.hop].into_iter().collect());
     assert!(
         !affected.contains(&healthy_hop),
         "healthy receive path was rotated"
     );
+    assert!(
+        !advertised.contains(&f.hop),
+        "closed receive path still has a publisher"
+    );
+    assert!(advertised.contains(&healthy_hop));
 }
 
 /// A silent first registration must not keep a ready neighbour's receiver off.

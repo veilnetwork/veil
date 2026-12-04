@@ -4590,7 +4590,27 @@ fn try_open_circuit(
                 }
             }
             let missing = missing_relays.take();
-            let targets = session_repair_relays.as_ref().or(missing.as_ref());
+            let repair_targets = if let Some(stale) = &session_repair_relays {
+                let healthy: HashSet<_> = circuit_slot
+                    .lock()
+                    .await
+                    .iter()
+                    .filter(|circuit| services_bg.data_circuit_session_current(circuit))
+                    .filter_map(|circuit| circuit.relay_path().last().copied())
+                    .collect();
+                Some(
+                    stale
+                        .iter()
+                        .copied()
+                        .chain(services_bg.local_published_rendezvous_relays())
+                        .chain(services_bg.pinned_rendezvous_relays())
+                        .filter(|relay| !healthy.contains(relay))
+                        .collect(),
+                )
+            } else {
+                None
+            };
+            let targets = repair_targets.as_ref().or(missing.as_ref());
             let attempts = match open_inbound_circuits(
                 &services_bg,
                 me,
@@ -4702,10 +4722,8 @@ fn try_open_circuit(
                 // around every cycle (R=[c92]→R=[3d]→…) and a sender's
                 // circuit pool never kept a stable route — mid-transfer
                 // resets plus relay cooldowns chasing a moving target.
-                // Replace only the entries whose terminus relay was
-                // re-confirmed THIS cycle; keep the others (a truly dead
-                // registration expires at its terminus by registry TTL, and
-                // the next refresh cycle retries the missing relays anyway).
+                // Keep healthy registrations unless this cycle replaces
+                // their terminus; a closed carrier has no usable receive path.
                 let confirmed_termini: std::collections::HashSet<[u8; 32]> = confirmed
                     .iter()
                     .filter_map(|c| c.relay_path().last().copied())
@@ -4714,10 +4732,11 @@ fn try_open_circuit(
                 let mut retired: Vec<Arc<veil_node_runtime::DataCircuit>> = Vec::new();
                 let mut next: Vec<Arc<veil_node_runtime::DataCircuit>> = Vec::new();
                 for old in slot.drain(..) {
-                    if old
-                        .relay_path()
-                        .last()
-                        .is_some_and(|r| confirmed_termini.contains(r))
+                    if !services_bg.data_circuit_session_current(&old)
+                        || old
+                            .relay_path()
+                            .last()
+                            .is_some_and(|r| confirmed_termini.contains(r))
                     {
                         retired.push(old);
                     } else {
@@ -4796,13 +4815,22 @@ fn try_open_circuit(
                         .read()
                         .unwrap_or_else(|p| p.into_inner())
                         .live_registration_snapshot();
-                    let stale = inbound_session_repair_relays(
-                        snapshot.iter().filter_map(|c| {
+                    let registrations: Vec<_> = snapshot
+                        .iter()
+                        .filter_map(|c| {
                             c.relay_path()
                                 .last()
                                 .copied()
                                 .map(|relay| (relay, services_bg.data_circuit_session_current(c)))
-                        }),
+                        })
+                        .collect();
+                    let published: Vec<_> = registrations
+                        .iter()
+                        .filter_map(|&(relay, current)| current.then_some(relay))
+                        .collect();
+                    services_bg.reconcile_stream_rendezvous_ads(cookie, &published);
+                    let stale = inbound_session_repair_relays(
+                        registrations,
                         session_repair_backoff.ready(now, &sessions),
                     );
                     if !stale.is_empty() {

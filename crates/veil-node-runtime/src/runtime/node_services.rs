@@ -1932,6 +1932,21 @@ impl NodeServices {
         true
     }
 
+    /// Withdraw entries for lost receive circuits and advertise any confirmed
+    /// standby circuits that now fit. Other rendezvous publishers are independent.
+    pub fn reconcile_stream_rendezvous_ads(&self, cookie: [u8; 16], live_relays: &[[u8; 32]]) {
+        if service_tasks::reconcile_stream_publishers(&self.anonymity, cookie, live_relays) {
+            NodeRuntime::publish_live_rendezvous_ads(
+                &self.anonymity,
+                self.identity.local_identity.as_ref(),
+                &self.identity.sovereign_identity,
+                &self.dht,
+                &self.logger,
+                &self.session_tx_registry,
+            );
+        }
+    }
+
     /// Decrypt a small onion-stream peer-introduction payload sealed to this
     /// node's advertised rendezvous X25519 key. Used by the pinned stream
     /// circuit to hide the sender node id from the rendezvous relay while still

@@ -963,9 +963,10 @@ mod tests {
     /// Control FIRST: with no document to vouch for the sibling, the same ad
     /// is overwritten — a slot held by something we cannot verify is not
     /// held.
-    #[test]
-    fn a_sibling_devices_fresh_ad_is_not_overwritten() {
-        use std::sync::Arc;
+    #[tokio::test]
+    async fn a_sibling_devices_fresh_ad_is_not_overwritten() {
+        use super::super::anonymity_state::{AnonymityState, RendezvousAdNamespace};
+        use std::sync::{Arc, RwLock};
 
         let dir = std::env::temp_dir().join(format!(
             "rzv-sibling-{}",
@@ -1102,6 +1103,67 @@ mod tests {
             "and the holder, finding its own ad fresh, writes nothing either"
         );
 
+        std::fs::write(
+            dir.join("device_identity_sk.bin"),
+            created.identity_sk_seed.as_array(),
+        )
+        .unwrap();
+        let sovereign =
+            Arc::new(veil_identity::sovereign::SovereignIdentity::load_from_dir(&dir).unwrap());
+        let cell = super::super::identity_state::SovereignIdentityCell::new(Some(sovereign));
+        let state = Arc::new(AnonymityState::new(
+            false,
+            0,
+            Arc::new(x25519_dalek::StaticSecret::random()),
+            None,
+            Vec::new(),
+        ));
+        for relay in [0xB1, 0xB2] {
+            assert!(super::super::service_tasks::rendezvous_register_publisher(
+                &state,
+                &[relay; 32],
+                [relay; 16],
+                3600,
+                None,
+            ));
+        }
+        let registry = Arc::new(RwLock::new(veil_session::SessionTxRegistry::new()));
+        let tracked_publish = || {
+            crate::runtime::NodeRuntime::publish_live_rendezvous_ads(
+                &state, &first, &cell, &dht, &logger, &registry,
+            )
+        };
+        assert_eq!(tracked_publish(), 3, "two device slots and one shared slot");
+        assert_eq!(issuer_at(&dht), second.public_key);
+        let shared_slot = RendezvousAdNamespace::Live.key(&identity, 1);
+        let signed = dht.get_local(&shared_slot).unwrap();
+        let mut replica = registry.write().unwrap().register([0xC1; 32]);
+        assert_eq!(tracked_publish(), 0);
+        let mut offered = Vec::new();
+        for _ in 0..3 {
+            let (_, frame) =
+                tokio::time::timeout(std::time::Duration::from_secs(2), replica.recv())
+                    .await
+                    .unwrap()
+                    .unwrap();
+            offered.push(
+                veil_proto::routing::RecursiveQueryPayload::decode(
+                    &frame[veil_proto::HEADER_SIZE..],
+                )
+                .unwrap(),
+            );
+        }
+        assert!(
+            offered
+                .iter()
+                .any(|query| query.target_key == shared_slot && query.payload == signed)
+        );
+        assert!(
+            !offered
+                .iter()
+                .any(|query| query.target_key == rendezvous_ad_dht_key(&identity))
+        );
+
         // A holder that stops refreshing does not keep the slot: past half its
         // window the sibling's ad is due, and another device takes over rather
         // than leaving the identity advertised at a device that went quiet.
@@ -1129,5 +1191,6 @@ mod tests {
             "a sibling ad past half its window is taken over"
         );
         assert_eq!(issuer_at(&aging), first.public_key);
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 }

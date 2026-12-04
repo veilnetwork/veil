@@ -902,7 +902,18 @@ pub(crate) fn rendezvous_register_stream_publisher(
     relay: &[u8; 32],
     cookie: [u8; 16],
 ) -> bool {
-    let mut entries = lock!(anonymity.rendezvous_publisher_entries);
+    insert_stream_publisher(
+        &mut lock!(anonymity.rendezvous_publisher_entries),
+        relay,
+        cookie,
+    )
+}
+
+fn insert_stream_publisher(
+    entries: &mut Vec<veil_anonymity::rendezvous::RendezvousPublisherEntry>,
+    relay: &[u8; 32],
+    cookie: [u8; 16],
+) -> bool {
     if entries
         .iter()
         .filter(|entry| entry.rendezvous_node_id != *relay && is_recipient_publisher(entry, cookie))
@@ -912,7 +923,28 @@ pub(crate) fn rendezvous_register_stream_publisher(
         return false;
     }
     let entry = plain_publisher_entry(relay, cookie, RENDEZVOUS_AD_VALIDITY_SECS, None);
-    insert_publisher_entry(&mut entries, entry)
+    insert_publisher_entry(entries, entry)
+}
+
+pub(super) fn reconcile_stream_publishers(
+    anonymity: &super::anonymity_state::AnonymityState,
+    cookie: [u8; 16],
+    live_relays: &[[u8; 32]],
+) -> bool {
+    let mut entries = lock!(anonymity.rendezvous_publisher_entries);
+    let before = entries.len();
+    entries.retain(|entry| {
+        !is_recipient_publisher(entry, cookie) || live_relays.contains(&entry.rendezvous_node_id)
+    });
+    let mut changed = before != entries.len();
+    for relay in live_relays {
+        if !entries.iter().any(|entry| {
+            entry.rendezvous_node_id == *relay && is_recipient_publisher(entry, cookie)
+        }) {
+            changed |= insert_stream_publisher(&mut entries, relay, cookie);
+        }
+    }
+    changed
 }
 
 fn plain_publisher_entry(
@@ -961,12 +993,20 @@ pub(crate) fn rendezvous_register_publisher_with_kem(
         // senders discover it by the receiver's real node_id.
         ephemeral_ad_identity: None,
     };
-    let entries = if entry.rendezvous_kem_pk.is_empty() {
-        &anonymity.rendezvous_publisher_entries
-    } else {
-        &anonymity.mailbox_publisher_entries
-    };
-    insert_publisher_entry(&mut lock!(entries), entry)
+    if entry.rendezvous_kem_pk.is_empty() {
+        return insert_publisher_entry(&mut lock!(anonymity.rendezvous_publisher_entries), entry);
+    }
+    let now = veil_util::unix_secs_now_u64();
+    let mut entries = lock!(anonymity.mailbox_publisher_entries);
+    entries.retain(|entry| mailbox_publisher_key_current(entry, now));
+    mailbox_publisher_key_current(&entry, now) && insert_publisher_entry(&mut entries, entry)
+}
+
+pub(super) fn mailbox_publisher_key_current(
+    entry: &veil_anonymity::rendezvous::RendezvousPublisherEntry,
+    now: u64,
+) -> bool {
+    entry.rendezvous_kem_valid_until_unix == 0 || entry.rendezvous_kem_valid_until_unix > now
 }
 
 fn is_recipient_publisher(
