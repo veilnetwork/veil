@@ -4695,9 +4695,10 @@ fn try_open_circuit(
                 None
             };
             let targets = repair_targets.as_ref().or(missing.as_ref());
-            let relays = match inbound_relay_candidates(&services_bg, me, mode, targets).await {
-                Ok(relays) => relays,
-                Err(_) if targets.is_some() => Vec::new(),
+            use futures::StreamExt;
+            let candidates = match inbound_relay_candidates(&services_bg, me, mode, targets) {
+                Ok(candidates) => candidates.left_stream(),
+                Err(_) if targets.is_some() => futures::stream::empty().right_stream(),
                 Err(e) => {
                     if attempt == 1 || attempt.is_multiple_of(15) {
                         diag_node(&me, &format!("circuit open retry #{attempt}: {e:?}"));
@@ -4707,9 +4708,11 @@ fn try_open_circuit(
                     continue;
                 }
             };
+            let mut tried_relays = HashSet::new();
             let results = confirm_inbound_candidates(
-                relays.clone(),
+                candidates,
                 |relay| {
+                    tried_relays.extend(relay);
                     let services = services_bg.clone();
                     let reg_kp = Arc::clone(&reg_kp_bg);
                     let epoch = Arc::clone(&epoch_bg);
@@ -4810,7 +4813,7 @@ fn try_open_circuit(
             } else if session_repair_relays.take().is_none() {
                 attempted_relays.clear();
             }
-            attempted_relays.extend(relays.into_iter().flatten());
+            attempted_relays.extend(tried_relays);
             let (retired, live_relays) = {
                 // MERGE the freshly confirmed circuits into the slot instead of
                 // replacing it wholesale (device-verified 2026-07-06): on a
@@ -5257,10 +5260,19 @@ fn retain_stream_circuit_relays(
 const MAX_CONCURRENT_INBOUND_CONFIRMATIONS: usize =
     veil_anonymity::rendezvous::MAX_RENDEZVOUS_AD_SLOTS as usize;
 
+fn with_discovered_relays<C>(
+    known: Vec<C>,
+    lookup: impl std::future::Future<Output = Vec<C>>,
+) -> impl futures::Stream<Item = C> {
+    use futures::StreamExt;
+    futures::stream::iter(known)
+        .chain(futures::stream::once(lookup).flat_map(futures::stream::iter))
+}
+
 /// Open, activate and confirm each candidate independently. A ready path
 /// can receive and advertise while a neighbour still warms its directory.
 async fn confirm_inbound_candidates<C, S, R, F, G>(
-    candidates: Vec<C>,
+    candidates: impl futures::Stream<Item = C>,
     mut open: impl FnMut(C) -> F,
     confirm: impl Fn(S) -> G,
 ) -> Vec<R>
@@ -5270,12 +5282,14 @@ where
 {
     use futures::StreamExt;
     let confirm = &confirm;
-    let mut confirmations = futures::stream::iter(candidates.into_iter().enumerate())
+    let confirmations = candidates
+        .enumerate()
         .map(|(index, candidate)| {
             let opening = open(candidate);
             async move { (index, confirm(opening.await).await) }
         })
         .buffer_unordered(MAX_CONCURRENT_INBOUND_CONFIRMATIONS);
+    futures::pin_mut!(confirmations);
     let mut results = Vec::new();
     while let Some(result) = confirmations.next().await {
         results.push(result);
@@ -5323,15 +5337,15 @@ fn inbound_session_repair_relays(
         .collect()
 }
 
-async fn inbound_relay_candidates(
-    services: &veil_node_runtime::NodeServices,
+fn inbound_relay_candidates<'a>(
+    services: &'a veil_node_runtime::NodeServices,
     me: [u8; 32],
     mode: CircuitMode,
     target_relays: Option<&HashSet<[u8; 32]>>,
-) -> Result<Vec<Option<[u8; 32]>>, veil_types::AnonOnionSendError> {
+) -> Result<impl futures::Stream<Item = Option<[u8; 32]>> + 'a, veil_types::AnonOnionSendError> {
     use veil_types::AnonOnionSendError;
-    match mode {
-        CircuitMode::ValidationMinRouting => Ok(vec![None]),
+    let known = match mode {
+        CircuitMode::ValidationMinRouting => vec![None],
         CircuitMode::PublishedRendezvous => {
             // A self-ad lookup cannot create an onion first hop when every
             // connected peer explicitly declines circuit transit. Unknown
@@ -5363,23 +5377,27 @@ async fn inbound_relay_candidates(
                     relays.push(relay);
                 }
             }
-            if target_relays.is_none()
-                && let Ok(resolved) = services.resolve_stream_rendezvous_relays(me).await
-            {
-                for relay in resolved {
-                    if !relays.contains(&relay) {
-                        relays.push(relay);
-                    }
-                }
-            }
             retain_stream_circuit_relays(services, &mut relays);
-            if relays.is_empty() {
-                return Err(AnonOnionSendError::NoRendezvous);
-            }
-
-            Ok(relays.into_iter().map(Some).collect())
+            relays.into_iter().map(Some).collect::<Vec<_>>()
         }
-    }
+    };
+    let discover = target_relays.is_none() && mode == CircuitMode::PublishedRendezvous;
+    let known_relays: HashSet<_> = known.iter().flatten().copied().collect();
+    Ok(with_discovered_relays(known, async move {
+        if !discover {
+            return Vec::new();
+        }
+        let mut extra = services
+            .resolve_stream_rendezvous_relays(me)
+            .await
+            .unwrap_or_default();
+        retain_stream_circuit_relays(services, &mut extra);
+        extra
+            .into_iter()
+            .filter(|relay| !known_relays.contains(relay))
+            .map(Some)
+            .collect()
+    }))
 }
 
 /// A cancelled/failed unpublished file candidate keeps the existing receive

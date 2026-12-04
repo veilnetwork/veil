@@ -15,7 +15,7 @@ async fn slow_confirmation_does_not_delay_other_inbound_publications() {
     let wait = Mutex::new(Some(wait));
     let published = Arc::new(Mutex::new(Vec::new()));
     let mut activation = Box::pin(confirm_inbound_candidates(
-        vec![1, 2],
+        futures::stream::iter(vec![1, 2]),
         |candidate| async move { candidate },
         |candidate| {
             let held = (candidate == 1).then(|| wait.lock().unwrap().take().unwrap());
@@ -59,7 +59,7 @@ async fn cancelling_inbound_confirmation_batch_leaves_no_confirmation_tail() {
     }
     let active = Arc::new(AtomicU64::new(0));
     let mut activation = Box::pin(confirm_inbound_candidates(
-        (0..MAX_CONCURRENT_INBOUND_CONFIRMATIONS + 3).collect(),
+        futures::stream::iter(0..MAX_CONCURRENT_INBOUND_CONFIRMATIONS + 3),
         |candidate| async move { candidate },
         |_| {
             let active = Arc::clone(&active);
@@ -91,7 +91,7 @@ async fn cold_directory_does_not_delay_a_ready_candidate() {
     let mut cold = Some(cold);
     let published = Mutex::new(Vec::new());
     let mut batch = Box::pin(confirm_inbound_candidates(
-        vec![1, 2],
+        futures::stream::iter(vec![1, 2]),
         |candidate| {
             let cold = (candidate == 1).then(|| cold.take().unwrap());
             async move {
@@ -113,5 +113,30 @@ async fn cold_directory_does_not_delay_a_ready_candidate() {
     .await;
     assert_eq!(*published.lock().unwrap(), [2]);
     release.send(()).unwrap();
+    assert_eq!(batch.await, [1, 2]);
+}
+
+#[tokio::test]
+async fn known_receive_route_can_publish_before_own_address_discovery() {
+    let (release, lookup) = tokio::sync::oneshot::channel();
+    let (published, ready) = tokio::sync::oneshot::channel();
+    let published = std::sync::Mutex::new(Some(published));
+    let mut batch = Box::pin(confirm_inbound_candidates(
+        super::with_discovered_relays(vec![1], async { lookup.await.unwrap() }),
+        |candidate| async move { candidate },
+        |candidate| {
+            if candidate == 1 {
+                published.lock().unwrap().take().unwrap().send(()).unwrap();
+            }
+            async move { candidate }
+        },
+    ));
+    tokio::select! {
+        _ = &mut batch => panic!("discovery has not finished"),
+        value = ready => value.unwrap(),
+        _ = tokio::time::sleep(std::time::Duration::from_secs(1)) =>
+            panic!("known route waited for discovery"),
+    }
+    release.send(vec![2]).unwrap();
     assert_eq!(batch.await, [1, 2]);
 }

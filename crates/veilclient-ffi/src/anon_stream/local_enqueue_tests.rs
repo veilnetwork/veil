@@ -3643,7 +3643,7 @@ async fn slow_confirmation_does_not_delay_other_inbound_feeds() {
     let gate = Arc::new(tokio::sync::Notify::new());
     let candidates = vec![(Arc::clone(&f.circuit), first_rx), (second, second_rx)];
     let mut activation = Box::pin(confirm_inbound_candidates(
-        candidates,
+        futures::stream::iter(candidates),
         |(c, rx)| {
             started.fetch_add(1, Ordering::Relaxed);
             let task = spawn_circuit_feed(

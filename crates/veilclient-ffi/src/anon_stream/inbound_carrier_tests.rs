@@ -55,12 +55,12 @@ async fn inbound_skips_self_lookup_when_all_connected_peers_decline_circuits() {
                 }
             }
         }
-        let mut open = Box::pin(inbound_relay_candidates(
-            &services,
-            me,
-            CircuitMode::PublishedRendezvous,
-            None,
-        ));
+        let mut open = Box::pin(async {
+            use futures::StreamExt;
+            let candidates =
+                inbound_relay_candidates(&services, me, CircuitMode::PublishedRendezvous, None)?;
+            Ok::<_, veil_types::AnonOnionSendError>(candidates.collect::<Vec<_>>().await)
+        });
         let status = futures::poll!(open.as_mut());
         let declined_without_wait = matches!(
             status,

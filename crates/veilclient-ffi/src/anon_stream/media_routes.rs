@@ -416,6 +416,38 @@ async fn open_private_route(
     owned.is_live().then_some(owned)
 }
 
+/// Give the preferred relay a short head start, then open alternatives while
+/// it confirms. Losing candidates drop their owned receive routes.
+async fn first_ready_private_route<C, R, F>(
+    candidates: impl IntoIterator<Item = C>,
+    mut open: impl FnMut(C) -> F,
+) -> Option<R>
+where
+    F: std::future::Future<Output = Option<R>>,
+{
+    use futures::StreamExt;
+    const CONCURRENT_ATTEMPTS: usize = 3;
+    const STAGGER: Duration = Duration::from_millis(250);
+    let attempts = futures::stream::iter(candidates.into_iter().enumerate())
+        .map(|(index, candidate)| {
+            let opening = open(candidate);
+            async move {
+                if index != 0 {
+                    tokio::time::sleep(STAGGER * index.min(CONCURRENT_ATTEMPTS - 1) as u32).await;
+                }
+                opening.await
+            }
+        })
+        .buffer_unordered(CONCURRENT_ATTEMPTS);
+    futures::pin_mut!(attempts);
+    while let Some(route) = attempts.next().await {
+        if route.is_some() {
+            return route;
+        }
+    }
+    None
+}
+
 /// The fallback pools are used only while a peer is older or a private route
 /// is not yet ready. Dedicated send/receive handles belong to this call.
 pub(crate) struct MediaRoutes {
@@ -836,37 +868,44 @@ impl MediaRoutes {
                     // local probe does not show whether the peer can reach it.
                     relays.sort_by_key(|relay| failed_relays.iter().position(|old| old == relay));
                 }
-                for relay in relays {
-                    if let Some(route) = open_private_route(core, relay, &self).await {
-                        if self.closed.load(Ordering::Acquire)
-                            || self.repair_generation[i].load(Ordering::Acquire) != generation
-                        {
-                            break;
-                        }
-                        let address = ReceiveAddress {
-                            plane: i as u8,
-                            relay: route.relay,
-                            cookie: route.cookie,
-                            intro_key,
-                        };
-                        let peer_delivered = Arc::clone(&route.peer_delivered);
-                        if let Some(old) = incoming.replace(route) {
-                            // A bounded grace period admits packets still travelling
-                            // through the old address. Drop retires the receive sink.
-                            if retired.len() == 2 {
-                                retired.remove(0);
-                            }
-                            retired.push((Instant::now(), old));
-                        }
-                        incoming_generation = generation;
-                        let mut published = self.incoming.lock().unwrap_or_else(|p| p.into_inner());
-                        published.addresses[i] = Some(address);
-                        if i == 0 {
-                            published.primary_delivered = Some(peer_delivered);
-                        }
-                        published.revision += 1;
-                        break;
+                let (untried, tried): (Vec<_>, Vec<_>) = relays
+                    .into_iter()
+                    .partition(|relay| !repairing || !failed_relays.contains(relay));
+                let opener = |relay| open_private_route(core, relay, &self);
+                let mut route = first_ready_private_route(untried, opener).await;
+                if route.is_none()
+                    && self.repair_generation[i].load(Ordering::Acquire) == generation
+                {
+                    route = first_ready_private_route(tried, opener).await;
+                }
+                if let Some(route) = route {
+                    if self.closed.load(Ordering::Acquire)
+                        || self.repair_generation[i].load(Ordering::Acquire) != generation
+                    {
+                        continue;
                     }
+                    let address = ReceiveAddress {
+                        plane: i as u8,
+                        relay: route.relay,
+                        cookie: route.cookie,
+                        intro_key,
+                    };
+                    let peer_delivered = Arc::clone(&route.peer_delivered);
+                    if let Some(old) = incoming.replace(route) {
+                        // A bounded grace period admits packets still travelling
+                        // through the old address. Drop retires the receive sink.
+                        if retired.len() == 2 {
+                            retired.remove(0);
+                        }
+                        retired.push((Instant::now(), old));
+                    }
+                    incoming_generation = generation;
+                    let mut published = self.incoming.lock().unwrap_or_else(|p| p.into_inner());
+                    published.addresses[i] = Some(address);
+                    if i == 0 {
+                        published.primary_delivered = Some(peer_delivered);
+                    }
+                    published.revision += 1;
                 }
             }
             if let Some(route) = &incoming {
@@ -1461,4 +1500,19 @@ mod tests {
         .unwrap();
         node.stop().await.unwrap();
     }
+}
+
+#[cfg(test)]
+#[tokio::test(start_paused = true)]
+async fn healthy_private_candidate_can_win_while_preferred_relay_confirms() {
+    let start = tokio::time::Instant::now();
+    let winner = first_ready_private_route([1, 2], |candidate| async move {
+        if candidate == 1 {
+            tokio::time::sleep(CIRCUIT_CONFIRM_TIMEOUT).await;
+        }
+        Some(candidate)
+    })
+    .await;
+    assert_eq!(winner, Some(2));
+    assert!(start.elapsed() < CIRCUIT_CONFIRM_TIMEOUT);
 }
