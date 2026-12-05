@@ -1908,24 +1908,20 @@ impl NodeServices {
     /// node-level mailbox publisher entry: senders resolve the receiver's ad to
     /// learn `R` and the receiver X25519 key, then address circuit cells to the
     /// deterministic stream cookie.
-    pub fn publish_stream_rendezvous_ad(&self, relay: [u8; 32], cookie: [u8; 16]) {
-        if !service_tasks::rendezvous_register_publisher(
-            &self.anonymity,
-            &relay,
-            cookie,
-            service_tasks::RENDEZVOUS_AD_VALIDITY_SECS,
-            None,
-        ) {
-            // Said out loud rather than swallowed: this receiver's stream ad
-            // will not be published, and every sender resolving it finds
-            // nothing (report17 V17-M6).
-            self.logger.warn(
+    /// Returns whether the route has a local publisher slot. Replication to
+    /// DHT peers is asynchronous.
+    pub fn publish_stream_rendezvous_ad(&self, relay: [u8; 32], cookie: [u8; 16]) -> bool {
+        if !service_tasks::rendezvous_register_stream_publisher(&self.anonymity, &relay, cookie) {
+            self.logger.info(
                 "anonymity.rendezvous_ad.slots_full",
-                "no publisher slot left for the stream rendezvous ad — it will \
-                 not be published",
+                format!(
+                    "no stream publisher slot for relay={}",
+                    veil_util::hex_short(&relay)
+                ),
             );
+            return false;
         }
-        let published = NodeRuntime::publish_live_rendezvous_ads(
+        NodeRuntime::publish_live_rendezvous_ads(
             &self.anonymity,
             self.identity.local_identity.as_ref(),
             &self.identity.sovereign_identity,
@@ -1933,17 +1929,20 @@ impl NodeServices {
             &self.logger,
             &self.session_tx_registry,
         );
-        if published > 0 {
-            self.logger.info(
-                "anonymity.stream_rendezvous_ad.published",
-                format!(
-                    "relay={} cookie={}",
-                    veil_util::hex_short(&relay),
-                    cookie
-                        .iter()
-                        .map(|b| format!("{b:02x}"))
-                        .collect::<String>(),
-                ),
+        true
+    }
+
+    /// Withdraw entries for lost receive circuits and advertise any confirmed
+    /// standby circuits that now fit. Other rendezvous publishers are independent.
+    pub fn reconcile_stream_rendezvous_ads(&self, cookie: [u8; 16], live_relays: &[[u8; 32]]) {
+        if service_tasks::reconcile_stream_publishers(&self.anonymity, cookie, live_relays) {
+            NodeRuntime::publish_live_rendezvous_ads(
+                &self.anonymity,
+                self.identity.local_identity.as_ref(),
+                &self.identity.sovereign_identity,
+                &self.dht,
+                &self.logger,
+                &self.session_tx_registry,
             );
         }
     }
@@ -2068,32 +2067,49 @@ impl NodeServices {
             return true;
         }
 
-        // A stream circuit to an exact rendezvous R needs R's relay-directory
-        // entry (its onion X25519 key). In the sparse pinned/mobile topology, R
-        // is often a directly-connected relay while the local DHT shard is still
-        // cold. Ask that exact connected peer first; it answers authoritatively
-        // from its own store_local, and the signature/node-id binding below keeps
-        // a malicious peer from poisoning the cache.
-        if let Some(bytes) = crate::mlkem_resolver::recursive_dht_get(
-            &self.dht,
-            &self.session_tx_registry,
-            &self.dispatcher.pending_recursive,
-            *self.identity.local_identity.node_id.as_bytes(),
-            relay_key,
-            RELAY_RESOLVE_TIMEOUT,
-            Some(relay),
-            move |bytes| Self::valid_stream_relay_directory_entry(relay, bytes),
-        )
-        .await
-            && Self::valid_stream_relay_directory_entry(relay, &bytes)
-        {
-            self.dht.store_local(relay_key, bytes);
-            trace.finish(true, 1);
-            return true;
-        }
+        let (wave, shared) = self.anonymity.stream_directory_lookup_wave(relay);
+        let mut wait_trace =
+            shared.then(|| StreamTrace::new(&self.logger, StreamStage::DirectoryWarmLock));
+        let found = *wave
+            .result
+            .get_or_init(|| async {
+                // If the original waiter was cancelled, any replacement shares
+                // the remaining budget of this wave.
+                let remaining = RELAY_RESOLVE_TIMEOUT.saturating_sub(wave.started.elapsed());
+                if remaining.is_zero() {
+                    return false;
+                }
+                // A stream circuit to an exact rendezvous R needs R's relay-directory
+                // entry (its onion X25519 key). In the sparse pinned/mobile topology, R
+                // is often a directly-connected relay while the local DHT shard is still
+                // cold. Ask that exact connected peer first; it answers authoritatively
+                // from its own store_local, and the signature/node-id binding below keeps
+                // a malicious peer from poisoning the cache.
+                if let Some(bytes) = crate::mlkem_resolver::recursive_dht_get(
+                    &self.dht,
+                    &self.session_tx_registry,
+                    &self.dispatcher.pending_recursive,
+                    *self.identity.local_identity.node_id.as_bytes(),
+                    relay_key,
+                    remaining,
+                    Some(relay),
+                    move |bytes| Self::valid_stream_relay_directory_entry(relay, bytes),
+                )
+                .await
+                    && Self::valid_stream_relay_directory_entry(relay, &bytes)
+                {
+                    self.dht.store_local(relay_key, bytes);
+                    return true;
+                }
 
-        trace.finish(false, 0);
-        false
+                false
+            })
+            .await;
+        if let Some(wait_trace) = &mut wait_trace {
+            wait_trace.finish(found, usize::from(found));
+        }
+        trace.finish(found, usize::from(found));
+        found
     }
 
     async fn cache_stream_relay_directories_for_path(
@@ -2152,12 +2168,29 @@ impl NodeServices {
             }
         }
 
+        use futures::StreamExt as _;
         let mut cached = 0usize;
-        for relay in relays {
-            if self.cache_stream_relay_directory(relay).await {
+        let requests = futures::stream::iter(relays)
+            .map(|relay| self.cache_stream_relay_directory(relay))
+            .buffer_unordered(3);
+        futures::pin_mut!(requests);
+        while let Some(found) = requests.next().await {
+            if found {
                 cached += 1;
             }
+            if self
+                .select_onion_relay_path_to(rendezvous_node_id, hop_count)
+                .is_ok()
+            {
+                return cached;
+            }
         }
+
+        // The opportunistic, broader search is shared. A cold exact route
+        // never waits for another destination's optional search.
+        let Ok(_warm_guard) = self.anonymity.stream_relay_directory_warm_lock.try_lock() else {
+            return cached;
+        };
 
         // Mirror the MIDDLE-selector's candidate set so every relay
         // `select_onion_relay_path_to` might pick as a middle has its RD warmed
@@ -2215,6 +2248,21 @@ impl NodeServices {
                 std::time::Duration::from_secs(5),
             )
             .await;
+        if self
+            .select_onion_relay_path_to(rendezvous_node_id, hop_count)
+            .is_err()
+        {
+            let outbox: Arc<dyn veil_dht::FrameRouter> =
+                Arc::clone(&self.session_outbox) as Arc<dyn veil_dht::FrameRouter>;
+            cached += service_tasks::warm_connected_relay_directory(
+                &self.live_sessions,
+                &self.dht,
+                &outbox,
+                &self.logger,
+                Some(&self.dispatcher.crypto.peer_cap_flags),
+            )
+            .await;
+        }
         cached
     }
 
@@ -2260,49 +2308,20 @@ impl NodeServices {
         let relay_path = match self.select_onion_relay_path_to(rendezvous_node_id, hop_count) {
             Ok(path) => path,
             Err(_) => {
-                let mut wait_trace = StreamTrace::new(&self.logger, StreamStage::DirectoryWarmLock);
-                let _warm_guard = self.anonymity.stream_relay_directory_warm_lock.lock().await;
-                wait_trace.finish(true, 1);
-                drop(wait_trace);
-
-                // Another parallel stream worker may have completed the
-                // cold-start warm while we waited for the single-flight
-                // guard. Re-check before doing any network DHT work.
-                match self.select_onion_relay_path_to(rendezvous_node_id, hop_count) {
-                    Ok(path) => path,
-                    Err(_) => {
-                        let mut warm_trace =
-                            StreamTrace::new(&self.logger, StreamStage::DirectoryWarm);
-                        let cached = self
-                            .cache_stream_relay_directories_for_path(rendezvous_node_id, hop_count)
-                            .await;
-
-                        let outbox: Arc<dyn veil_dht::FrameRouter> =
-                            Arc::clone(&self.session_outbox) as Arc<dyn veil_dht::FrameRouter>;
-                        service_tasks::warm_connected_relay_directory(
-                            &self.live_sessions,
-                            &self.dht,
-                            &outbox,
-                            &self.logger,
-                            Some(&self.dispatcher.crypto.peer_cap_flags),
-                        )
-                        .await;
-
-                        warm_trace.finish(true, cached);
-                        drop(warm_trace);
-
-                        let path =
-                            self.select_onion_relay_path_to(rendezvous_node_id, hop_count)?;
-                        if cached > 0 {
-                            log::debug!(
-                                "onion-stream.relay-directory.prewarmed cached={} R={}",
-                                cached,
-                                veil_util::hex_short(&rendezvous_node_id),
-                            );
-                        }
-                        path
-                    }
+                let mut warm_trace = StreamTrace::new(&self.logger, StreamStage::DirectoryWarm);
+                let cached = self
+                    .cache_stream_relay_directories_for_path(rendezvous_node_id, hop_count)
+                    .await;
+                warm_trace.finish(true, cached);
+                let path = self.select_onion_relay_path_to(rendezvous_node_id, hop_count)?;
+                if cached > 0 {
+                    log::debug!(
+                        "onion-stream.relay-directory.prewarmed cached={} R={}",
+                        cached,
+                        veil_util::hex_short(&rendezvous_node_id),
+                    );
                 }
+                path
             }
         };
         if let Some(group) = group {

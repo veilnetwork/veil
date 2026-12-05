@@ -3484,6 +3484,217 @@ fn mobile_recipient_keeps_working_relays_and_repairs_changed_sessions() {
 }
 
 #[test]
+fn desktop_recipient_and_stream_publishers_share_slots_in_either_startup_order() {
+    use crate::types::{LinkId, NodeId, SessionInfo, SessionSource, SessionState};
+    use veil_anonymity::rendezvous::{MAX_RENDEZVOUS_AD_SLOTS, decode_rendezvous_ad};
+
+    let key = veil_crypto::generate_keypair(SignatureAlgorithm::Ed25519);
+    let identity = crate::local_identity::HandshakeIdentity {
+        node_id: veil_cfg::NodeId::from_public_key(SignatureAlgorithm::Ed25519, &key.public_key)
+            .unwrap(),
+        algo: SignatureAlgorithm::Ed25519,
+        public_key: key.public_key,
+        private_key: key.private_key,
+        nonce: "AAAA".to_owned(),
+    };
+    let local = *identity.node_id.as_bytes();
+    let recipient_cookie = rendezvous_cookie_from_node_id(&local);
+    let stream_cookie = [0x33; 16];
+    let relays: Vec<_> = (1..=6).map(|id| [id; 32]).collect();
+    let registry = Arc::new(std::sync::RwLock::new(
+        veil_session::SessionTxRegistry::new(),
+    ));
+    let _outboxes: Vec<_> = relays
+        .iter()
+        .map(|&relay| wlock!(registry).register(relay))
+        .collect();
+    let live = LiveSessions::default();
+    for (index, &relay) in relays.iter().enumerate() {
+        let link_id = LinkId::new(index as u64 + 1);
+        lock!(live).insert(
+            link_id,
+            SessionInfo {
+                link_id,
+                node_id: Some(NodeId::from(relay)),
+                sovereign_node_id: None,
+                nonce: None,
+                matched_peer_id: None,
+                source: SessionSource::Inbound(crate::types::ListenId::new(1)),
+                listener_handle: None,
+                state: SessionState::Active,
+                transport: "test".into(),
+                remote_addr: None,
+                description: String::new(),
+            },
+        );
+    }
+    let caps = PeerCapFlags::default();
+    let logger = Arc::new(veil_observability::NodeLogger::new_noop());
+    let sovereign = super::super::identity_state::SovereignIdentityCell::new(None);
+
+    for stream_first in [false, true] {
+        let anonymity = Arc::new(super::super::anonymity_state::AnonymityState::new(
+            false,
+            0,
+            Arc::new(x25519_dalek::StaticSecret::from([7; 32])),
+            None,
+            Vec::new(),
+        ));
+        let dht = Arc::new(veil_dht::KademliaService::new(local));
+        let register_stream = || {
+            for (index, relay) in relays.iter().enumerate() {
+                assert_eq!(
+                    rendezvous_register_stream_publisher(&anonymity, relay, stream_cookie),
+                    index < 5
+                );
+            }
+            assert!(rendezvous_register_stream_publisher(
+                &anonymity,
+                &relays[0],
+                stream_cookie
+            ));
+        };
+        if stream_first {
+            register_stream();
+        }
+        let mut registrations = HashMap::new();
+        rendezvous_recipient_recheck(
+            &mut registrations,
+            &mut RendezvousRecovery::Connected,
+            &live,
+            &dht,
+            &caps,
+            &registry,
+            &anonymity,
+            &identity,
+            &sovereign,
+            &logger,
+            &relays,
+            &local,
+            recipient_cookie,
+            false,
+            false,
+        );
+        assert_eq!(registrations.len(), 3);
+        if !stream_first {
+            register_stream();
+        }
+        super::super::NodeRuntime::publish_live_rendezvous_ads(
+            &anonymity, &identity, &sovereign, &dht, &logger, &registry,
+        );
+        let namespace = super::super::anonymity_state::RendezvousAdNamespace::Live;
+        let cookies: Vec<_> = (0..MAX_RENDEZVOUS_AD_SLOTS)
+            .map(|slot| {
+                decode_rendezvous_ad(&dht.get_local(&namespace.key(&local, slot)).unwrap())
+                    .unwrap()
+                    .auth_cookie
+            })
+            .collect();
+        assert_eq!(
+            cookies
+                .iter()
+                .filter(|&&cookie| cookie == recipient_cookie)
+                .count(),
+            3
+        );
+        assert_eq!(
+            cookies
+                .iter()
+                .filter(|&&cookie| cookie == stream_cookie)
+                .count(),
+            5
+        );
+    }
+}
+
+#[test]
+fn stream_publishers_replace_lost_routes_and_preserve_working_routes() {
+    let anonymity = Arc::new(super::super::anonymity_state::AnonymityState::new(
+        false,
+        0,
+        Arc::new(x25519_dalek::StaticSecret::from([7; 32])),
+        None,
+        Vec::new(),
+    ));
+    let stream = [0x33; 16];
+    let recipient = [0x44; 16];
+    for relay in 1..=5 {
+        assert!(rendezvous_register_stream_publisher(
+            &anonymity,
+            &[relay; 32],
+            stream
+        ));
+    }
+    assert!(rendezvous_register_publisher(
+        &anonymity, &[1; 32], recipient, 600, None
+    ));
+    assert!(!rendezvous_register_stream_publisher(
+        &anonymity, &[6; 32], stream
+    ));
+
+    let confirmed = [[2; 32], [3; 32], [4; 32], [5; 32], [6; 32]];
+    assert!(reconcile_stream_publishers(&anonymity, stream, &confirmed));
+    assert!(!reconcile_stream_publishers(&anonymity, stream, &confirmed));
+    let entries = lock!(anonymity.rendezvous_publisher_entries);
+    assert_eq!(
+        entries
+            .iter()
+            .filter(|entry| entry.auth_cookie == stream)
+            .map(|entry| entry.rendezvous_node_id)
+            .collect::<Vec<_>>(),
+        confirmed
+    );
+    assert!(entries.iter().any(|entry| entry.auth_cookie == recipient));
+}
+
+#[test]
+fn expired_mailbox_publishers_release_only_their_own_slots() {
+    let anonymity = Arc::new(super::super::anonymity_state::AnonymityState::new(
+        false,
+        0,
+        Arc::new(x25519_dalek::StaticSecret::from([7; 32])),
+        None,
+        Vec::new(),
+    ));
+    let now = veil_util::unix_secs_now_u64();
+    let cookie = [9; 16];
+    let register = |relay, expiry| {
+        rendezvous_register_publisher_with_kem(
+            &anonymity,
+            &[relay; 32],
+            cookie,
+            3600,
+            0,
+            vec![7; 32],
+            expiry,
+        )
+    };
+    for relay in 1..=8 {
+        assert!(register(relay, now + 600));
+    }
+    assert!(!register(9, now + 600));
+    assert!(rendezvous_register_publisher(
+        &anonymity, &[1; 32], cookie, 600, None
+    ));
+    lock!(anonymity.mailbox_publisher_entries)[0].rendezvous_kem_valid_until_unix = now - 1;
+    assert!(!register(10, now - 1));
+    assert!(register(9, now + 600));
+    let entries = lock!(anonymity.mailbox_publisher_entries);
+    assert_eq!(entries.len(), 8);
+    assert!(
+        !entries
+            .iter()
+            .any(|entry| entry.rendezvous_node_id == [1; 32])
+    );
+    assert!(
+        entries
+            .iter()
+            .any(|entry| entry.rendezvous_node_id == [9; 32])
+    );
+    assert_eq!(lock!(anonymity.rendezvous_publisher_entries).len(), 1);
+}
+
+#[test]
 fn rendezvous_replica_picker_requires_anonymity_relay_capability() {
     use crate::types::{LinkId, NodeId, SessionInfo, SessionSource, SessionState};
 

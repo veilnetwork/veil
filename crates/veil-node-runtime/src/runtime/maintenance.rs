@@ -45,7 +45,10 @@ pub struct PrimaryEvictionCounts {
 /// publication passes so a concurrent confirmation cannot extend an older set.
 pub(super) struct LiveAdPublication {
     boot_epoch: u64,
-    batches: std::collections::HashMap<NodeIdBytes, Option<LiveAdBatch>>,
+    batches: std::collections::HashMap<
+        (super::anonymity_state::RendezvousAdNamespace, NodeIdBytes),
+        Option<LiveAdBatch>,
+    >,
 }
 
 impl Default for LiveAdPublication {
@@ -68,6 +71,7 @@ struct LiveAdPlan<'a> {
     batch: &'a mut Option<LiveAdBatch>,
     boot_epoch: u64,
     replicas: &'a [(NodeIdBytes, u64)],
+    shared_address: bool,
 }
 
 fn live_ad_replicas(
@@ -510,9 +514,7 @@ impl NodeRuntime {
                             &session_tx_registry_for_tick,
                         );
                         Self::tick_publish_mailbox_ads(
-                            &anonymity_for_publish.mailbox_publisher_entries,
-                            &anonymity_for_publish.rendezvous_publisher_entries,
-                            &anonymity_x25519_sk,
+                            &anonymity_for_publish,
                             &local_identity_for_publish,
                             &identity_for_publish.sovereign_identity,
                             &dht_for_publish,
@@ -1046,6 +1048,31 @@ impl NodeRuntime {
         // evidence for the next pass as well.
         let mut state = lock!(anonymity.live_ad_publication);
         let entries = lock!(anonymity.rendezvous_publisher_entries).clone();
+        Self::publish_tracked_rendezvous_ads(
+            super::anonymity_state::RendezvousAdNamespace::Live,
+            &mut state,
+            &entries,
+            &anonymity.x25519_sk,
+            local_identity,
+            sovereign,
+            dht,
+            logger,
+            registry,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn publish_tracked_rendezvous_ads(
+        namespace: super::anonymity_state::RendezvousAdNamespace,
+        state: &mut LiveAdPublication,
+        entries: &[veil_anonymity::rendezvous::RendezvousPublisherEntry],
+        anonymity_x25519_sk: &x25519_dalek::StaticSecret,
+        local_identity: &crate::local_identity::HandshakeIdentity,
+        sovereign: &super::identity_state::SovereignIdentityCell,
+        dht: &Arc<veil_dht::kademlia::KademliaService>,
+        logger: &Arc<veil_observability::NodeLogger>,
+        registry: &Arc<RwLock<veil_session::tx_registry::SessionTxRegistry>>,
+    ) -> usize {
         let addresses = super::rendezvous_ad_binding::receiver_addresses(
             *local_identity.node_id.as_bytes(),
             sovereign,
@@ -1060,29 +1087,15 @@ impl NodeRuntime {
         });
         state
             .batches
-            .retain(|receiver, _| addresses.contains(receiver));
+            .retain(|(_, receiver), _| addresses.contains(receiver));
         let mut count = 0;
         for receiver in addresses {
-            if shared_address == Some(receiver) {
-                state.batches.remove(&receiver);
-                count += Self::publish_rendezvous_ads_at(
-                    super::anonymity_state::RendezvousAdNamespace::Live,
-                    &entries,
-                    &anonymity.x25519_sk,
-                    local_identity,
-                    &receiver,
-                    dht,
-                    logger,
-                    Some(registry),
-                );
-                continue;
-            }
             let replicas = live_ad_replicas(dht, registry, receiver);
-            let batch = state.batches.entry(receiver).or_default();
+            let batch = state.batches.entry((namespace, receiver)).or_default();
             count += Self::publish_rendezvous_ads_with_plan(
-                super::anonymity_state::RendezvousAdNamespace::Live,
-                &entries,
-                &anonymity.x25519_sk,
+                namespace,
+                entries,
+                anonymity_x25519_sk,
                 local_identity,
                 &receiver,
                 dht,
@@ -1093,6 +1106,7 @@ impl NodeRuntime {
                     batch,
                     boot_epoch,
                     replicas: &replicas,
+                    shared_address: shared_address == Some(receiver),
                 }),
             );
             if replicas != live_ad_replicas(dht, registry, receiver)
@@ -1134,9 +1148,7 @@ impl NodeRuntime {
 
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn tick_publish_mailbox_ads(
-        mailbox_entries: &Arc<Mutex<Vec<veil_anonymity::rendezvous::RendezvousPublisherEntry>>>,
-        live_entries: &Arc<Mutex<Vec<veil_anonymity::rendezvous::RendezvousPublisherEntry>>>,
-        anonymity_x25519_sk: &x25519_dalek::StaticSecret,
+        anonymity: &super::anonymity_state::AnonymityState,
         local_identity: &crate::local_identity::HandshakeIdentity,
         sovereign: &super::identity_state::SovereignIdentityCell,
         dht: &Arc<veil_dht::kademlia::KademliaService>,
@@ -1144,14 +1156,22 @@ impl NodeRuntime {
         session_tx_registry: Option<&Arc<RwLock<veil_session::tx_registry::SessionTxRegistry>>>,
     ) -> usize {
         use veil_anonymity::rendezvous::MAX_RENDEZVOUS_AD_SLOTS;
-        let mut entries = lock!(mailbox_entries).clone();
+        let mut state = lock!(anonymity.live_ad_publication);
+        let now = veil_util::unix_secs_now_u64();
+        let mut entries = {
+            let mut mailbox_entries = lock!(anonymity.mailbox_publisher_entries);
+            mailbox_entries
+                .retain(|entry| super::service_tasks::mailbox_publisher_key_current(entry, now));
+            mailbox_entries.clone()
+        };
         // Native callers can still attach mailbox metadata to a live row.
         // Expose those rows to mailbox lookup without another DHT walk.
-        for entry in lock!(live_entries).iter() {
+        for entry in lock!(anonymity.rendezvous_publisher_entries).iter() {
             if entries.len() >= usize::from(MAX_RENDEZVOUS_AD_SLOTS) {
                 break;
             }
             if entry.ephemeral_ad_identity.is_none()
+                && super::service_tasks::mailbox_publisher_key_current(entry, now)
                 && (!entry.rendezvous_kem_pk.is_empty() || !entry.push_envelope.is_empty())
                 && !entries.iter().any(|mailbox| {
                     mailbox.rendezvous_node_id == entry.rendezvous_node_id
@@ -1161,10 +1181,23 @@ impl NodeRuntime {
                 entries.push(entry.clone());
             }
         }
+        if let Some(registry) = session_tx_registry {
+            return Self::publish_tracked_rendezvous_ads(
+                super::anonymity_state::RendezvousAdNamespace::Mailbox,
+                &mut state,
+                &entries,
+                &anonymity.x25519_sk,
+                local_identity,
+                sovereign,
+                dht,
+                logger,
+                registry,
+            );
+        }
         Self::tick_publish_rendezvous_ads_in(
             super::anonymity_state::RendezvousAdNamespace::Mailbox,
             &entries,
-            anonymity_x25519_sk,
+            &anonymity.x25519_sk,
             local_identity,
             sovereign,
             dht,
@@ -1284,7 +1317,7 @@ impl NodeRuntime {
         // projection of the current publisher entry, so any route or
         // envelope change is visible on the next maintenance tick.
         // Return its generation and whether it is our exact projection.
-        let slot_fresh_stamp =
+        let fresh_slot =
             |idx: usize, entry: &veil_anonymity::rendezvous::RendezvousPublisherEntry| {
                 let (ad_node_id, issuer_pk, issuer_algo) = match &entry.ephemeral_ad_identity {
                     Some(eph) => (eph.pseudo_node_id, eph.public_key.as_str(), eph.algo),
@@ -1303,7 +1336,7 @@ impl NodeRuntime {
                 if entry.ephemeral_ad_identity.is_none()
                     && held_by_a_sibling(dht, &ad, &ad_node_id, issuer_pk, now_unix)
                 {
-                    return Some((ad.valid_from_unix, false));
+                    return Some((ad.valid_from_unix, false, existing_bytes));
                 }
                 // The SAME rule the sender's resolver applies, so a node
                 // cannot sit re-signing an ad every tick that senders accept,
@@ -1327,7 +1360,7 @@ impl NodeRuntime {
                         entry.rendezvous_kem_valid_until_unix,
                         now_unix,
                     ))
-                .then_some((ad.valid_from_unix, true))
+                .then_some((ad.valid_from_unix, true, existing_bytes))
             };
         // GENERATION batching for the PLAIN (sovereign-signed) slots: senders
         // resolve the union of every slot's replicas across the DHT, and a
@@ -1350,8 +1383,9 @@ impl NodeRuntime {
             .iter()
             .enumerate()
             .filter(|(_, entry)| entry.ephemeral_ad_identity.is_none())
-            .map(|(idx, entry)| slot_fresh_stamp(idx, entry))
+            .map(|(idx, entry)| fresh_slot(idx, entry).map(|(stamp, owned, _)| (stamp, owned)))
             .collect();
+        let shared_address = live.as_ref().is_some_and(|plan| plan.shared_address);
         let previous = live.as_ref().and_then(|plan| plan.batch.as_ref());
         let same_placement = live.as_ref().zip(previous).is_some_and(|(plan, batch)| {
             plain && !plan.replicas.is_empty() && plan.replicas == batch.replicas
@@ -1363,7 +1397,8 @@ impl NodeRuntime {
             let batch = plan.batch.as_ref()?;
             let from = batch.generation;
             let prefix = batch.slots;
-            let same_scope = same_placement
+            let same_scope = !shared_address
+                && same_placement
                 && batch.appendable
                 && prefix < snapshot.len()
                 && now_unix.saturating_sub(from) <= 60;
@@ -1395,20 +1430,26 @@ impl NodeRuntime {
         let retained = extension.map_or(0, |batch| batch.slots);
         let plain_generation = extension.map_or(now_unix, |batch| batch.generation);
         let offered_slots = previous
-            .filter(|batch| same_placement && batch.generation == plain_generation)
+            .filter(|batch| {
+                !shared_address && same_placement && batch.generation == plain_generation
+            })
             .map_or(0, |batch| batch.slots);
         let shrank = previous.is_some_and(|batch| {
-            plain && batch.slots > snapshot.len() && batch.generation < now_unix
+            !shared_address && plain && batch.slots > snapshot.len() && batch.generation < now_unix
         });
         let plain_batch_fresh = !shrank
             && stamps.iter().all(|s| s.is_some())
             && stamps
                 .windows(2)
                 .all(|w| w[0].map(|s| s.0) == w[1].map(|s| s.0));
-        let mut all_admitted = live.as_ref().is_some_and(|plan| {
-            !plan.replicas.is_empty()
-                && plan.replicas.len() <= veil_proto::budget::DHT_REPLICATION_K
+        let expected_replicas = live.as_ref().map_or(0, |plan| {
+            plan.replicas
+                .len()
+                .min(veil_proto::budget::DHT_REPLICATION_K)
         });
+        let reoffer_fresh = plain && expected_replicas > 0 && !same_placement;
+        let mut all_admitted = expected_replicas > 0;
+        let mut reoffered_generation = None;
         let mut published = 0usize;
         let mut reused = 0usize;
         for (idx, entry) in snapshot.iter().enumerate() {
@@ -1462,11 +1503,33 @@ impl NodeRuntime {
             // sharing one valid_from stamp, see `plain_batch_fresh`) so the
             // send path can identify the current relay set by the newest
             // stamp; ephemeral slots keep independent per-slot freshness.
-            let fresh = match &entry.ephemeral_ad_identity {
-                Some(_) => slot_fresh_stamp(idx, entry).is_some(),
-                None => plain_batch_fresh,
+            let slot = (entry.ephemeral_ad_identity.is_some() || shared_address || reoffer_fresh)
+                .then(|| fresh_slot(idx, entry))
+                .flatten();
+            let fresh = if entry.ephemeral_ad_identity.is_some() || shared_address {
+                slot.is_some()
+            } else {
+                plain_batch_fresh
             };
             if fresh {
+                if reoffer_fresh
+                    && let Some((generation, true, bytes)) = slot
+                    && let Some(tx_reg) = session_tx_registry
+                {
+                    reoffered_generation.get_or_insert(generation);
+                    // A fresh local record may predate the current sessions.
+                    // Offer the same signed value and leave sibling ads alone.
+                    let admitted = crate::identity_local::publisher_dht::replicate_latest_dht_value(
+                        dht,
+                        tx_reg,
+                        receiver_node_id,
+                        dht_key,
+                        bytes,
+                        generation,
+                    );
+                    all_admitted &= admitted == expected_replicas;
+                }
+                reused += 1;
                 continue;
             }
             let valid_from = if entry.ephemeral_ad_identity.is_none() {
@@ -1560,9 +1623,7 @@ impl NodeRuntime {
                     bytes.clone(),
                     valid_from,
                 );
-                all_admitted &= live
-                    .as_ref()
-                    .is_some_and(|plan| admitted == plan.replicas.len());
+                all_admitted &= admitted == expected_replicas;
             }
             dht.store_local(dht_key, bytes);
             logger.info(
@@ -1576,18 +1637,25 @@ impl NodeRuntime {
         }
         let previous = previous.map(|batch| (batch.generation, batch.slots));
         if let Some(plan) = live {
-            if plain && published > 0 {
+            if plain && (published > 0 || reoffered_generation.is_some()) {
                 let complete = all_admitted && reused + published == snapshot.len();
                 // A set replacement in the same Unix second can still have
                 // old sibling slots under this stamp at a remote replica.
-                let reusable = complete
+                let reusable = !shared_address
+                    && published > 0
+                    && complete
                     && plain_generation > plan.boot_epoch
                     && (retained > 0 || previous.is_none_or(|(stamp, _)| stamp < plain_generation));
+                let generation = if published > 0 {
+                    plain_generation
+                } else {
+                    reoffered_generation.expect("an existing ad was offered")
+                };
                 let slots = previous
-                    .filter(|(stamp, _)| *stamp == plain_generation)
+                    .filter(|(stamp, _)| *stamp == generation)
                     .map_or(snapshot.len(), |(_, slots)| slots.max(snapshot.len()));
                 *plan.batch = Some(LiveAdBatch {
-                    generation: plain_generation,
+                    generation,
                     slots,
                     replicas: if complete {
                         plan.replicas.to_vec()
@@ -2305,8 +2373,6 @@ mod tests {
         let dht = Arc::new(KademliaService::new(receiver));
         let logger = Arc::new(NodeLogger::new_noop());
         let registry = Arc::new(RwLock::new(SessionTxRegistry::new()));
-        let first = wlock!(registry).register_owned([1; 32], [11; 32]);
-        let second = wlock!(registry).register_owned([2; 32], [12; 32]);
         let mut batch = None;
         let mut publish = |entries: &[RendezvousPublisherEntry], now| {
             let replicas = live_ad_replicas(&dht, &registry, receiver);
@@ -2324,6 +2390,7 @@ mod tests {
                     batch: &mut batch,
                     boot_epoch: 80,
                     replicas: &replicas,
+                    shared_address: false,
                 }),
             )
         };
@@ -2346,6 +2413,18 @@ mod tests {
         let mut entries = vec![entry(10)];
         assert_eq!(publish(&entries, 80), 1);
         let first_ad = bytes(0);
+        let mut first = wlock!(registry).register_owned([1; 32], [11; 32]);
+        let second = wlock!(registry).register_owned([2; 32], [12; 32]);
+        assert_eq!(publish(&entries, 80), 0);
+        let (_, frame) = tokio::time::timeout(std::time::Duration::from_secs(2), first.recv())
+            .await
+            .unwrap()
+            .expect("fresh ad offered to the late replica");
+        let replica_store =
+            veil_proto::routing::RecursiveQueryPayload::decode(&frame[veil_proto::HEADER_SIZE..])
+                .unwrap();
+        assert_eq!(replica_store.target_key, Live.key(&receiver, 0));
+        assert_eq!(replica_store.payload, first_ad);
         entries.push(entry(12));
         assert_eq!(publish(&entries, 80), 1);
         assert_eq!(bytes(0), first_ad);
@@ -2506,14 +2585,7 @@ mod tests {
                 None,
             );
             NodeRuntime::tick_publish_mailbox_ads(
-                &state.mailbox_publisher_entries,
-                &state.rendezvous_publisher_entries,
-                &state.x25519_sk,
-                &identity,
-                &sovereign,
-                &dht,
-                &logger,
-                None,
+                &state, &identity, &sovereign, &dht, &logger, None,
             );
         };
         publish();
@@ -2548,6 +2620,75 @@ mod tests {
         verify_rendezvous_ad(&live).unwrap();
         assert_eq!(live.rendezvous_node_id, live_relay);
         assert!(live.rendezvous_kem_pk.is_empty());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn fresh_mailbox_ads_reach_late_replicas_above_the_fanout_limit() {
+        use super::super::anonymity_state::{AnonymityState, RendezvousAdNamespace};
+        use super::super::service_tasks::rendezvous_register_publisher_with_kem;
+
+        let identity = fresh_identity();
+        let receiver = *identity.node_id.as_bytes();
+        let dht = Arc::new(KademliaService::new(receiver));
+        let state = Arc::new(AnonymityState::new(
+            false,
+            0,
+            Arc::new(x25519_dalek::StaticSecret::from([9; 32])),
+            None,
+            Vec::new(),
+        ));
+        let sovereign = super::super::identity_state::SovereignIdentityCell::new(None);
+        let logger = Arc::new(NodeLogger::new_noop());
+        let registry = Arc::new(RwLock::new(veil_session::SessionTxRegistry::new()));
+        assert!(rendezvous_register_publisher_with_kem(
+            &state,
+            &[3; 32],
+            [8; 16],
+            3600,
+            0,
+            vec![7; 32],
+            0,
+        ));
+        let publish = || {
+            NodeRuntime::tick_publish_mailbox_ads(
+                &state,
+                &identity,
+                &sovereign,
+                &dht,
+                &logger,
+                Some(&registry),
+            )
+        };
+        assert_eq!(publish(), 1);
+        let key = RendezvousAdNamespace::Mailbox.key(&receiver, 0);
+        let initial = dht.get_local(&key).unwrap();
+
+        let fanout = veil_proto::budget::DHT_REPLICATION_K;
+        let mut late: Vec<_> = (1..=fanout + 1)
+            .map(|id| wlock!(registry).register_owned([id as u8; 32], [id as u8; 32]))
+            .collect();
+        assert_eq!(publish(), 0, "placement does not re-sign the record");
+        let requests =
+            futures::future::join_all(late.iter_mut().map(|queue| {
+                tokio::time::timeout(std::time::Duration::from_secs(2), queue.recv())
+            }))
+            .await;
+        let received: Vec<_> = requests
+            .into_iter()
+            .filter_map(|reply| reply.ok().flatten())
+            .collect();
+        assert_eq!(received.len(), fanout);
+        for (_, frame) in received {
+            let query = veil_proto::routing::RecursiveQueryPayload::decode(
+                &frame[veil_proto::HEADER_SIZE..],
+            )
+            .unwrap();
+            assert_eq!(query.target_key, key);
+            assert_eq!(query.payload, initial);
+        }
+        assert_eq!(publish(), 0);
+        tokio::time::advance(std::time::Duration::from_secs(2)).await;
+        assert!(late.iter_mut().all(|queue| queue.try_recv().is_err()));
     }
 
     /// diff-audit Δ2-c: an onion-service ad (ephemeral_ad_identity = Some) is

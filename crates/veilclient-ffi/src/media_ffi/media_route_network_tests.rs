@@ -1444,11 +1444,19 @@ async fn private_routes_negotiate_splice_and_repair_while_video_ingress_is_stall
     let reverse = packet(111, 0x73);
     assert_eq!(send(cc.id, &reverse), 0);
     expect_packet(&mut ca.rx, &reverse).await;
+    let old_receive_cookie = ca.routes.receive_addresses_for_test()[0].1;
     assert_eq!(unsafe { veil_media_repair_channel(ca.id) }, 0);
     tokio::time::timeout(Duration::from_secs(15), async {
         loop {
             let new = ca.routes.outgoing_for_test().await;
+            let receive_cookie = ca.routes.receive_addresses_for_test()[0].1;
+            let peer_uses_new_receive_route =
+                receive_cookie != old_receive_cookie
+                    && cc.routes.outgoing_for_test().await.iter().any(|route| {
+                        route.plane == 0 && route.destination_cookie == receive_cookie
+                    });
             if new.len() == 3
+                && peer_uses_new_receive_route
                 && new.iter().all(|r| {
                     r.origin
                         != outgoing
@@ -1465,6 +1473,10 @@ async fn private_routes_negotiate_splice_and_repair_while_video_ingress_is_stall
     })
     .await
     .unwrap();
+    assert!(registry.lookup(&old_receive_cookie).is_some());
+    let reverse_after_repair = packet(111, 0x78);
+    assert_eq!(send(cc.id, &reverse_after_repair), 0);
+    expect_packet(&mut ca.rx, &reverse_after_repair).await;
     assert_eq!(
         registry.lookup(&incoming[0].1).unwrap().circuit_id_in,
         primary_r.circuit_id_in
@@ -1530,6 +1542,7 @@ async fn private_routes_negotiate_splice_and_repair_while_video_ingress_is_stall
     assert_eq!(send(ca.id, &camera_after_screen), 0);
     expect_packet(&mut cc.rx, &camera_after_screen).await;
     let mut cookies = ca.routes.receive_addresses_for_test();
+    cookies.push((0, old_receive_cookie));
     cookies.extend(cc.routes.receive_addresses_for_test());
     let mut returns = ca.routes.outgoing_for_test().await;
     returns.extend(cc.routes.outgoing_for_test().await);
@@ -2007,4 +2020,78 @@ async fn verify_recoverable_file(real_obfs4: bool) {
     if !real_obfs4 {
         assert!(cells > 4);
     }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn private_receive_repair_visits_every_live_terminus() {
+    let mut stand = Stand::with_middle_count(3).await;
+    for (from, to) in [(2, 4), (4, 2), (2, 5), (5, 2), (4, 5), (5, 4)] {
+        stand.connect(from, to);
+    }
+    let a = &stand.services[0];
+    let peer = &stand.services[1];
+    let stream_cookie = a.onion_stream_local_cookie();
+    let mut termini = [3, 4, 5];
+    termini.sort_by_key(|&index| stand.services[index].local_node_id());
+    for index in termini {
+        assert!(
+            a.publish_stream_rendezvous_ad(stand.services[index].local_node_id(), stream_cookie)
+        );
+    }
+    let ca = channel(
+        a.local_node_id(),
+        peer.local_node_id(),
+        [0xa1; 32],
+        [0xc1; 32],
+    );
+    ca.routes.start(&tokio::runtime::Handle::current());
+    let routes = ca.routes.as_ref();
+    let services = &stand.services;
+    let observe = |previous| async move {
+        tokio::time::timeout(Duration::from_secs(30), async {
+            loop {
+                let current = routes.receive_addresses_for_test();
+                if let Some((_, cookie)) = current.iter().find(|(plane, _)| *plane == 0)
+                    && Some(*cookie) != previous
+                    && let Some(index) = termini.iter().copied().find(|&index| {
+                        services[index]
+                            .dispatcher
+                            .circuit_rendezvous
+                            .as_ref()
+                            .unwrap()
+                            .lookup(cookie)
+                            .is_some()
+                    })
+                {
+                    return (index, *cookie);
+                }
+                tokio::time::sleep(Duration::from_millis(25)).await;
+            }
+        })
+        .await
+        .expect("test receive route confirmed")
+    };
+    let (first, mut cookie) = observe(None).await;
+    let mut visited = vec![first];
+    for _ in 0..3 {
+        ca.routes.repair();
+        let (index, next_cookie) = observe(Some(cookie)).await;
+        visited.push(index);
+        cookie = next_cookie;
+    }
+    // Prove the untried terminus can serve this endpoint when selected.
+    a.reconcile_stream_rendezvous_ads(stream_cookie, &[stand.services[termini[2]].local_node_id()]);
+    ca.routes.repair();
+    let (control, _) = observe(Some(cookie)).await;
+    drop(ca);
+    stand.stop().await;
+    // The hedge can select any ready candidate. Require each distinct
+    // terminus to be used before one is revisited, regardless of ACK order.
+    let mut before_reuse = [visited[0], visited[1], visited[2]];
+    before_reuse.sort_unstable();
+    let mut all = termini;
+    all.sort_unstable();
+    assert_eq!(before_reuse, all);
+    assert!(all.contains(&visited[3]));
+    assert_eq!(control, termini[2]);
 }

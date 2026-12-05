@@ -37,9 +37,6 @@ async fn inbound_skips_self_lookup_when_all_connected_peers_decline_circuits() {
     let peer = [0x93; 32];
     let mut outbox = services.session_tx_registry.write().unwrap().register(peer);
     let me = services.local_node_id();
-    let key = services.onion_stream_registration_keypair();
-    let epoch = AtomicU64::new(0);
-    let group = veil_node_runtime::LocalCircuitPathGroup::default();
     let self_slots: Vec<_> = (0..8).map(|i| rendezvous_ad_dht_key_at(&me, i)).collect();
     let mut observations = Vec::new();
     for flags in [
@@ -58,15 +55,12 @@ async fn inbound_skips_self_lookup_when_all_connected_peers_decline_circuits() {
                 }
             }
         }
-        let mut open = Box::pin(open_inbound_circuits(
-            &services,
-            me,
-            &key,
-            &epoch,
-            CircuitMode::PublishedRendezvous,
-            &group,
-            None,
-        ));
+        let mut open = Box::pin(async {
+            use futures::StreamExt;
+            let candidates =
+                inbound_relay_candidates(&services, me, CircuitMode::PublishedRendezvous, None)?;
+            Ok::<_, veil_types::AnonOnionSendError>(candidates.collect::<Vec<_>>().await)
+        });
         let status = futures::poll!(open.as_mut());
         let declined_without_wait = matches!(
             status,

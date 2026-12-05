@@ -532,3 +532,93 @@ fn ffi_signalling_datagrams_use_a_separate_source_lane_without_wire_hints() {
     assert_eq!(payload.app_id, [0xa1; 32]);
     assert_eq!(payload.endpoint_id, 7);
 }
+
+#[test]
+fn bootstrap_join_deadline_includes_waiting_for_client_lock() {
+    let dir = tempfile::tempdir().unwrap();
+    let socket = dir.path().join("ipc.sock");
+    let rt = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(2)
+        .enable_all()
+        .build()
+        .unwrap();
+    let (shutdown, shutdown_rx) = tokio::sync::watch::channel(false);
+    let mut server = IpcServer::new(
+        IpcEndpoint::Unix(socket.clone()),
+        shutdown_rx,
+        Arc::new(veil_app::registry::AppEndpointRegistry::new()),
+        [0x42; 32],
+    );
+    let task = rt.spawn(async move { server.run().await.unwrap() });
+    for _ in 0..200 {
+        if socket.exists() {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    let (client, app) = unsafe { connect_and_bind(socket.to_str().unwrap(), 0) };
+    let bundle = HandleTable::get(handle_table(), client)
+        .unwrap()
+        .bundle
+        .clone();
+    let (entered, locked) = std::sync::mpsc::channel();
+    let (release, released) = tokio::sync::oneshot::channel();
+    let held_bundle = bundle.clone();
+    let holding = bundle.runtime.spawn(async move {
+        let _guard = held_bundle.client.lock().await;
+        entered.send(()).unwrap();
+        let _ = released.await;
+    });
+    locked.recv_timeout(Duration::from_secs(2)).unwrap();
+    let (result, received) = std::sync::mpsc::channel();
+    let joining = std::thread::spawn(move || {
+        // Input never reaches the daemon; the lock wait must time out first.
+        let uri = b"local-test";
+        let mut node = [0; 32];
+        let mut status = 0;
+        let mut error = ptr::null_mut();
+        let rc = unsafe {
+            veil_join_bootstrap_uri(
+                client as *mut VeilHandle,
+                uri.as_ptr(),
+                uri.len(),
+                ptr::null(),
+                0,
+                ptr::null(),
+                0,
+                node.as_mut_ptr(),
+                &mut status,
+                &mut error,
+            )
+        };
+        let detail = if error.is_null() {
+            String::new()
+        } else {
+            let text = unsafe { std::ffi::CStr::from_ptr(error) }
+                .to_string_lossy()
+                .into_owned();
+            unsafe { veil_free_string(error) };
+            text
+        };
+        result.send((rc, detail)).unwrap();
+    });
+    let before_release = received.recv_timeout(Duration::from_secs(9));
+    let _ = release.send(());
+    bundle.runtime.block_on(holding).unwrap();
+    joining.join().unwrap();
+    drop(bundle);
+    unsafe {
+        veil_app_close(app as *mut VeilApp);
+        veil_close(client as *mut VeilHandle);
+    }
+    shutdown.send(true).unwrap();
+    rt.block_on(async {
+        tokio::time::timeout(Duration::from_secs(2), task)
+            .await
+            .unwrap()
+            .unwrap()
+    });
+    let (rc, detail) = before_release.expect("join waited for the retired lock");
+    assert_eq!(rc, VEIL_ERR);
+    assert!(detail.contains("timed out"), "{detail}");
+}

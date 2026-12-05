@@ -4572,9 +4572,21 @@ pub unsafe extern "C" fn veil_join_bootstrap_uri(
     );
     let bundle = Arc::clone(&handle_live.bundle);
     let res = bundle.runtime.block_on(async {
-        let client = bundle.client.lock().await;
-        client.join_bootstrap_uri(uri_str, pw, pk).await
+        tokio::time::timeout(std::time::Duration::from_secs(7), async {
+            let client = bundle.client.lock().await;
+            client.join_bootstrap_uri(uri_str, pw, pk).await
+        })
+        .await
     });
+    let res = match res {
+        Ok(result) => result,
+        Err(_) => {
+            unsafe {
+                write_err(err_out, "join_bootstrap_uri timed out");
+            }
+            return VEIL_ERR;
+        }
+    };
     match res {
         Ok(result) => {
             unsafe {
