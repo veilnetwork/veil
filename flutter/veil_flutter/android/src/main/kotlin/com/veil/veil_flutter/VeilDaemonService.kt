@@ -130,6 +130,7 @@ class VeilDaemonService : Service() {
         fun diagnosticState(): Map<String, Boolean> = mapOf(
             "serviceForeground" to instances.any { it.foregroundActive || it.foregroundUncertain },
             "wakeLockHeld" to instances.any { it.wakeLock?.isHeld == true },
+            "nodeRetentionActive" to keepsNodeAlive(),
         )
 
         private fun requireMainThread() {
