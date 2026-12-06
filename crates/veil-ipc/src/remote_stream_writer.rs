@@ -37,15 +37,30 @@ pub(crate) struct Completion {
     pub sent: bool,
 }
 type Pending = Pin<Box<dyn Future<Output = Completion> + Send>>;
-#[derive(Default)]
 pub(crate) struct RemoteStreamWriter {
+    window: u32,
     queue: VecDeque<Job>,
     credits: HashMap<u32, Credit>,
     // One owned admission per stream. A waiting endpoint must not serialize
     // unrelated reliable streams through the same IPC client's read loop.
     pending: VecDeque<(u32, Pending)>,
 }
+impl Default for RemoteStreamWriter {
+    fn default() -> Self {
+        Self::with_window(IPC_STREAM_WRITE_WINDOW)
+    }
+}
+
 impl RemoteStreamWriter {
+    pub(crate) fn with_window(window: u32) -> Self {
+        Self {
+            window,
+            queue: VecDeque::new(),
+            credits: HashMap::new(),
+            pending: VecDeque::new(),
+        }
+    }
+
     fn credit(&mut self, id: u32, route: Route) -> Option<&mut Credit> {
         // Includes queued closes whose ownership must remain reserved until
         // their last admitted bytes and close complete (no wire-id reuse).
@@ -55,7 +70,7 @@ impl RemoteStreamWriter {
             return None;
         }
         let credit = self.credits.entry(id).or_insert(Credit {
-            remaining: IPC_STREAM_WRITE_WINDOW,
+            remaining: self.window,
             closing: false,
             route,
         });
@@ -189,7 +204,7 @@ impl RemoteStreamWriter {
             credit.remaining = credit
                 .remaining
                 .saturating_add(result.charge)
-                .min(IPC_STREAM_WRITE_WINDOW);
+                .min(self.window);
         }
         result
     }
@@ -257,6 +272,38 @@ mod tests {
             app: [7; 32],
             endpoint: 5,
         }
+    }
+
+    #[tokio::test]
+    async fn wide_stream_credit_is_bounded_and_preserves_independent_admission() {
+        use veil_proto::ipc::IPC_STREAM_WRITE_WIDE_WINDOW;
+        let source = Source::new();
+        let mut writer = RemoteStreamWriter::with_window(IPC_STREAM_WRITE_WIDE_WINDOW);
+        let blocked = route(9, 41);
+        let mut remaining = IPC_STREAM_WRITE_WIDE_WINDOW;
+        while remaining > IPC_STREAM_WRITE_OVERHEAD {
+            let payload = (remaining - IPC_STREAM_WRITE_OVERHEAD).min(2048);
+            assert!(writer.data(1, blocked, vec![1; payload as usize]));
+            remaining -= payload + IPC_STREAM_WRITE_OVERHEAD;
+        }
+        assert_eq!(remaining, 0);
+        assert_eq!(writer.credits[&1].remaining, 0);
+        let first = writer.next(Some(source.clone())).await;
+        assert!(first.sent);
+        assert_eq!(writer.credits[&1].remaining, first.charge);
+        assert!(writer.data(1, blocked, vec![2; 2048]));
+        assert_eq!(writer.credits[&1].remaining, 0);
+        assert!(futures::poll!(Box::pin(writer.next(Some(source.clone())))).is_pending());
+
+        assert!(writer.data(2, route(8, 42), b"other".to_vec()));
+        let done = tokio::time::timeout(
+            std::time::Duration::from_secs(1),
+            writer.next(Some(source.clone())),
+        )
+        .await
+        .unwrap();
+        assert_eq!((done.id, done.sent), (2, true));
+        assert_eq!(writer.credits[&2].remaining, IPC_STREAM_WRITE_WIDE_WINDOW);
     }
 
     #[tokio::test]

@@ -1300,6 +1300,16 @@ pub const MAX_IPC_CONCURRENT_CLIENTS: usize = 256;
 /// now buys them nothing either — the authenticated pool is untouched.
 pub const MAX_IPC_PREAUTH_CLIENTS: usize = 16;
 
+/// Bound the additional process-wide memory exposure even when many local
+/// clients ask for the wider window. Each permit reserves at most 14 MiB
+/// above the previous per-client limit (256 * (64 KiB - 8 KiB)). Ordinary
+/// clients remain usable with the legacy credit when all grants are held.
+const MAX_WIDE_STREAM_CREDIT_CLIENTS: usize = 8;
+fn wide_stream_credit_slots() -> &'static tokio::sync::Semaphore {
+    static SLOTS: std::sync::OnceLock<tokio::sync::Semaphore> = std::sync::OnceLock::new();
+    SLOTS.get_or_init(|| tokio::sync::Semaphore::new(MAX_WIDE_STREAM_CREDIT_CLIENTS))
+}
+
 /// Inter-session idle timeout for an established IPC connection (audit U3).
 ///
 /// If NO traffic flows in EITHER direction — no client→daemon frame AND no
@@ -2374,6 +2384,19 @@ async fn handle_ipc_client(
         client_token,
     };
     let stream_write_credit = hello.flags & veil_proto::ipc::IPC_CAP_STREAM_WRITE_CREDIT != 0;
+    // Hold the reservation until this entire IPC client retires, including
+    // all error paths. A denied optional grant is not a failed connection.
+    let wide_stream_credit =
+        if stream_write_credit && hello.flags & veil_proto::ipc::IPC_CAP_STREAM_WRITE_WINDOW != 0 {
+            wide_stream_credit_slots().try_acquire().ok()
+        } else {
+            None
+        };
+    let stream_write_window = if wide_stream_credit.is_some() {
+        veil_proto::ipc::IPC_STREAM_WRITE_WIDE_WINDOW
+    } else {
+        veil_proto::ipc::IPC_STREAM_WRITE_WINDOW
+    };
     let local_source_feedback = hello.flags & veil_proto::ipc::IPC_CAP_LOCAL_SOURCE_FEEDBACK != 0
         && session_tx_registry
             .as_ref()
@@ -2418,6 +2441,9 @@ async fn handle_ipc_client(
     if stream_write_credit {
         hello_header.flags |= veil_proto::ipc::IPC_HELLO_OK_STREAM_WRITE_CREDIT;
     }
+    if wide_stream_credit.is_some() {
+        hello_header.body_len += veil_proto::ipc::IPC_STREAM_WRITE_WINDOW_SUFFIX_SIZE as u32;
+    }
     if local_source_feedback {
         hello_header.flags |= veil_proto::ipc::IPC_HELLO_OK_LOCAL_SOURCE_FEEDBACK;
     }
@@ -2449,6 +2475,13 @@ async fn handle_ipc_client(
     stream.write_all(&ok.encode()).await?;
     if let Some(authority) = authority {
         stream.write_all(&authority.encode()).await?;
+    }
+    if wide_stream_credit.is_some() {
+        stream
+            .write_all(&veil_proto::ipc::stream_write_window_suffix(
+                stream_write_window,
+            ))
+            .await?;
     }
 
     // ── Step 4: split socket + bidirectional message loop ───────────────
@@ -2545,7 +2578,8 @@ async fn handle_ipc_client(
     tokio::pin!(idle);
     let bump = || tokio::time::Instant::now() + IPC_SESSION_IDLE_TIMEOUT;
 
-    let mut remote_writes = crate::remote_stream_writer::RemoteStreamWriter::default();
+    let mut remote_writes =
+        crate::remote_stream_writer::RemoteStreamWriter::with_window(stream_write_window);
     loop {
         tokio::select! {
             // Each stream retains its own admission in `remote_writes`;

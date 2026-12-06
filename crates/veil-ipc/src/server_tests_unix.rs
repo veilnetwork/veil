@@ -106,6 +106,10 @@ async fn connect_and_hello(sock: &PathBuf) -> UnixStream {
     connect_with_flags(sock, 0).await
 }
 async fn connect_with_flags(sock: &PathBuf, flags: u32) -> UnixStream {
+    connect_with_hello_body(sock, flags).await.0
+}
+
+async fn connect_with_hello_body(sock: &PathBuf, flags: u32) -> (UnixStream, FrameHeader, Vec<u8>) {
     let mut client = UnixStream::connect(sock).await.unwrap();
     // Write HELLO frame
     let hello = AppIpcHelloPayload {
@@ -163,7 +167,68 @@ async fn connect_with_flags(sock: &PathBuf, flags: u32) -> UnixStream {
     if !body.is_empty() {
         client.read_exact(&mut body).await.unwrap();
     }
-    client
+    (client, hdr, body)
+}
+
+#[tokio::test]
+async fn wide_stream_credit_hello_reservation_and_legacy_compatibility() {
+    use veil_proto::ipc::{
+        IPC_CAP_STREAM_WRITE_CREDIT, IPC_CAP_STREAM_WRITE_WINDOW, IPC_STREAM_WRITE_WIDE_WINDOW,
+        IPC_STREAM_WRITE_WINDOW, negotiated_stream_write_window,
+    };
+    let path = temp_socket_path();
+    let (mut server, stop, _) = make_server(path.clone());
+    let task = tokio::spawn(async move { server.run().await.unwrap() });
+    tokio::time::timeout(Duration::from_secs(2), async {
+        while !path.exists() {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .unwrap();
+    let legacy_flags = IPC_CAP_STREAM_WRITE_CREDIT;
+    let wide_flags = legacy_flags | IPC_CAP_STREAM_WRITE_WINDOW;
+    let (old, legacy_header, legacy_body) = connect_with_hello_body(&path, legacy_flags).await;
+    assert_eq!(legacy_body.len(), AppIpcHelloOkPayload::WIRE_SIZE);
+    assert_eq!(
+        negotiated_stream_write_window(legacy_flags, legacy_header.flags, &legacy_body),
+        Some(IPC_STREAM_WRITE_WINDOW)
+    );
+    let mut wide_clients = Vec::new();
+    for _ in 0..MAX_WIDE_STREAM_CREDIT_CLIENTS {
+        let (client, header, body) = connect_with_hello_body(&path, wide_flags).await;
+        assert_eq!(
+            negotiated_stream_write_window(wide_flags, header.flags, &body),
+            Some(IPC_STREAM_WRITE_WIDE_WINDOW)
+        );
+        wide_clients.push(client);
+    }
+    let (fallback, header, body) = connect_with_hello_body(&path, wide_flags).await;
+    assert_eq!(body.len(), AppIpcHelloOkPayload::WIRE_SIZE);
+    assert_eq!(
+        negotiated_stream_write_window(wide_flags, header.flags, &body),
+        Some(IPC_STREAM_WRITE_WINDOW)
+    );
+
+    drop(wide_clients.pop());
+    tokio::time::timeout(Duration::from_secs(2), async {
+        loop {
+            let (client, header, body) = connect_with_hello_body(&path, wide_flags).await;
+            if negotiated_stream_write_window(wide_flags, header.flags, &body)
+                == Some(IPC_STREAM_WRITE_WIDE_WINDOW)
+            {
+                wide_clients.push(client);
+                break;
+            }
+            drop(client);
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .unwrap();
+    drop((old, fallback, wide_clients));
+    let _ = stop.send(true);
+    task.await.unwrap();
 }
 
 #[tokio::test]

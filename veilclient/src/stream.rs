@@ -26,13 +26,15 @@ const MAX_STREAM_CHUNK: usize = 2 * 1024;
 pub(crate) struct StreamWriteCredit(std::sync::Mutex<WriteCreditState>);
 struct WriteCreditState {
     bytes: usize,
+    limit: usize,
     closed: bool,
     wakers: Vec<std::task::Waker>,
 }
 impl StreamWriteCredit {
-    pub(crate) fn new() -> Self {
+    pub(crate) fn new(window: u32) -> Self {
         Self(std::sync::Mutex::new(WriteCreditState {
-            bytes: veilcore::proto::ipc::IPC_STREAM_WRITE_WINDOW as usize,
+            bytes: window as usize,
+            limit: window as usize,
             closed: false,
             wakers: Vec::new(),
         }))
@@ -40,10 +42,7 @@ impl StreamWriteCredit {
     pub(crate) fn refund(&self, n: u32) {
         let wakers = {
             let mut state = self.0.lock().unwrap_or_else(|e| e.into_inner());
-            state.bytes = state
-                .bytes
-                .saturating_add(n as usize)
-                .min(veilcore::proto::ipc::IPC_STREAM_WRITE_WINDOW as usize);
+            state.bytes = state.bytes.saturating_add(n as usize).min(state.limit);
             std::mem::take(&mut state.wakers)
         };
         for waker in wakers {
@@ -606,6 +605,52 @@ mod tests {
         let data = StreamDataPayload::decode(&frame[veil_proto::HEADER_SIZE..]).unwrap();
         assert_eq!(data.stream_id, 8);
         assert_eq!(data.data, b"still live");
+    }
+
+    #[tokio::test]
+    async fn wide_stream_credit_stays_bounded_and_refunds_restore_progress() {
+        use veil_proto::ipc::{IPC_STREAM_WRITE_OVERHEAD, IPC_STREAM_WRITE_WIDE_WINDOW};
+        let (tx, mut frames) = mpsc::channel::<crate::client::IpcWriterFrame>(64);
+        let writer =
+            SharedWriter::new(tx).with_stream_credit_window(Some(IPC_STREAM_WRITE_WIDE_WINDOW));
+        let (_events, rx) = mpsc::channel(8);
+        let mut stream = VeilStream::new(7, writer.clone(), rx);
+        let write = tokio::spawn(async move { stream.write_all(&vec![1; 128 * 1024]).await });
+        let mut charged = 0;
+        while charged < IPC_STREAM_WRITE_WIDE_WINDOW {
+            let frame = tokio::time::timeout(std::time::Duration::from_secs(1), frames.recv())
+                .await
+                .unwrap()
+                .unwrap();
+            let data = StreamDataPayload::decode(&frame[veil_proto::HEADER_SIZE..]).unwrap();
+            assert!(data.data.len() <= MAX_STREAM_CHUNK);
+            charged += data.data.len() as u32 + IPC_STREAM_WRITE_OVERHEAD;
+        }
+        assert_eq!(charged, IPC_STREAM_WRITE_WIDE_WINDOW);
+        assert!(
+            tokio::time::timeout(std::time::Duration::from_millis(30), frames.recv())
+                .await
+                .is_err()
+        );
+        assert!(!write.is_finished());
+        let credit = MAX_STREAM_CHUNK as u32 + IPC_STREAM_WRITE_OVERHEAD;
+        writer.refund_stream_credit(7, credit);
+        let frame = tokio::time::timeout(std::time::Duration::from_secs(1), frames.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        let data = StreamDataPayload::decode(&frame[veil_proto::HEADER_SIZE..]).unwrap();
+        assert_eq!(data.data.len(), MAX_STREAM_CHUNK);
+        writer.close_stream_credit(7);
+        assert_eq!(
+            tokio::time::timeout(std::time::Duration::from_secs(1), write)
+                .await
+                .unwrap()
+                .unwrap()
+                .unwrap_err()
+                .kind(),
+            io::ErrorKind::BrokenPipe
+        );
     }
 
     #[tokio::test]

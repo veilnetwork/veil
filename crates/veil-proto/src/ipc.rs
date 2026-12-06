@@ -64,6 +64,9 @@ pub const IPC_HELLO_OK_PNET_AUTHORITY: u16 = 0x4000;
 pub const IPC_CAP_PNET_SESSION_HINTS: u32 = 256;
 /// Request local validation of an owner-signed membership certificate.
 pub const IPC_CAP_PNET_MEMBER_VERIFICATION: u32 = 512;
+/// Request an explicit local stream admission window in the HELLO_OK suffix.
+/// An older node ignores this bit and retains the legacy 8 KiB credit.
+pub const IPC_CAP_STREAM_WRITE_WINDOW: u32 = 1024;
 /// HELLO_OK acknowledgment for the local certificate verification query.
 pub const IPC_HELLO_OK_PNET_MEMBER_VERIFICATION: u16 = 0x8000;
 
@@ -233,6 +236,121 @@ mod local_preparation_tests {
 /// Source bytes an IPC stream may enqueue before the node admits them. This is
 /// separate from the receiver's network/local-pair read window.
 pub const IPC_STREAM_WRITE_WINDOW: u32 = 8 * 1024;
+/// Larger local flight for IPC backends with higher per-frame turnaround.
+/// Never change the implicit legacy limit: old clients and nodes depend on it.
+pub const IPC_STREAM_WRITE_WIDE_WINDOW: u32 = 64 * 1024;
+pub const IPC_STREAM_WRITE_WINDOW_SUFFIX_SIZE: usize = 8;
+const IPC_STREAM_WRITE_WINDOW_TAG: [u8; 4] = *b"SWIN";
+
+/// A requested HELLO_OK extension follows the base body and any authority
+/// trailer. It is not a network frame and does not consume a header flag.
+pub fn stream_write_window_suffix(window: u32) -> [u8; IPC_STREAM_WRITE_WINDOW_SUFFIX_SIZE] {
+    let mut bytes = [0; IPC_STREAM_WRITE_WINDOW_SUFFIX_SIZE];
+    bytes[..4].copy_from_slice(&IPC_STREAM_WRITE_WINDOW_TAG);
+    bytes[4..].copy_from_slice(&window.to_be_bytes());
+    bytes
+}
+
+/// The exact limit the client may use. Absence of an understood suffix is
+/// the original credit contract, never permission to infer a larger window.
+pub fn negotiated_stream_write_window(
+    requested: u32,
+    acknowledged: u16,
+    body: &[u8],
+) -> Option<u32> {
+    if requested & IPC_CAP_STREAM_WRITE_CREDIT == 0
+        || acknowledged & IPC_HELLO_OK_STREAM_WRITE_CREDIT == 0
+    {
+        return None;
+    }
+    if requested & IPC_CAP_STREAM_WRITE_WINDOW == 0 {
+        return Some(IPC_STREAM_WRITE_WINDOW);
+    }
+    let offset = AppIpcHelloOkPayload::WIRE_SIZE
+        + if acknowledged & IPC_HELLO_OK_PNET_AUTHORITY != 0 {
+            PnetAuthority::WIRE_SIZE
+        } else {
+            0
+        };
+    let offered = body
+        .get(offset..offset + IPC_STREAM_WRITE_WINDOW_SUFFIX_SIZE)
+        .filter(|bytes| bytes[..4] == IPC_STREAM_WRITE_WINDOW_TAG)
+        .and_then(|bytes| bytes[4..].try_into().ok())
+        .map(u32::from_be_bytes)
+        .filter(|window| (IPC_STREAM_WRITE_WINDOW..=IPC_STREAM_WRITE_WIDE_WINDOW).contains(window))
+        .unwrap_or(IPC_STREAM_WRITE_WINDOW);
+    Some(offered)
+}
+
+#[cfg(test)]
+mod stream_write_window_tests {
+    use super::*;
+
+    #[test]
+    fn stream_write_window_negotiation_requires_agreement_and_bounded_offer() {
+        let legacy = IPC_CAP_STREAM_WRITE_CREDIT;
+        let requested = legacy | IPC_CAP_STREAM_WRITE_WINDOW;
+        let acknowledged = IPC_HELLO_OK_STREAM_WRITE_CREDIT;
+        let mut body = vec![0; AppIpcHelloOkPayload::WIRE_SIZE];
+        assert_eq!(
+            negotiated_stream_write_window(requested, acknowledged, &body),
+            Some(IPC_STREAM_WRITE_WINDOW)
+        );
+        body.extend(stream_write_window_suffix(IPC_STREAM_WRITE_WIDE_WINDOW));
+        assert_eq!(
+            negotiated_stream_write_window(requested, acknowledged, &body),
+            Some(IPC_STREAM_WRITE_WIDE_WINDOW)
+        );
+        assert_eq!(
+            negotiated_stream_write_window(legacy, acknowledged, &body),
+            Some(IPC_STREAM_WRITE_WINDOW)
+        );
+        assert_eq!(negotiated_stream_write_window(requested, 0, &body), None);
+        assert_eq!(negotiated_stream_write_window(0, acknowledged, &body), None);
+
+        for window in [
+            0,
+            IPC_STREAM_WRITE_WINDOW - 1,
+            IPC_STREAM_WRITE_WIDE_WINDOW + 1,
+        ] {
+            body.truncate(AppIpcHelloOkPayload::WIRE_SIZE);
+            body.extend(stream_write_window_suffix(window));
+            assert_eq!(
+                negotiated_stream_write_window(requested, acknowledged, &body),
+                Some(IPC_STREAM_WRITE_WINDOW)
+            );
+        }
+        body.truncate(AppIpcHelloOkPayload::WIRE_SIZE);
+        body.extend(stream_write_window_suffix(IPC_STREAM_WRITE_WIDE_WINDOW));
+        body[AppIpcHelloOkPayload::WIRE_SIZE] = b'X';
+        assert_eq!(
+            negotiated_stream_write_window(requested, acknowledged, &body),
+            Some(IPC_STREAM_WRITE_WINDOW)
+        );
+        body.pop();
+        assert_eq!(
+            negotiated_stream_write_window(requested, acknowledged, &body),
+            Some(IPC_STREAM_WRITE_WINDOW)
+        );
+    }
+
+    #[test]
+    fn stream_write_window_suffix_follows_optional_authority() {
+        let requested = IPC_CAP_STREAM_WRITE_CREDIT | IPC_CAP_STREAM_WRITE_WINDOW;
+        let acknowledged = IPC_HELLO_OK_STREAM_WRITE_CREDIT | IPC_HELLO_OK_PNET_AUTHORITY;
+        let mut body = vec![0; AppIpcHelloOkPayload::WIRE_SIZE + PnetAuthority::WIRE_SIZE];
+        assert_eq!(
+            negotiated_stream_write_window(requested, acknowledged, &body),
+            Some(IPC_STREAM_WRITE_WINDOW)
+        );
+        body.extend(stream_write_window_suffix(IPC_STREAM_WRITE_WIDE_WINDOW));
+        assert_eq!(
+            negotiated_stream_write_window(requested, acknowledged, &body),
+            Some(IPC_STREAM_WRITE_WIDE_WINDOW)
+        );
+    }
+}
+
 /// Charge a minimum per-frame allocation cost as well as payload bytes, so a
 /// producer of tiny writes cannot turn a byte bound into millions of jobs.
 pub const IPC_STREAM_WRITE_OVERHEAD: u32 = 128;

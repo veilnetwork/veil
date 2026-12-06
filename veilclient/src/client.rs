@@ -122,6 +122,7 @@ pub(crate) struct SharedWriter {
     /// legacy "no id" marker on the wire.
     next_request_id: std::sync::Arc<std::sync::atomic::AtomicU32>,
     stream_credits: Option<SharedStreamCredits>,
+    stream_credit_window: u32,
     local_source_feedback: bool,
     local_source_recovery_probe: bool,
     local_source_growth_hold: bool,
@@ -174,6 +175,7 @@ impl SharedWriter {
             tx,
             next_request_id: std::sync::Arc::new(std::sync::atomic::AtomicU32::new(1)),
             stream_credits: None,
+            stream_credit_window: veil_proto::ipc::IPC_STREAM_WRITE_WINDOW,
             local_source_feedback: false,
             local_source_recovery_probe: false,
             local_source_growth_hold: false,
@@ -182,8 +184,14 @@ impl SharedWriter {
         }
     }
 
-    pub(crate) fn with_stream_credit(mut self, enabled: bool) -> Self {
-        if enabled {
+    #[cfg(test)]
+    pub(crate) fn with_stream_credit(self, enabled: bool) -> Self {
+        self.with_stream_credit_window(enabled.then_some(veil_proto::ipc::IPC_STREAM_WRITE_WINDOW))
+    }
+
+    pub(crate) fn with_stream_credit_window(mut self, window: Option<u32>) -> Self {
+        if let Some(window) = window {
+            self.stream_credit_window = window;
             self.stream_credits = Some(Arc::new(std::sync::Mutex::new(
                 std::collections::HashMap::new(),
             )));
@@ -256,7 +264,9 @@ impl SharedWriter {
         id: u32,
     ) -> Option<Arc<crate::stream::StreamWriteCredit>> {
         let credits = self.stream_credits.as_ref()?;
-        let credit = Arc::new(crate::stream::StreamWriteCredit::new());
+        let credit = Arc::new(crate::stream::StreamWriteCredit::new(
+            self.stream_credit_window,
+        ));
         let old = credits
             .lock()
             .unwrap_or_else(|e| e.into_inner())
@@ -1223,6 +1233,11 @@ impl VeilClient {
                 | veilcore::proto::ipc::IPC_CAP_LOCAL_LOSSY_WORK
                 | veilcore::proto::ipc::IPC_CAP_LOCAL_DATAGRAM_PREPARATION
                 | veil_proto::ipc::IPC_CAP_PNET_ADMISSION_BATCH
+                | (if cfg!(windows) {
+                    veil_proto::ipc::IPC_CAP_STREAM_WRITE_WINDOW
+                } else {
+                    0
+                })
                 | extra_flags,
         };
         tokio::time::timeout(
@@ -1270,7 +1285,12 @@ impl VeilClient {
         let pnet_authority = if extra_flags & veil_proto::ipc::IPC_CAP_PNET_AUTHORITY != 0
             && hdr.flags & veil_proto::ipc::IPC_HELLO_OK_PNET_AUTHORITY != 0
         {
-            let authority = crate::PnetAuthority::decode(&body[AppIpcHelloOkPayload::WIRE_SIZE..])
+            let authority = body
+                .get(
+                    AppIpcHelloOkPayload::WIRE_SIZE
+                        ..AppIpcHelloOkPayload::WIRE_SIZE + crate::PnetAuthority::WIRE_SIZE,
+                )
+                .and_then(crate::PnetAuthority::decode)
                 .ok_or_else(|| ClientError::Protocol("invalid P-Net authority trailer".into()))?;
             Some(authority)
         } else {
@@ -1282,9 +1302,11 @@ impl VeilClient {
         let (frame_tx, frame_rx) = mpsc::channel::<IpcWriterFrame>(FRAME_TX_CAPACITY);
         tokio::spawn(run_writer_task(wh, frame_rx));
         let writer = SharedWriter::new(frame_tx)
-            .with_stream_credit(
-                hdr.flags & veilcore::proto::ipc::IPC_HELLO_OK_STREAM_WRITE_CREDIT != 0,
-            )
+            .with_stream_credit_window(veil_proto::ipc::negotiated_stream_write_window(
+                hello.flags,
+                hdr.flags,
+                &body,
+            ))
             .with_local_source_feedback(
                 hdr.flags & veilcore::proto::ipc::IPC_HELLO_OK_LOCAL_SOURCE_FEEDBACK != 0,
             )
