@@ -460,8 +460,14 @@ async fn run_remote_stream_bridge(
     let mut local_backpressure = false;
     while let Some(data) = data_rx.recv().await {
         let frame = encode_stream_data(ipc_stream_id, &data);
-        if delivery_tx.try_send(frame).is_err() {
-            // Client's delivery channel is full or gone — tear the stream down.
+        if let Err(error) = delivery_tx.try_send(frame) {
+            // The client cannot consume this frame. Do not include a stream
+            // id, address or frame bytes in the reason recorded by the node.
+            let cause = match error {
+                mpsc::error::TrySendError::Full(_) => "ipc_delivery_queue_full",
+                mpsc::error::TrySendError::Closed(_) => "ipc_delivery_receiver_gone",
+            };
+            log::warn!("direct_stream_close cause={cause}");
             local_backpressure = true;
             break;
         }

@@ -283,7 +283,8 @@ impl AsyncRead for VeilStream {
                 break;
             }
             match self.rx.poll_recv(cx) {
-                Poll::Ready(Some(StreamEvent::Data(data))) => {
+                Poll::Ready(Some(StreamEvent::Data(batch))) => {
+                    let data = batch.into_bytes();
                     let n = data.len().min(buf.remaining());
                     buf.put_slice(&data[..n]);
                     if n < data.len() {
@@ -407,7 +408,7 @@ mod tests {
         let expected: Vec<_> = (0..64 * 1024).map(|i| (i % 251) as u8).collect();
         for chunk in expected.chunks(2048) {
             events
-                .send(StreamEvent::Data(chunk.to_vec()))
+                .send(StreamEvent::data(chunk.to_vec()))
                 .await
                 .unwrap();
         }
@@ -426,7 +427,7 @@ mod tests {
             ipc.try_recv().is_err(),
             "credit is coalesced with this read"
         );
-        events.send(StreamEvent::Data(vec![9; 17])).await.unwrap();
+        events.send(StreamEvent::data(vec![9; 17])).await.unwrap();
         // The producer remains live and has not supplied another full buffer.
         let n = tokio::time::timeout(
             std::time::Duration::from_millis(100),
@@ -449,15 +450,15 @@ mod tests {
         // More empty frames than the per-poll fairness budget. They must
         // neither manufacture EOF nor strand a consumer with data queued.
         for _ in 0..80 {
-            events.send(StreamEvent::Data(Vec::new())).await.unwrap();
+            events.send(StreamEvent::data(Vec::new())).await.unwrap();
         }
         let expected: Vec<_> = (0..100_003).map(|i| (i % 251) as u8).collect();
         events
-            .send(StreamEvent::Data(expected[..70_000].to_vec()))
+            .send(StreamEvent::data(expected[..70_000].to_vec()))
             .await
             .unwrap();
         events
-            .send(StreamEvent::Data(expected[70_000..].to_vec()))
+            .send(StreamEvent::data(expected[70_000..].to_vec()))
             .await
             .unwrap();
         events.send(StreamEvent::Close).await.unwrap();

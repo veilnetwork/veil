@@ -28,6 +28,7 @@ tokio-util = "0.7"
 bytes = "1"
 ed25519-dalek = "3"
 thiserror = "2.0"
+log = "0.4"
 
 [features]
 # Forward veilcore/veil-bootstrap feature flags so downstream

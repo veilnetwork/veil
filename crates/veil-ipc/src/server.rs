@@ -2602,6 +2602,7 @@ async fn handle_ipc_client(
                     }
                     client_state.release_stream(done.id);
                     if !done.sent {
+                        log::warn!("direct_stream_close cause=network_admission_failed");
                         write_frame_wh(&mut wh, FrameFamily::LocalApp as u8,
                             LocalAppMsg::StreamClose as u16,
                             &StreamClosePayload { stream_id: done.id }.encode(),
@@ -2958,6 +2959,7 @@ async fn handle_ipc_client(
                                 } else { None };
                                 if let Some(route) = route {
                                     if !remote_writes.data(p.stream_id, route, p.data) {
+                                        log::warn!("direct_stream_close cause=ipc_write_credit_rejected");
                                         // Invalid credit/closed-stream writes cannot grow the
                                         // queue or block another application's IPC messages.
                                         remote_writes.cancel(p.stream_id);

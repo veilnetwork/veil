@@ -927,7 +927,7 @@ type PendingStreamOpen = (
 
 pub(crate) struct DispatchTable {
     pub endpoints: std::collections::HashMap<u32, mpsc::Sender<crate::handle::IncomingMessage>>,
-    pub streams: std::collections::HashMap<u32, mpsc::Sender<StreamEvent>>,
+    pub streams: std::collections::HashMap<u32, StreamIngress>,
     /// Per-endpoint inbound-stream queues (Phase 6.51).  Keyed by
     /// `endpoint_id` — the IPC's `StreamOpenInboundPayload` carries both
     /// `app_id` AND `endpoint_id`, but we route on `endpoint_id` alone (cheap
@@ -1110,8 +1110,104 @@ pub(crate) const INBOUND_STREAM_QUEUE_CAP: usize = 256;
 
 /// Events that can be routed to an active `VeilStream`.
 pub(crate) enum StreamEvent {
-    Data(Vec<u8>),
+    Data(StreamDataBatch),
     Close,
+}
+
+/// Pack adjacent short wire fragments into the same pending event. Keep the
+/// existing number of queue slots and the normal 2 KiB SDK frame's byte bound:
+/// a small fragment must not spend an entire slot by itself. Larger legacy
+/// frames retain their existing one-frame allocation. No reader-task await
+/// or extra pending queue is introduced.
+const STREAM_INGRESS_BATCH_BYTES: usize = 2 * 1024;
+type BatchBytes = std::sync::Mutex<Option<Vec<u8>>>;
+
+pub(crate) struct StreamDataBatch(Arc<BatchBytes>);
+
+impl StreamDataBatch {
+    fn new(data: Vec<u8>) -> Self {
+        Self(Arc::new(std::sync::Mutex::new(Some(data))))
+    }
+
+    pub(crate) fn into_bytes(self) -> Vec<u8> {
+        self.0
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .take()
+            .unwrap_or_default()
+    }
+}
+
+#[cfg(test)]
+impl StreamEvent {
+    pub(crate) fn data(data: Vec<u8>) -> Self {
+        Self::Data(StreamDataBatch::new(data))
+    }
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum StreamIngressError {
+    Full,
+    Closed,
+}
+
+pub(crate) struct StreamIngress {
+    sender: mpsc::Sender<StreamEvent>,
+    // Weak only: the bounded queue/consumer owns all pending payload bytes.
+    // A consumer takes the Vec under the same short lock, so an append cannot
+    // race its read or resurrect an already-consumed event.
+    tail: Option<std::sync::Weak<BatchBytes>>,
+}
+
+impl StreamIngress {
+    fn new(sender: mpsc::Sender<StreamEvent>) -> Self {
+        Self { sender, tail: None }
+    }
+
+    fn push_data(&mut self, data: Vec<u8>) -> Result<(), StreamIngressError> {
+        if data.is_empty() {
+            return Ok(());
+        }
+        if self.sender.is_closed() {
+            return Err(StreamIngressError::Closed);
+        }
+        let mut consumed = 0;
+        if let Some(tail) = self.tail.as_ref().and_then(|tail| tail.upgrade()) {
+            let mut slot = tail.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(bytes) = slot.as_mut() {
+                consumed = data
+                    .len()
+                    .min(STREAM_INGRESS_BATCH_BYTES.saturating_sub(bytes.len()));
+                bytes.extend_from_slice(&data[..consumed]);
+                if consumed == data.len() {
+                    return Ok(());
+                }
+            }
+        }
+        let remaining = data.len() - consumed;
+        let bytes = if consumed == 0 && remaining >= STREAM_INGRESS_BATCH_BYTES {
+            data
+        } else {
+            let mut bytes = Vec::with_capacity(remaining.max(STREAM_INGRESS_BATCH_BYTES));
+            bytes.extend_from_slice(&data[consumed..]);
+            bytes
+        };
+        let batch = StreamDataBatch::new(bytes);
+        let tail = (remaining < STREAM_INGRESS_BATCH_BYTES)
+            .then(|| Arc::downgrade(&batch.0));
+        match self.sender.try_send(StreamEvent::Data(batch)) {
+            Ok(()) => {
+                self.tail = tail;
+                Ok(())
+            }
+            Err(mpsc::error::TrySendError::Full(_)) => Err(StreamIngressError::Full),
+            Err(mpsc::error::TrySendError::Closed(_)) => Err(StreamIngressError::Closed),
+        }
+    }
+
+    fn try_send_close(self) {
+        let _ = self.sender.try_send(StreamEvent::Close);
+    }
 }
 
 /// Maximum pending bind/stream-open requests before new ones are rejected.
@@ -3627,7 +3723,7 @@ async fn reader_task(
                         } else {
                             // Insert stream channel BEFORE resolving the oneshot
                             // so StreamData frames arriving immediately are not lost.
-                            d.streams.insert(ok.stream_id, data_tx);
+                            d.streams.insert(ok.stream_id, StreamIngress::new(data_tx));
                             let _ = tx.send(Ok(ok.stream_id));
                         }
                     }
@@ -3644,7 +3740,7 @@ async fn reader_task(
                     let mut d = dispatch.lock().await;
                     // Find the bound endpoint's inbound-stream queue.
                     if let Some(q) = d.inbound_streams.get(&p.endpoint_id).cloned() {
-                        d.streams.insert(p.stream_id, data_tx);
+                        d.streams.insert(p.stream_id, StreamIngress::new(data_tx));
                         drop(d); // release lock before sending.
                         // Acceptor (B) side: credits STREAM_WINDOW so the daemon
                         // refills the A→B flow-control window (diff-audit H5).
@@ -3714,7 +3810,7 @@ async fn reader_task(
                     let mut d = dispatch.lock().await;
                     let stream_id = p.stream_id;
                     let mut close_stream = false;
-                    if let Some(tx) = d.streams.get(&stream_id) {
+                    if let Some(tx) = d.streams.get_mut(&stream_id) {
                         // `try_send` (not `.await`) so a slow consumer
                         // on ONE stream cannot stall the global reader
                         // task (and every other stream on this IPC
@@ -3724,9 +3820,7 @@ async fn reader_task(
                         // consumer surfaces EOF (`recv()` → None) and
                         // any further frames on the wire get sent a
                         // STREAM_CLOSE by the daemon.
-                        if let Err(tokio::sync::mpsc::error::TrySendError::Full(_)) =
-                            tx.try_send(StreamEvent::Data(p.data))
-                        {
+                        if let Err(StreamIngressError::Full) = tx.push_data(p.data) {
                             close_stream = true;
                         }
                         // `Closed` variant = consumer already dropped
@@ -3734,6 +3828,9 @@ async fn reader_task(
                         // from daemon will clean the table entry).
                     }
                     if close_stream {
+                        // Identifier-free reason: retain bounded per-stream
+                        // backpressure without hiding its effect on delivery.
+                        log::warn!("direct_stream_close cause=sdk_receive_queue_full");
                         writer.close_stream_credit(stream_id);
                         d.streams.remove(&stream_id);
                         // Sender drop here makes the consumer's `recv()`
@@ -3753,7 +3850,7 @@ async fn reader_task(
                         // scope after `remove`, so the consumer sees
                         // `recv()` → None which the stream-reader
                         // already maps to EOF (see. stream.rs:104).
-                        let _ = tx.try_send(StreamEvent::Close);
+                        tx.try_send_close();
                     }
                 }
             }
@@ -4904,6 +5001,78 @@ mod tests {
         assert_eq!(got, expected);
         drop(tx);
         task.await.unwrap();
+    }
+
+    #[test]
+    fn stream_ingress_packs_small_fragments_without_expanding_slots() {
+        let (tx, mut rx) = mpsc::channel(2);
+        let mut ingress = StreamIngress::new(tx);
+        let expected: Vec<_> = (0..2 * STREAM_INGRESS_BATCH_BYTES)
+            .map(|i| (i % 251) as u8)
+            .collect();
+
+        // The old one-event-per-fragment queue would close on byte 3.
+        for byte in &expected {
+            assert_eq!(ingress.push_data(vec![*byte]), Ok(()));
+        }
+        assert_eq!(ingress.push_data(vec![9]), Err(StreamIngressError::Full));
+
+        let mut actual = Vec::new();
+        for _ in 0..2 {
+            let StreamEvent::Data(batch) = rx.try_recv().unwrap() else {
+                panic!("unexpected close");
+            };
+            let bytes = batch.into_bytes();
+            assert_eq!(bytes.len(), STREAM_INGRESS_BATCH_BYTES);
+            actual.extend(bytes);
+        }
+        assert_eq!(actual, expected);
+        assert!(matches!(rx.try_recv(), Err(mpsc::error::TryRecvError::Empty)));
+    }
+
+    #[test]
+    fn stream_ingress_tail_taken_by_reader_is_not_reused() {
+        let (tx, mut rx) = mpsc::channel(2);
+        let mut ingress = StreamIngress::new(tx);
+        assert_eq!(ingress.push_data(vec![1, 2]), Ok(()));
+        let StreamEvent::Data(first) = rx.try_recv().unwrap() else {
+            panic!("unexpected close");
+        };
+        // While an event is still owned by the reader, an append is safe
+        // and serialised with take(); after take it must use a fresh event.
+        assert_eq!(ingress.push_data(vec![3]), Ok(()));
+        assert_eq!(first.into_bytes(), vec![1, 2, 3]);
+        assert_eq!(ingress.push_data(vec![4, 5]), Ok(()));
+        ingress.try_send_close();
+        let StreamEvent::Data(second) = rx.try_recv().unwrap() else {
+            panic!("unexpected close");
+        };
+        assert_eq!(second.into_bytes(), vec![4, 5]);
+        assert!(matches!(rx.try_recv(), Ok(StreamEvent::Close)));
+    }
+
+    #[test]
+    fn stream_ingress_preserves_large_legacy_frame_order_and_ignores_empty() {
+        let (tx, mut rx) = mpsc::channel(2);
+        let mut ingress = StreamIngress::new(tx);
+        assert_eq!(ingress.push_data(Vec::new()), Ok(()));
+        assert!(matches!(rx.try_recv(), Err(mpsc::error::TryRecvError::Empty)));
+        let prefix = vec![7; 13];
+        let large = vec![8; 4 * STREAM_INGRESS_BATCH_BYTES];
+        assert_eq!(ingress.push_data(prefix.clone()), Ok(()));
+        assert_eq!(ingress.push_data(large.clone()), Ok(()));
+        let mut actual = Vec::new();
+        for _ in 0..2 {
+            let StreamEvent::Data(batch) = rx.try_recv().unwrap() else {
+                panic!("unexpected close");
+            };
+            actual.extend(batch.into_bytes());
+        }
+        let mut expected = prefix;
+        expected.extend(large);
+        assert_eq!(actual, expected);
+        drop(rx);
+        assert_eq!(ingress.push_data(vec![9]), Err(StreamIngressError::Closed));
     }
 
     /// audit cycle-6 (P3 review): consume-one FIFO matching must NOT misroute a

@@ -280,8 +280,12 @@ impl FrameDispatcher {
                             // and `app_id`/`endpoint_id` from the payload. (Pre-fix
                             // we only dropped the local entry, leaving the remote
                             // half-open until timeout — audit M-3.)
-                            Err(mpsc::error::TrySendError::Full(_))
-                            | Err(mpsc::error::TrySendError::Closed(_)) => {
+                            Err(error) => {
+                                let cause = match error {
+                                    mpsc::error::TrySendError::Full(_) => "wire_ingress_queue_full",
+                                    mpsc::error::TrySendError::Closed(_) => "wire_ingress_receiver_gone",
+                                };
+                                log::warn!("direct_stream_close cause={cause}");
                                 map.remove(&map_key);
                                 drop(map);
                                 let close = AppClosePayload {
@@ -336,13 +340,15 @@ impl FrameDispatcher {
                     && stream.app_id == payload.app_id
                     && stream.endpoint_id == payload.endpoint_id
                 {
-                    self.app_registry.route_stream_data(
+                    if !self.app_registry.route_stream_data(
                         stream.app_id,
                         stream.endpoint_id,
                         header.stream_id,
                         *node_id.as_bytes(),
                         payload.data,
-                    );
+                    ) {
+                        log::warn!("direct_stream_data_not_delivered cause=endpoint_unavailable");
+                    }
                 }
                 DispatchResult::NoResponse
             }

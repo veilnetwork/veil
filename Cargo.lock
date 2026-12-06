@@ -5517,6 +5517,7 @@ dependencies = [
  "blake3",
  "bytes",
  "ed25519-dalek",
+ "log",
  "thiserror 2.0.18",
  "tokio",
  "tokio-util",
