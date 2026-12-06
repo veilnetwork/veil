@@ -2074,6 +2074,36 @@ final int Function(
             )>>('veil_stream_write')
     .asFunction();
 
+// Optional for older stand fixtures / local bindings. The callback is
+// synchronous on the FFI calling thread and never retained by native code.
+typedef VeilStreamProgressNative = Void Function(IntPtr);
+
+typedef _VeilStreamWriteProgress = int Function(
+  Pointer<VeilStreamFfi>,
+  Pointer<Uint8>,
+  int,
+  Pointer<NativeFunction<VeilStreamProgressNative>>,
+  Pointer<Pointer<Utf8>>,
+);
+
+final veilStreamWriteProgress = _lookupStreamWriteProgress();
+
+_VeilStreamWriteProgress? _lookupStreamWriteProgress() {
+  try {
+    return nativeLib.lookupFunction<
+        Int32 Function(
+          Pointer<VeilStreamFfi>,
+          Pointer<Uint8>,
+          IntPtr,
+          Pointer<NativeFunction<VeilStreamProgressNative>>,
+          Pointer<Pointer<Utf8>>,
+        ),
+        _VeilStreamWriteProgress>('veil_stream_write_progress');
+  } on ArgumentError {
+    return null;
+  }
+}
+
 // stream_read returns ssize_t — signed pointer-sized integer.  Dart-side
 // surface uses plain `int`; native returns IntPtr (matches ssize_t on
 // 64-bit Windows + Linux + macOS / iOS).

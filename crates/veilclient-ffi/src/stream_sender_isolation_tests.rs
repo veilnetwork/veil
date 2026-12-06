@@ -622,3 +622,71 @@ fn bootstrap_join_deadline_includes_waiting_for_client_lock() {
     assert_eq!(rc, VEIL_ERR);
     assert!(detail.contains("timed out"), "{detail}");
 }
+
+#[tokio::test]
+async fn native_stream_payload_progress_reports_only_admitted_prefix() {
+    use std::io;
+    use std::pin::Pin;
+    use std::task::{Context, Poll};
+
+    struct PartialWriter {
+        accepted: Vec<u8>,
+        fail_at: Option<usize>,
+        zero_at: Option<usize>,
+    }
+    impl tokio::io::AsyncWrite for PartialWriter {
+        fn poll_write(
+            mut self: Pin<&mut Self>,
+            _: &mut Context<'_>,
+            buf: &[u8],
+        ) -> Poll<io::Result<usize>> {
+            if self.fail_at == Some(self.accepted.len()) {
+                return Poll::Ready(Err(io::Error::new(io::ErrorKind::BrokenPipe, "reset")));
+            }
+            if self.zero_at == Some(self.accepted.len()) {
+                return Poll::Ready(Ok(0));
+            }
+            let n = buf.len().min(3);
+            self.accepted.extend_from_slice(&buf[..n]);
+            Poll::Ready(Ok(n))
+        }
+        fn poll_flush(self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<io::Result<()>> {
+            Poll::Ready(Ok(()))
+        }
+        fn poll_shutdown(self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<io::Result<()>> {
+            Poll::Ready(Ok(()))
+        }
+    }
+
+    for (fail_at, zero_at, expected, error) in [
+        (None, None, vec![3, 6, 9, 10], None),
+        (Some(6), None, vec![3, 6], Some(io::ErrorKind::BrokenPipe)),
+        (None, Some(3), vec![3], Some(io::ErrorKind::WriteZero)),
+    ] {
+        let mut writer = PartialWriter {
+            accepted: Vec::new(),
+            fail_at,
+            zero_at,
+        };
+        let payload = b"0123456789";
+        let mut observed = Vec::new();
+        let thread = std::thread::current().id();
+        let result = write_stream_payload_with_progress(&mut writer, payload, |offset| {
+            assert_eq!(std::thread::current().id(), thread);
+            observed.push(offset);
+        })
+        .await;
+        assert_eq!(result.err().map(|error| error.kind()), error);
+        assert_eq!(observed, expected);
+        assert_eq!(writer.accepted, payload[..*observed.last().unwrap()]);
+    }
+
+    let mut writer = PartialWriter {
+        accepted: Vec::new(),
+        fail_at: None,
+        zero_at: None,
+    };
+    write_stream_payload_with_progress(&mut writer, &[], |_| panic!("empty write progress"))
+        .await
+        .unwrap();
+}

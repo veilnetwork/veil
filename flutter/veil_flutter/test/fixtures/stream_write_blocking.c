@@ -9,6 +9,7 @@ static pthread_mutex_t mutex = PTHREAD_MUTEX_INITIALIZER;
 static pthread_cond_t condition = PTHREAD_COND_INITIALIZER;
 static int entered, released, order;
 static int progress_mode, permits, total, finished_total, fail_after;
+static int native_progress_calls;
 static uint32_t checksum;
 const char *veil_abi_contract_hash(void) { return XVEIL_TEST_ABI_HASH; }
 void veil_stream_close(void *handle) { (void)handle; }
@@ -35,7 +36,7 @@ void stream_test_release(void) {
 void stream_test_progress_mode(void) {
   pthread_mutex_lock(&mutex);
   progress_mode = 1;
-  entered = released = order = permits = total = finished_total = fail_after = 0;
+  entered = released = order = permits = total = finished_total = fail_after = native_progress_calls = 0;
   checksum = 0;
   pthread_mutex_unlock(&mutex);
 }
@@ -110,6 +111,29 @@ int veil_stream_write(void *handle, const uint8_t *bytes, size_t length, char **
   pthread_mutex_unlock(&mutex);
   return 0;
 }
+#ifdef VEIL_TEST_NATIVE_PROGRESS
+int stream_test_native_progress_calls(void) {
+  pthread_mutex_lock(&mutex);
+  int result = native_progress_calls;
+  pthread_mutex_unlock(&mutex);
+  return result;
+}
+int veil_stream_write_progress(void *handle, const uint8_t *bytes, size_t length,
+                               void (*progress)(size_t), char **error) {
+  pthread_mutex_lock(&mutex);
+  native_progress_calls++;
+  pthread_mutex_unlock(&mutex);
+  size_t offset = 0;
+  while (offset < length) {
+    size_t n = length - offset > 2048 ? 2048 : length - offset;
+    int rc = veil_stream_write(handle, bytes + offset, n, error);
+    if (rc) return rc;
+    offset += n;
+    if (progress) progress(offset);
+  }
+  return 0;
+}
+#endif
 int veil_anon_stream_write(void *handle, const uint8_t *bytes, size_t length, char **error) {
   return veil_stream_write(handle, bytes, length, error);
 }

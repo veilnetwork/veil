@@ -1541,6 +1541,20 @@ int veil_blob_piece_open(const uint8_t *key,
  int veil_stream_write(VeilStreamFfi *stream, const uint8_t *data, size_t len, char **err_out) ;
 
 /**
+ * Write bytes, reporting the cumulative locally admitted prefix after each
+ * successful native write. This is not an acknowledgement by the peer.
+ * The optional callback runs synchronously on the calling thread, is never
+ * retained beyond this call, and must not re-enter the same stream.
+ */
+
+int veil_stream_write_progress(VeilStreamFfi *stream,
+                               const uint8_t *data,
+                               size_t len,
+                               void (*progress)(size_t),
+                               char **err_out)
+;
+
+/**
  * Read up to `cap` bytes from the stream into `buf`. Returns the
  * number of bytes read, 0 on EOF, or a negative error code.
  */

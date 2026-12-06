@@ -43,6 +43,34 @@ void main() {
           reason: '${progress.stdout}\n${progress.stderr}');
       expect(progress.stdout,
           contains('native progress, responsive UI, FIFO bytes and FIN'));
+
+      // The existing fixture above has no new symbol: it exercises fallback.
+      // A second ABI-matched fixture proves the single-call progress callback
+      // is live on the worker thread, including a blocked/failed write.
+      final nativeLibrary =
+          '${temp.path}/stream-progress.${Platform.isMacOS ? 'dylib' : 'so'}';
+      final nativeBuilt = await Process.run('clang', [
+        Platform.isMacOS ? '-dynamiclib' : '-shared',
+        '-fPIC',
+        '-pthread',
+        '-DVEIL_TEST_NATIVE_PROGRESS=1',
+        '-DXVEIL_TEST_ABI_HASH="${abi.veilAbiContractHash}"',
+        'test/fixtures/stream_write_blocking.c',
+        '-o',
+        nativeLibrary,
+      ]);
+      expect(nativeBuilt.exitCode, 0, reason: '${nativeBuilt.stderr}');
+      final nativeProgress = await Process.run(dart, [
+        '--packages=.dart_tool/package_config.json',
+        'test/fixtures/stream_write_progress_probe.dart',
+      ], environment: {
+        'VEIL_FFI_DYLIB': nativeLibrary,
+        'VEIL_TEST_NATIVE_PROGRESS': '1',
+      });
+      expect(nativeProgress.exitCode, 0,
+          reason: '${nativeProgress.stdout}\n${nativeProgress.stderr}');
+      expect(nativeProgress.stdout,
+          contains('native progress, responsive UI, FIFO bytes and FIN'));
     } finally {
       await temp.delete(recursive: true);
     }

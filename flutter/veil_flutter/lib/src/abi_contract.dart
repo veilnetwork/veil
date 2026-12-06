@@ -17,7 +17,7 @@
 /// Compare against `veil_abi_contract_hash()` from the loaded library
 /// BEFORE using it. See `native.dart`.
 const String veilAbiContractHash =
-    '523e581a8b43c96809c6c959d4fac76c758e79779baca0ca3308464cbe75ce7f';
+    '819b487704aaafa8af802a9846c3da4fca15a58b710b3cebdb02e589a57a6a27';
 
 // -- Constants lifted from the generated header --------------------------
 

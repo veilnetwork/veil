@@ -24,6 +24,11 @@ Future<void> main() async {
   final failAfter =
       native.lookupFunction<Void Function(Int32), void Function(int)>(
           'stream_test_fail_after');
+  final expectNative = Platform.environment['VEIL_TEST_NATIVE_PROGRESS'] == '1';
+  final nativeCalls = expectNative
+      ? native.lookupFunction<Int32 Function(), int Function()>(
+          'stream_test_native_progress_calls')
+      : null;
   final data = Uint8List.fromList(List.generate(25001, (n) => n % 251));
   final tail = Uint8List.fromList([253, 254, 255]);
   final expected = [...data, ...tail]
@@ -66,6 +71,9 @@ Future<void> main() async {
       if (total() != data.length + tail.length || checksum() != expected) {
         throw StateError('write bytes lost, duplicated or interleaved');
       }
+      if (nativeCalls != null && nativeCalls() != (anonymous ? 0 : 1)) {
+        throw StateError('native progress write did not use one FFI call');
+      }
       for (var i = 1; i < observed.length; i++) {
         if (observed[i] <= observed[i - 1])
           throw StateError('nonmonotonic progress');
@@ -98,6 +106,9 @@ Future<void> main() async {
       } on VeilException {
         if (total() != 4096 || observed.any((count) => count > 4096)) {
           throw StateError('failed suffix sent or reported as admitted');
+        }
+        if (nativeCalls != null && nativeCalls() != (anonymous ? 0 : 1)) {
+          throw StateError('failing native write used unexpected FFI calls');
         }
       }
     } finally {

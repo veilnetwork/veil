@@ -117,14 +117,40 @@ void _ffiStreamWriteOffIsolate(int streamAddr, Uint8List data,
   final errOut = calloc<Pointer<Utf8>>();
   try {
     if (data.isNotEmpty) dataPtr.asTypedList(data.length).setAll(0, data);
-    _writeNativeChunks(data.length, progress, (offset, length) {
-      final rc = ffi.veilStreamWrite(
-          stream, data.isEmpty ? nullptr : dataPtr + offset, length, errOut);
-      if (rc != ffi.veilOk) {
-        throw VeilException('stream write failed: ${_readErrAndFree(errOut)}',
-            code: rc);
+    final nativeProgress = ffi.veilStreamWriteProgress;
+    if (progress != null && nativeProgress != null) {
+      // This worker's isolate remains the synchronous FFI caller. Native
+      // reports every accepted prefix without spawning a callback thread or
+      // retaining the callable. Only the SendPort crosses to the UI isolate.
+      final callback = NativeCallable<ffi.VeilStreamProgressNative>.isolateLocal(
+        (int offset) => progress.send(offset),
+      );
+      try {
+        final rc = nativeProgress(
+          stream,
+          dataPtr,
+          data.length,
+          callback.nativeFunction,
+          errOut,
+        );
+        if (rc != ffi.veilOk) {
+          throw VeilException('stream write failed: ${_readErrAndFree(errOut)}',
+              code: rc);
+        }
+      } finally {
+        callback.close();
       }
-    });
+    } else {
+      // The old symbol still works with the original exact progress bounds.
+      _writeNativeChunks(data.length, progress, (offset, length) {
+        final rc = ffi.veilStreamWrite(
+            stream, data.isEmpty ? nullptr : dataPtr + offset, length, errOut);
+        if (rc != ffi.veilOk) {
+          throw VeilException('stream write failed: ${_readErrAndFree(errOut)}',
+              code: rc);
+        }
+      });
+    }
   } finally {
     if (dataPtr != nullptr) calloc.free(dataPtr);
     calloc.free(errOut);

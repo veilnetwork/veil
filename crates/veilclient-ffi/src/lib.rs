@@ -3451,7 +3451,69 @@ pub unsafe extern "C" fn veil_stream_write(
     len: size_t,
     err_out: *mut *mut c_char,
 ) -> c_int {
-    if let Err(rc) = unsafe { guard::ffi_prelude(err_out, "veil_stream_write") } {
+    unsafe { stream_write_impl(stream, data, len, None, err_out, "veil_stream_write") }
+}
+
+/// Write bytes, reporting the cumulative locally admitted prefix after each
+/// successful native write. This is not an acknowledgement by the peer.
+/// The optional callback runs synchronously on the calling thread, is never
+/// retained beyond this call, and must not re-enter the same stream.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn veil_stream_write_progress(
+    stream: *mut VeilStreamFfi,
+    data: *const u8,
+    len: size_t,
+    progress: Option<unsafe extern "C" fn(size_t)>,
+    err_out: *mut *mut c_char,
+) -> c_int {
+    unsafe {
+        stream_write_impl(
+            stream,
+            data,
+            len,
+            progress,
+            err_out,
+            "veil_stream_write_progress",
+        )
+    }
+}
+
+/// Keep the native write lock and runtime admission across a whole caller
+/// write, but still publish every successfully admitted prefix, including
+/// when a later part fails or the stream is closed.
+async fn write_stream_payload_with_progress<W, F>(
+    writer: &mut W,
+    payload: &[u8],
+    mut progress: F,
+) -> std::io::Result<()>
+where
+    W: tokio::io::AsyncWrite + Unpin,
+    F: FnMut(usize),
+{
+    let mut offset = 0;
+    while offset < payload.len() {
+        let n = writer.write(&payload[offset..]).await?;
+        if n == 0 {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::WriteZero,
+                "stream write made no progress",
+            ));
+        }
+        offset += n;
+        progress(offset);
+    }
+    Ok(())
+}
+
+unsafe fn stream_write_impl(
+    stream: *mut VeilStreamFfi,
+    data: *const u8,
+    len: size_t,
+    progress: Option<unsafe extern "C" fn(size_t)>,
+    err_out: *mut *mut c_char,
+    operation: &'static str,
+) -> c_int {
+    if let Err(rc) = unsafe { guard::ffi_prelude(err_out, operation) } {
         return rc;
     }
     null_check!(err_out,
@@ -3503,9 +3565,20 @@ pub unsafe extern "C" fn veil_stream_write(
                         "stream already closed",
                     ));
                 };
-                // write_all via AsyncWrite chunks at MAX_STREAM_CHUNK + is backpressure-
-                // aware (vs send_data's single unchunked frame); poll_flush is a no-op.
-                w.write_all(&payload).await
+                // The root future is polled by Runtime::block_on on this
+                // calling thread, not spawned onto a runtime worker. A
+                // synchronous callback therefore stays on the FFI caller's
+                // thread and cannot outlive this invocation.
+                if let Some(progress) = progress {
+                    write_stream_payload_with_progress(w, &payload, |offset| {
+                        // SAFETY: the FFI caller promises a live callback for
+                        // this synchronous call; no pointer is retained.
+                        unsafe { progress(offset) }
+                    })
+                    .await
+                } else {
+                    w.write_all(&payload).await
+                }
             }));
     match res {
         Ok(()) => VEIL_OK,
