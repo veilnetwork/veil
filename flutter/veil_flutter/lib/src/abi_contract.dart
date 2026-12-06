@@ -17,7 +17,7 @@
 /// Compare against `veil_abi_contract_hash()` from the loaded library
 /// BEFORE using it. See `native.dart`.
 const String veilAbiContractHash =
-    'b96a7097065eca367726dca21f5233d56936450b18e1794361f2fa525def0f70';
+    '82f9d26b3e0f926420371da697b11b5ad82fc9ca530014f985632eca389664bd';
 
 // -- Constants lifted from the generated header --------------------------
 
@@ -51,6 +51,8 @@ const int veilProvenanceLocalIpc = 1;
 const int veilProvenanceSessionPeer = 2;
 /// `VEIL_PROVENANCE_SIGNED`
 const int veilProvenanceSigned = 3;
+/// `VEIL_MAX_BLOB_PIECE_BYTES`
+const int veilMaxBlobPieceBytes = 33554432;
 /// `VEIL_BG_FOREGROUND`
 const int veilBgForeground = 0;
 /// `VEIL_BG_ACTIVE`

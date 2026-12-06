@@ -98,6 +98,147 @@ fn aead_roundtrip_at_the_plaintext_limit_accepts_the_ciphertext_tag() {
     }
 }
 
+#[test]
+fn blob_piece_aead_matches_address_bound_layout_and_rejects_wrong_index() {
+    use chacha20poly1305::aead::{Aead, KeyInit, Payload};
+    use chacha20poly1305::{XChaCha20Poly1305, XNonce};
+    let key = [7u8; 32];
+    let nonce = [12u8; 24];
+    let index = 0x0102_0304_0506_0708u64;
+    let bytes = b"blob fixture";
+    let aad = [8, 7, 6, 5, 4, 3, 2, 1, 0, 0, 0, 0];
+    let expected = XChaCha20Poly1305::new((&key).into())
+        .encrypt(
+            XNonce::from_slice(&nonce),
+            Payload {
+                msg: bytes,
+                aad: &aad,
+            },
+        )
+        .unwrap();
+    unsafe {
+        let mut sealed = ptr::null_mut();
+        let mut sealed_len = 0;
+        let mut error = ptr::null_mut();
+        assert_eq!(
+            veil_blob_piece_seal(
+                key.as_ptr(),
+                nonce.as_ptr(),
+                index,
+                bytes.as_ptr(),
+                bytes.len(),
+                &mut sealed,
+                &mut sealed_len,
+                &mut error
+            ),
+            VEIL_OK
+        );
+        assert_eq!(std::slice::from_raw_parts(sealed, sealed_len), expected);
+        for candidate in [index, index + 1] {
+            let mut output = ptr::null_mut();
+            let mut output_len = 0;
+            let rc = veil_blob_piece_open(
+                key.as_ptr(),
+                nonce.as_ptr(),
+                candidate,
+                sealed,
+                sealed_len,
+                &mut output,
+                &mut output_len,
+                &mut error,
+            );
+            if candidate == index {
+                assert_eq!(rc, VEIL_OK);
+                assert_eq!(std::slice::from_raw_parts(output, output_len), bytes);
+                veil_free_buf(output, output_len);
+            } else {
+                assert_eq!(rc, VEIL_ERR);
+                assert!(output.is_null());
+                assert_eq!(output_len, 0);
+                assert!(!error.is_null());
+                veil_free_string(error);
+            }
+        }
+        veil_free_buf(sealed, sealed_len);
+    }
+}
+
+#[test]
+fn blob_piece_aead_validates_lengths_and_supports_adaptive_maximum() {
+    let key = [7u8; 32];
+    let nonce = [12u8; 24];
+    let one = [0u8];
+    unsafe {
+        for (seal, length) in [
+            (true, VEIL_MAX_BLOB_PIECE_BYTES + 1),
+            (false, VEIL_MAX_BLOB_PIECE_BYTES + 17),
+            (false, 15),
+            (true, usize::MAX),
+        ] {
+            let mut output = ptr::dangling_mut::<u8>();
+            let mut output_len = 123;
+            let mut error = ptr::null_mut();
+            let call = if seal {
+                veil_blob_piece_seal
+            } else {
+                veil_blob_piece_open
+            };
+            assert_eq!(
+                call(
+                    key.as_ptr(),
+                    nonce.as_ptr(),
+                    0,
+                    one.as_ptr(),
+                    length,
+                    &mut output,
+                    &mut output_len,
+                    &mut error
+                ),
+                VEIL_ERR_INVALID_ARG
+            );
+            assert!(output.is_null());
+            assert_eq!(output_len, 0);
+            veil_free_string(error);
+        }
+        let bytes = vec![42u8; VEIL_MAX_BLOB_PIECE_BYTES];
+        let mut sealed = ptr::null_mut();
+        let mut sealed_len = 0;
+        let mut error = ptr::null_mut();
+        assert_eq!(
+            veil_blob_piece_seal(
+                key.as_ptr(),
+                nonce.as_ptr(),
+                3,
+                bytes.as_ptr(),
+                bytes.len(),
+                &mut sealed,
+                &mut sealed_len,
+                &mut error
+            ),
+            VEIL_OK
+        );
+        assert_eq!(sealed_len, bytes.len() + 16);
+        let mut clear = ptr::null_mut();
+        let mut clear_len = 0;
+        assert_eq!(
+            veil_blob_piece_open(
+                key.as_ptr(),
+                nonce.as_ptr(),
+                3,
+                sealed,
+                sealed_len,
+                &mut clear,
+                &mut clear_len,
+                &mut error
+            ),
+            VEIL_OK
+        );
+        assert_eq!(std::slice::from_raw_parts(clear, clear_len), bytes);
+        veil_free_buf(clear, clear_len);
+        veil_free_buf(sealed, sealed_len);
+    }
+}
+
 #[cfg(feature = "node-embedded")]
 #[test]
 fn media_datagrams_reject_oversized_input_before_dereference() {

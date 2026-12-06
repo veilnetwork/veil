@@ -3248,7 +3248,7 @@ pub unsafe extern "C" fn veil_seal(
         null_check!(err_out, "plaintext" => plaintext);
         unsafe { std::slice::from_raw_parts(plaintext, plaintext_len) }
     };
-    unsafe { aead_run(true, key, nonce, pt, out_buf, out_len, err_out) }
+    unsafe { aead_run(true, key, nonce, pt, &[], out_buf, out_len, err_out) }
 }
 
 /// Inverse of [`veil_seal`]: XChaCha20-Poly1305 open. Fails (VEIL_ERR) on a bad
@@ -3282,21 +3282,126 @@ pub unsafe extern "C" fn veil_unseal(
         return VEIL_ERR_INVALID_ARG;
     }
     let ct = unsafe { std::slice::from_raw_parts(ciphertext, ciphertext_len) };
-    unsafe { aead_run(false, key, nonce, ct, out_buf, out_len, err_out) }
+    unsafe { aead_run(false, key, nonce, ct, &[], out_buf, out_len, err_out) }
+}
+
+/// Maximum plaintext length accepted by the local encrypted blob-piece API.
+/// Unlike the IPC bound, this accommodates a complete adaptive file piece.
+pub const VEIL_MAX_BLOB_PIECE_BYTES: size_t = 32 * 1024 * 1024;
+
+/// Seal a stored file piece as XChaCha20-Poly1305 ciphertext + 16-byte tag.
+/// `key` is 32 bytes, `nonce` is 24 bytes. Associated data is exactly the
+/// little-endian 64-bit piece index followed by four zero bytes, matching the
+/// existing xVeil on-disk format. The nonce is generated and stored by the host.
+/// Free the result with `veil_free_buf`, using the returned length.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn veil_blob_piece_seal(
+    key: *const u8,
+    nonce: *const u8,
+    index: u64,
+    plaintext: *const u8,
+    plaintext_len: size_t,
+    out_buf: *mut *mut u8,
+    out_len: *mut size_t,
+    err_out: *mut *mut c_char,
+) -> c_int {
+    if let Err(rc) = unsafe { guard::ffi_prelude(err_out, "veil_blob_piece_seal") } {
+        return rc;
+    }
+    unsafe {
+        blob_piece_aead(
+            true,
+            key,
+            nonce,
+            index,
+            plaintext,
+            plaintext_len,
+            out_buf,
+            out_len,
+            err_out,
+        )
+    }
+}
+
+/// Authenticate and open a blob piece using the same index and nonce as seal.
+/// Returns VEIL_ERR on authentication failure, with no plaintext output.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn veil_blob_piece_open(
+    key: *const u8,
+    nonce: *const u8,
+    index: u64,
+    ciphertext: *const u8,
+    ciphertext_len: size_t,
+    out_buf: *mut *mut u8,
+    out_len: *mut size_t,
+    err_out: *mut *mut c_char,
+) -> c_int {
+    if let Err(rc) = unsafe { guard::ffi_prelude(err_out, "veil_blob_piece_open") } {
+        return rc;
+    }
+    unsafe {
+        blob_piece_aead(
+            false,
+            key,
+            nonce,
+            index,
+            ciphertext,
+            ciphertext_len,
+            out_buf,
+            out_len,
+            err_out,
+        )
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+unsafe fn blob_piece_aead(
+    seal: bool,
+    key: *const u8,
+    nonce: *const u8,
+    index: u64,
+    input: *const u8,
+    input_len: size_t,
+    out_buf: *mut *mut u8,
+    out_len: *mut size_t,
+    err_out: *mut *mut c_char,
+) -> c_int {
+    null_check!(err_out, "out_buf" => out_buf, "out_len" => out_len);
+    unsafe {
+        *out_buf = ptr::null_mut();
+        *out_len = 0;
+    }
+    null_check!(err_out, "key" => key, "nonce" => nonce);
+    let limit = VEIL_MAX_BLOB_PIECE_BYTES + if seal { 0 } else { 16 };
+    if input_len > limit || (!seal && input_len < 16) {
+        unsafe { write_err(err_out, "blob piece input has invalid length") };
+        return VEIL_ERR_INVALID_ARG;
+    }
+    let bytes = if input_len == 0 {
+        &[]
+    } else {
+        null_check!(err_out, "input" => input);
+        unsafe { std::slice::from_raw_parts(input, input_len) }
+    };
+    let mut address = [0u8; 12];
+    address[..8].copy_from_slice(&index.to_le_bytes());
+    unsafe { aead_run(seal, key, nonce, bytes, &address, out_buf, out_len, err_out) }
 }
 
 /// Shared XChaCha20-Poly1305 core for [`veil_seal`]/[`veil_unseal`]. `seal=true`
 /// encrypts, `false` decrypts. Returns the result in a heap buffer.
+#[allow(clippy::too_many_arguments)]
 unsafe fn aead_run(
     seal: bool,
     key: *const u8,
     nonce: *const u8,
     input: &[u8],
+    aad: &[u8],
     out_buf: *mut *mut u8,
     out_len: *mut size_t,
     err_out: *mut *mut c_char,
 ) -> c_int {
-    use chacha20poly1305::aead::{Aead, KeyInit};
+    use chacha20poly1305::aead::{Aead, KeyInit, Payload};
     use chacha20poly1305::{XChaCha20Poly1305, XNonce};
     let mut key_arr = Zeroizing::new([0u8; 32]);
     let mut nonce_arr = Zeroizing::new([0u8; 24]);
@@ -3307,9 +3412,9 @@ unsafe fn aead_run(
     let cipher = XChaCha20Poly1305::new((&*key_arr).into());
     let xn = XNonce::from_slice(&*nonce_arr);
     let res = if seal {
-        cipher.encrypt(xn, input)
+        cipher.encrypt(xn, Payload { msg: input, aad })
     } else {
-        cipher.decrypt(xn, input)
+        cipher.decrypt(xn, Payload { msg: input, aad })
     };
     match res {
         Ok(out) => {

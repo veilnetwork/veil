@@ -170,6 +170,12 @@
 #define VEIL_PROVENANCE_SIGNED 3
 
 /**
+ * Maximum plaintext length accepted by the local encrypted blob-piece API.
+ * Unlike the IPC bound, this accommodates a complete adaptive file piece.
+ */
+#define VEIL_MAX_BLOB_PIECE_BYTES ((32 * 1024) * 1024)
+
+/**
  * Background-mode tier values [`veil_set_background_mode`].
  * Mirrors `MobileBackgroundMode` on the wire (0/1/2 byte).
  */
@@ -1494,6 +1500,39 @@ int veil_unseal(const uint8_t *key,
                 uint8_t **out_buf,
                 size_t *out_len,
                 char **err_out)
+;
+
+/**
+ * Seal a stored file piece as XChaCha20-Poly1305 ciphertext + 16-byte tag.
+ * `key` is 32 bytes, `nonce` is 24 bytes. Associated data is exactly the
+ * little-endian 64-bit piece index followed by four zero bytes, matching the
+ * existing xVeil on-disk format. The nonce is generated and stored by the host.
+ * Free the result with `veil_free_buf`, using the returned length.
+ */
+
+int veil_blob_piece_seal(const uint8_t *key,
+                         const uint8_t *nonce,
+                         uint64_t index,
+                         const uint8_t *plaintext,
+                         size_t plaintext_len,
+                         uint8_t **out_buf,
+                         size_t *out_len,
+                         char **err_out)
+;
+
+/**
+ * Authenticate and open a blob piece using the same index and nonce as seal.
+ * Returns VEIL_ERR on authentication failure, with no plaintext output.
+ */
+
+int veil_blob_piece_open(const uint8_t *key,
+                         const uint8_t *nonce,
+                         uint64_t index,
+                         const uint8_t *ciphertext,
+                         size_t ciphertext_len,
+                         uint8_t **out_buf,
+                         size_t *out_len,
+                         char **err_out)
 ;
 
 /**
