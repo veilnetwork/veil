@@ -4,17 +4,21 @@
 use super::reliable_streams::Replies;
 use crate::reliable_frames::ReliableFrameHandle;
 use std::collections::HashMap;
+use std::time::{Duration, Instant};
 
 const MAX_CHANNELS: usize = 2 * veil_transport::QuicParallelHandle::CONNECTIONS_PER_DIRECTION;
 
 struct Channel {
     handle: ReliableFrameHandle,
     replies: Replies,
+    trace_slot: u64,
 }
 
 #[derive(Default)]
 pub(super) struct AuxiliaryAppStreams {
     channels: HashMap<[u8; 32], Channel>,
+    next_trace_slot: u64,
+    last_trace: Option<Instant>,
 }
 
 impl AuxiliaryAppStreams {
@@ -36,11 +40,50 @@ impl AuxiliaryAppStreams {
         if !self.channels.contains_key(&id) && self.channels.len() >= MAX_CHANNELS {
             return Err("auxiliary App channel capacity exceeded");
         }
-        self.channels.entry(id).or_insert_with(|| Channel {
-            handle,
-            replies: Replies::new(),
+        self.channels.entry(id).or_insert_with(|| {
+            let trace_slot = self.next_trace_slot;
+            self.next_trace_slot = self.next_trace_slot.wrapping_add(1);
+            Channel {
+                handle,
+                replies: Replies::new(),
+                trace_slot,
+            }
         });
         Ok(id)
+    }
+
+    /// Inspect the actual pinned App carriers, which are not necessarily the
+    /// generic duplex child sampled by the runner's reliable_state trace.
+    /// No handle is retained and no payload/stream ID leaves the channel.
+    pub(super) fn trace_progress(
+        &mut self,
+        now: Instant,
+    ) -> impl Iterator<
+        Item = (
+            u64,
+            usize,
+            usize,
+            veil_transport::reliable_records::RecordProgress,
+        ),
+    > + '_ {
+        let emit = !self.channels.is_empty()
+            && self
+                .last_trace
+                .is_none_or(|last| now.saturating_duration_since(last) >= Duration::from_secs(1));
+        if emit {
+            self.last_trace = Some(now);
+        }
+        self.channels
+            .values()
+            .filter(move |channel| emit && channel.handle.parent_active())
+            .map(|channel| {
+                (
+                    channel.trace_slot,
+                    channel.handle.buffered_bytes(),
+                    channel.handle.free_queue_slots(),
+                    channel.handle.record_progress(),
+                )
+            })
     }
 
     pub(super) fn handle(&self, id: [u8; 32]) -> Option<ReliableFrameHandle> {
@@ -159,6 +202,63 @@ mod tests {
         h.stream_id = 51;
         h.body_len = body.len() as u32;
         encode_frame(&h, &body)
+    }
+
+    #[tokio::test]
+    async fn trace_samples_actual_carrier_and_throttles_without_retaining_it() {
+        let pa = ParallelParent::new([1; 32], [2; 32], [3; 32]);
+        let pb = ParallelParent::new([1; 32], [3; 32], [2; 32]);
+        let (hello, pending) = pa.begin_reliable([4; 32]).unwrap();
+        let (ack, keys) = pb.accept_reliable(&hello, [4; 32]).unwrap();
+        let (left, right) = tokio::io::duplex(16384);
+        let a = ReliableFrameChannel::new(
+            pending
+                .finish(&ack)
+                .unwrap()
+                .into_reliable(Box::new(left))
+                .unwrap(),
+        );
+        let b = ReliableFrameChannel::new(keys.into_reliable(Box::new(right)).unwrap());
+        let mut streams = AuxiliaryAppStreams::default();
+        let id = streams.attach(a.handle()).unwrap();
+        assert_eq!(streams.attach(a.handle()).unwrap(), id);
+        let now = Instant::now();
+        let first: Vec<_> = streams.trace_progress(now).collect();
+        assert_eq!(first.len(), 1);
+        assert_eq!(first[0].3.completed_wire_bytes, 0);
+        assert_eq!(
+            streams
+                .trace_progress(now + Duration::from_millis(999))
+                .count(),
+            0
+        );
+        let plain = frame(AppMsg::AppData);
+        a.handle()
+            .try_send(
+                (
+                    veil_proto::priority::INTERACTIVE,
+                    veil_bufpool::pooled_shared_from_vec(plain),
+                )
+                    .into(),
+            )
+            .ok()
+            .unwrap()
+            .wait()
+            .await
+            .unwrap();
+        let next: Vec<_> = streams
+            .trace_progress(now + Duration::from_secs(1))
+            .collect();
+        assert_eq!(next.len(), 1);
+        assert_eq!(next[0].0, first[0].0);
+        assert_eq!(next[0].3.completed_records, 1);
+        assert!(next[0].3.completed_wire_bytes > 1024);
+        drop(b);
+        streams.close(id);
+        assert_eq!(
+            streams.trace_progress(now + Duration::from_secs(2)).count(),
+            0
+        );
     }
 
     #[tokio::test]

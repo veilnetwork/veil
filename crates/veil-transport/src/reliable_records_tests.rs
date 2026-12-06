@@ -46,8 +46,39 @@ async fn stalled_consumer_backpressures_then_delivers_exact_large_history() {
     sending.await.unwrap();
     assert_eq!(tx.progress().completed_records, 64);
     assert_eq!(rx.progress().received_records, 64);
+    assert_eq!(tx.progress().completed_wire_bytes, 64 * (4096 + 2));
+    assert_eq!(rx.progress().received_wire_bytes, 64 * (4096 + 2));
     until(|| tx.progress().outgoing_buffered_bytes == 0).await;
     assert_eq!(rx.progress().incoming_buffered_bytes, 0);
+}
+
+#[tokio::test]
+async fn trace_counts_completed_writes_not_partial_records() {
+    struct ResetTrace;
+    impl Drop for ResetTrace {
+        fn drop(&mut self) {
+            set_trace_timing(false);
+        }
+    }
+    set_trace_timing(true);
+    let _reset = ResetTrace;
+    let (stream, mut peer) = tokio::io::duplex(1);
+    let plane = ReliableRecordPlane::new(Box::new(stream));
+    let tx = plane.handle();
+    let sending = tokio::spawn({
+        let tx = tx.clone();
+        async move { tx.send(b"record").await }
+    });
+    assert_eq!(peer.read_u8().await.unwrap(), 0);
+    assert_eq!(tx.progress().completed_wire_bytes, 0);
+    assert_eq!(tx.progress().timed_writes, 0);
+    let mut tail = [0; 7];
+    peer.read_exact(&mut tail).await.unwrap();
+    sending.await.unwrap().unwrap();
+    let progress = tx.progress();
+    assert_eq!(progress.completed_wire_bytes, 8);
+    assert_eq!(progress.timed_writes, 1);
+    assert_eq!(progress.completed_records, 1);
 }
 
 #[tokio::test(start_paused = true)]

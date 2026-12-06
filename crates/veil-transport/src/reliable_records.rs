@@ -11,7 +11,7 @@
 use std::io;
 use std::sync::{
     Arc, OnceLock,
-    atomic::{AtomicU64, Ordering},
+    atomic::{AtomicBool, AtomicU64, Ordering},
 };
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::sync::{Mutex, OwnedSemaphorePermit, Semaphore, mpsc, oneshot};
@@ -23,6 +23,14 @@ pub const RECORD_BUFFER_BYTES: usize = 64 * 1024;
 pub const MAX_RECORD_BYTES: usize = RECORD_BUFFER_BYTES - 2;
 const QUEUE_DEPTH: usize = 128;
 const MIN_RECORD_CHARGE: usize = 64;
+
+// Timing is opt-in with the existing native runtime trace. Byte/count
+// snapshots remain cheap and available without a clock call per record.
+static TRACE_TIMING: AtomicBool = AtomicBool::new(false);
+
+pub fn set_trace_timing(on: bool) {
+    TRACE_TIMING.store(on, Ordering::Relaxed);
+}
 
 fn charge(bytes: usize) -> u32 {
     (bytes + 2).max(MIN_RECORD_CHARGE) as u32
@@ -50,6 +58,10 @@ struct Inner {
     rx_bytes: Arc<Semaphore>,
     completed: AtomicU64,
     received: AtomicU64,
+    completed_wire_bytes: AtomicU64,
+    received_wire_bytes: AtomicU64,
+    timed_writes: AtomicU64,
+    write_time_us: AtomicU64,
 }
 
 impl Inner {
@@ -80,6 +92,12 @@ pub struct RecordProgress {
     pub incoming_buffered_bytes: usize,
     pub completed_records: u64,
     pub received_records: u64,
+    /// Completed local records including their two-byte framing prefix.
+    pub completed_wire_bytes: u64,
+    pub received_wire_bytes: u64,
+    /// Subset of completed writes observed while timing was enabled.
+    pub timed_writes: u64,
+    pub write_time_us: u64,
 }
 
 /// Clones cannot prolong authorization or I/O after the owning plane retires.
@@ -173,6 +191,10 @@ impl ReliableRecordHandle {
             incoming_buffered_bytes: RECORD_BUFFER_BYTES - self.0.rx_bytes.available_permits(),
             completed_records: self.0.completed.load(Ordering::Relaxed),
             received_records: self.0.received.load(Ordering::Relaxed),
+            completed_wire_bytes: self.0.completed_wire_bytes.load(Ordering::Relaxed),
+            received_wire_bytes: self.0.received_wire_bytes.load(Ordering::Relaxed),
+            timed_writes: self.0.timed_writes.load(Ordering::Relaxed),
+            write_time_us: self.0.write_time_us.load(Ordering::Relaxed),
         }
     }
 }
@@ -198,6 +220,10 @@ impl ReliableRecordPlane {
             rx_bytes: Arc::new(Semaphore::new(RECORD_BUFFER_BYTES)),
             completed: AtomicU64::new(0),
             received: AtomicU64::new(0),
+            completed_wire_bytes: AtomicU64::new(0),
+            received_wire_bytes: AtomicU64::new(0),
+            timed_writes: AtomicU64::new(0),
+            write_time_us: AtomicU64::new(0),
         }));
         let (read, write) = tokio::io::split(stream);
         let tasks = [
@@ -262,6 +288,10 @@ async fn read_records<R: tokio::io::AsyncRead + Unpin>(
                 payload,
                 _bytes: credit,
             });
+            handle
+                .0
+                .received_wire_bytes
+                .fetch_add((len + 2) as u64, Ordering::Relaxed);
             handle.0.received.fetch_add(1, Ordering::Relaxed);
         }
     };
@@ -284,8 +314,22 @@ async fn write_records<W: tokio::io::AsyncWrite + Unpin>(
     let _exit = FailOnExit(handle.clone());
     let writing = async {
         while let Some(record) = outgoing.recv().await {
+            let started = TRACE_TIMING
+                .load(Ordering::Relaxed)
+                .then(std::time::Instant::now);
             writer.write_all(&record.wire).await?;
             writer.flush().await?;
+            if let Some(started) = started {
+                handle.0.write_time_us.fetch_add(
+                    started.elapsed().as_micros().min(u128::from(u64::MAX)) as u64,
+                    Ordering::Relaxed,
+                );
+                handle.0.timed_writes.fetch_add(1, Ordering::Relaxed);
+            }
+            handle
+                .0
+                .completed_wire_bytes
+                .fetch_add(record.wire.len() as u64, Ordering::Relaxed);
             handle.0.completed.fetch_add(1, Ordering::Relaxed);
             let _ = record.result.send(Ok(()));
         }

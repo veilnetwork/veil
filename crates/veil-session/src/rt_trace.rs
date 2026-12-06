@@ -32,7 +32,9 @@ static RT_TRACE: OnceLock<AtomicBool> = OnceLock::new();
 
 fn cell() -> &'static AtomicBool {
     RT_TRACE.get_or_init(|| {
-        AtomicBool::new(std::env::var("VEIL_RT_TRACE").is_ok_and(|v| v.trim() == "1"))
+        let on = std::env::var("VEIL_RT_TRACE").is_ok_and(|v| v.trim() == "1");
+        veil_transport::reliable_records::set_trace_timing(on);
+        AtomicBool::new(on)
     })
 }
 
@@ -48,6 +50,7 @@ pub fn set_rt_trace(on: bool) {
     veil_transport::set_udp_wire_trace(on);
     veil_transport::tcp_trace::set_enabled(on);
     veil_transport::set_quic_accept_trace(on);
+    veil_transport::reliable_records::set_trace_timing(on);
 }
 
 /// Wall time of a synchronous runner stage, excluding its asynchronous input
