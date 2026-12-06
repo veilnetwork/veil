@@ -2,6 +2,26 @@
 
 ## Unreleased
 
+## v0.11.62 — 2026-12-06
+
+### Fixed
+
+- Keep reliable stream and rendezvous registration work moving when a relay,
+  lookup or previous stream route stalls. Retry independent routes instead of
+  blocking unrelated delivery on the same failed attempt.
+- Recover private media circuits after failed route discovery and superseded
+  connection attempts. Keep the first available authenticated path usable.
+- Maintain recipient registrations and learned routes on mobile connections
+  while reducing redundant discovery, keepalives and route gossip during idle
+  operation.
+- Bound bootstrap registration waits, expose actual Android node retention
+  state, and refresh stale mailbox and peer records when connections change.
+
+### Security
+
+- Update the Dalek and pin-project-lite dependencies and synchronize the fuzz
+  lockfile with the workspace.
+
 ## v0.11.61 — 2026-11-26
 
 ### P-Net
