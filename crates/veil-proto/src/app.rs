@@ -16,6 +16,33 @@
 
 use super::ProtoError;
 
+/// Allocate an App stream number from the opener's half of the peer pair's
+/// namespace. Both ends can open streams, and receipts/data identify streams
+/// by the peer and this number (not by who opened them). Keep the existing
+/// global sequence shared across local IPC and proxy surfaces; only map its
+/// high bit according to the verified device pair. Zero remains reserved for
+/// non-stream App frames. Existing peers can still read every generated u32.
+pub fn next_app_stream_id(
+    counter: &std::sync::atomic::AtomicU32,
+    local: &[u8; 32],
+    remote: &[u8; 32],
+) -> u32 {
+    use std::sync::atomic::Ordering;
+    let half = if local > remote { 0x8000_0000 } else { 0 };
+    loop {
+        let id = (counter.fetch_add(1, Ordering::Relaxed) & 0x7fff_ffff) | half;
+        if id != 0 {
+            return id;
+        }
+    }
+}
+
+/// Avoid the low sequential numbers issued by older peers during upgrades.
+/// This is a compatibility starting point, not an authentication secret.
+pub fn initial_app_stream_sequence(local: &[u8; 32]) -> u32 {
+    0x4000_0000 | (u32::from_be_bytes([local[0], local[1], local[2], local[3]]) & 0x3fff_ffff)
+}
+
 // ── AppOpenPayload ────────────────────────────────────────────────────────────
 
 /// Open a stream to a remote application endpoint.
@@ -540,6 +567,26 @@ impl AppRtDataPayload {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn stream_sequences_are_disjoint_between_two_updated_peers() {
+        use std::sync::atomic::AtomicU32;
+        let a = [1; 32];
+        let b = [2; 32];
+        for sequence in [0, 1, 40, 0x7fff_ffff, u32::MAX] {
+            let forward = super::next_app_stream_id(&AtomicU32::new(sequence), &a, &b);
+            let reverse = super::next_app_stream_id(&AtomicU32::new(sequence), &b, &a);
+            assert_ne!(forward, 0);
+            assert_ne!(reverse, 0);
+            assert_eq!(forward >> 31, 0);
+            assert_eq!(reverse >> 31, 1);
+        }
+        assert!(super::initial_app_stream_sequence(&a) >= 1 << 30);
+        assert!(super::initial_app_stream_sequence(&a) < 1 << 31);
+        assert_ne!(
+            super::initial_app_stream_sequence(&a),
+            super::initial_app_stream_sequence(&b)
+        );
+    }
     use super::*;
 
     fn sample_app_id() -> [u8; 32] {

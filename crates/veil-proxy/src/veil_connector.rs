@@ -200,7 +200,11 @@ impl ProxyConnector for VeilConnector {
                     veil_proto::budget::MAX_PROXY_BRIDGES,
                 ))
             })?;
-        let stream_id = self.stream_counter.fetch_add(1, Ordering::Relaxed);
+        let stream_id = veil_proto::app::next_app_stream_id(
+            &self.stream_counter,
+            &self.local_node_id,
+            &exit_node_id,
+        );
 
         // Register receipt waiter before sending APP_OPEN to avoid a race.
         let (receipt_tx, receipt_rx) = oneshot::channel::<u8>();

@@ -1427,7 +1427,9 @@ impl NodeRuntime {
             health_tick: Arc::new(AtomicU64::new(0)),
             session_tx_registry: shared_session_tx_registry,
             session_outbox,
-            wire_stream_counter: Arc::new(AtomicU32::new(1)),
+            wire_stream_counter: Arc::new(AtomicU32::new(
+                veil_proto::app::initial_app_stream_sequence(local_identity.node_id.as_bytes()),
+            )),
             // bundle identity-domain fields into one Arc.
             identity: Arc::new(identity_state::IdentityState::new(
                 Arc::clone(&local_identity),

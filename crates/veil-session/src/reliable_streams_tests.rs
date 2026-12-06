@@ -142,6 +142,38 @@ fn incoming_open_pins_reply_data_and_close_to_the_same_child() {
         child
     );
 }
+
+#[test]
+fn request_in_either_direction_keeps_its_own_stream_carrier() {
+    use std::sync::atomic::AtomicU32;
+    let local = [1; 32];
+    let remote = [2; 32];
+    let first = veil_proto::app::next_app_stream_id(&AtomicU32::new(1), &remote, &local);
+    let second = veil_proto::app::next_app_stream_id(&AtomicU32::new(1), &local, &remote);
+    let mut state = state();
+    let child = Route::Child([7; 32]);
+    state
+        .incoming(&frame(AppMsg::AppOpen, first, 1), child)
+        .unwrap();
+    let reverse = frame(AppMsg::AppOpen, second, 2);
+    assert_eq!(state.route(&reverse, Some([7; 32])), child);
+    state.admitted(&reverse, child);
+    for (id, app) in [(first, 1), (second, 2)] {
+        assert_eq!(
+            state.route(&frame(AppMsg::AppData, id, app), Some([8; 32])),
+            child
+        );
+    }
+    // Completing one direction retains its old carrier pin and must not
+    // invalidate the independently allocated reverse stream.
+    let close = frame(AppMsg::AppClose, first, 1);
+    state.incoming(&close, child).unwrap();
+    state.dispatched(&veil_proto::codec::decode_header(&close).unwrap());
+    assert_eq!(
+        state.route(&frame(AppMsg::AppData, second, 2), Some([8; 32])),
+        child
+    );
+}
 #[test]
 fn failure_or_rekey_never_replays_an_established_stream_on_another_carrier() {
     let mut state = state();

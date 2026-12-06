@@ -114,10 +114,12 @@ pub(crate) async fn handle_stream_open(
                     let stream_table = stream_table.clone();
                     let bridge = bridge.clone();
                     let reply_tx = reply_tx.clone();
+                    let local_node_id = *src_node_id;
                     tokio::spawn(async move {
                         let _permit = permit;
                         let msg = match open_remote_stream(
                             &p,
+                            &local_node_id,
                             delivery_tx,
                             &stream_table,
                             Arc::clone(&broadcaster),
@@ -175,6 +177,7 @@ pub(crate) async fn handle_stream_open(
                         wh,
                         req_id,
                         &p,
+                        src_node_id,
                         client_state,
                         stream_table,
                         broadcaster,
@@ -239,13 +242,23 @@ async fn handle_stream_open_remote(
     wh: &mut IpcWriteHalf,
     req_id: u32,
     p: &StreamOpenPayload,
+    local_node_id: &[u8; 32],
     client_state: &mut IpcClientState,
     stream_table: &IpcStreamTable,
     broadcaster: Arc<dyn FrameBroadcaster>,
     bridge: &IpcStreamBridge,
 ) -> std::io::Result<()> {
     let delivery_tx = client_state.delivery_tx_clone();
-    match open_remote_stream(p, delivery_tx, stream_table, broadcaster, bridge).await {
+    match open_remote_stream(
+        p,
+        local_node_id,
+        delivery_tx,
+        stream_table,
+        broadcaster,
+        bridge,
+    )
+    .await
+    {
         Ok(ipc_stream_id) => {
             client_state.record_stream_opened();
             client_state.claim_stream_opener(ipc_stream_id);
@@ -293,20 +306,20 @@ fn stream_session_peer(broadcaster: &dyn FrameBroadcaster, dst: [u8; 32]) -> [u8
 /// `stream_open_err` code is returned.
 async fn open_remote_stream(
     p: &StreamOpenPayload,
+    local_node_id: &[u8; 32],
     delivery_tx: crate::server::DeliveryQueueTx,
     stream_table: &IpcStreamTable,
     broadcaster: Arc<dyn FrameBroadcaster>,
     bridge: &IpcStreamBridge,
 ) -> Result<u32, u16> {
-    use std::sync::atomic::Ordering;
-
     // Bind identity-addressed streams to ONE verified live device before
     // registering receipts or data. Fan-out would mix independent endpoints.
     let dst = stream_session_peer(broadcaster.as_ref(), p.dst_node_id);
     // Take an id that is FREE for this destination.
     //
-    // The counter is a `u32` shared by every surface that opens wire streams
-    // on this node, and after four billion opens it wraps. The key includes
+    // The counter is shared by every local stream surface, and the wire
+    // number belongs to the opener's half of this verified device pair.
+    // The sequence wraps after two billion opens; the key includes
     // the node id, so a wrap can only collide with a stream to the SAME peer —
     // but `insert` replaces, so that collision silently stole a live stream's
     // receipt waiter and inbound route, and the two owners need not be the
@@ -314,7 +327,8 @@ async fn open_remote_stream(
     // is only ever more than one after a wrap.
     let mut allocated = None;
     for _ in 0..WIRE_ID_PROBES {
-        let candidate = bridge.wire_stream_counter.fetch_add(1, Ordering::Relaxed);
+        let candidate =
+            veil_proto::app::next_app_stream_id(&bridge.wire_stream_counter, local_node_id, &dst);
         let receipt_taken = bridge
             .pending_receipts
             .lock()
@@ -870,6 +884,7 @@ mod tests {
         let (tx, mut rx) = mpsc::channel::<veil_bufpool::PooledShared>(8);
         let ipc_id = open_remote_stream(
             &p,
+            &[1; 32],
             tx.into(),
             &table,
             source.clone() as Arc<dyn FrameBroadcaster>,
