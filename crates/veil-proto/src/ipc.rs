@@ -1919,6 +1919,9 @@ impl AppIpcSendPayload {
         if self.is_reply {
             flags |= IPC_SEND_FLAG_IS_REPLY;
         }
+        if self.my_other_devices {
+            flags |= IPC_SEND_FLAG_MY_OTHER_DEVICES;
+        }
         buf.extend_from_slice(&flags.to_be_bytes());
         buf.extend_from_slice(&(data_slice.len() as u32).to_be_bytes());
         buf.extend_from_slice(data_slice);
@@ -2388,7 +2391,8 @@ impl StreamWindowPayload {
 pub mod ipc_send_err {
     /// Client is sending too fast — try again later.
     pub const RATE_LIMITED: u16 = 1;
-    /// No active OVL1 session to the destination node — message not delivered.
+    /// No route to the destination node, or its addressed local endpoint is
+    /// unavailable. The message was not admitted.
     pub const NO_ROUTE: u16 = 2;
     /// E2E encryption key for the destination is not yet available.
     /// The node has a route but could not obtain the recipient's ML-KEM public
@@ -2432,10 +2436,10 @@ pub mod ipc_send_err {
     /// mailbox was undiscoverable. Every unique `(relay, cookie)` also stayed
     /// in memory and was cloned in full on every tick (report17 V17-M6).
     pub const RENDEZVOUS_SLOTS_FULL: u16 = 11;
-    /// The daemon's bounded local send queue/body budget is full. No route
-    /// lookup or network send was attempted. Reliable callers may retry with
-    /// backoff; a loss-tolerant batch is rejected as a whole, without per-cell
-    /// receipts or a promise of network delivery.
+    /// The daemon's bounded send queue/body budget or the destination local
+    /// inbox is full. Reliable callers may retry with backoff; a loss-tolerant
+    /// batch is rejected as a whole, without per-cell receipts or a promise
+    /// of network delivery.
     pub const SERVER_BUSY: u16 = 12;
     /// A journaled local owner has not committed the sending-key reservation,
     /// or that owner closed. Never substitute an unratcheted publication.
@@ -6413,7 +6417,9 @@ pub mod event_kind {
     /// hop — so a failure detected afterwards (no route, terminal NACK) surfaces
     /// here rather than as a return value. Best-effort / informational: there is
     /// no end-to-end ACK, so absence of this event is NOT proof of delivery.
-    /// Payload: `[u8; 32] content_id` of the failed message.
+    /// Legacy event payload: `[u8; 32] content_id`. The local SDK also
+    /// forwards IPC AppSendFailed bodies here; an exact two-byte payload
+    /// is a big-endian `ipc_send_err` code without message correlation.
     pub const ANON_SEND_FAILED: u8 = 4;
     /// A mailbox relay signalled over our live direct session that it just
     /// STORED a deposit for us (in-network wake, no third-party push). The
@@ -7971,6 +7977,37 @@ mod tests {
         let buf = p.encode();
         let d = AppIpcSendPayload::decode(&buf).unwrap();
         assert_eq!(d, p);
+    }
+
+    #[test]
+    fn ipc_send_other_devices_flag_roundtrips_without_changing_other_fields() {
+        let mut p = AppIpcSendPayload {
+            src_app_id: [1; 32],
+            dst_node_id: [2; 32],
+            app_id: [3; 32],
+            endpoint_id: 16,
+            require_ack: true,
+            anonymous: false,
+            anonymous_authenticated: false,
+            my_other_devices: false,
+            expect_reply: false,
+            is_reply: false,
+            reply_id: 0,
+            reply_endpoint_id: 0,
+            data: veil_bufpool::pooled_shared_from_vec(b"sibling update".to_vec()),
+        };
+        let legacy = p.encode();
+        p.my_other_devices = true;
+        let mut encoded = p.encode();
+        assert_eq!(AppIpcSendPayload::decode(&encoded).unwrap(), p);
+        let flags = u32::from_be_bytes(encoded[AppIpcSendPayload::FLAGS_RANGE].try_into().unwrap());
+        assert_eq!(
+            flags,
+            IPC_SEND_FLAG_REQUIRE_ACK | IPC_SEND_FLAG_MY_OTHER_DEVICES
+        );
+        encoded[AppIpcSendPayload::FLAGS_RANGE]
+            .copy_from_slice(&IPC_SEND_FLAG_REQUIRE_ACK.to_be_bytes());
+        assert_eq!(encoded, legacy);
     }
 
     #[test]

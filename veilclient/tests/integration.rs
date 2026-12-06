@@ -1265,6 +1265,50 @@ async fn start_server_with_bus(
 }
 
 #[tokio::test]
+async fn ordinary_send_refusal_reaches_sdk_events_and_next_send_recovers() {
+    let sock = temp_socket();
+    let (shutdown, server) = start_server(sock.clone()).await;
+    let sender = veilclient::VeilClient::connect(&sock).await.unwrap();
+    let source = sender.bind_named("rejection", "source", 1).await.unwrap();
+    let mut events = sender.events().await;
+    let target = app_id(&node_id(), "rejection", "target");
+
+    // The SDK's fire-and-forget send returns on local IPC admission, not
+    // on delivery. A missing local recipient must surface as a later event.
+    source
+        .send(node_id(), target, 2, b"before registration")
+        .await
+        .unwrap();
+    let event = tokio::time::timeout(Duration::from_secs(2), events.recv())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(event.kind, event_kind::ANON_SEND_FAILED);
+    assert_eq!(
+        event.payload,
+        veil_proto::ipc::ipc_send_err::NO_ROUTE.to_be_bytes()
+    );
+
+    let receiver = veilclient::VeilClient::connect(&sock).await.unwrap();
+    let mut inbox = receiver.bind_named("rejection", "target", 2).await.unwrap();
+    source
+        .send(node_id(), target, 2, b"after registration")
+        .await
+        .unwrap();
+    let message = tokio::time::timeout(Duration::from_secs(2), inbox.recv())
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+    assert_eq!(message.data, b"after registration");
+
+    source.close().await;
+    inbox.close().await;
+    let _ = shutdown.send(true);
+    server.await.unwrap();
+}
+
+#[tokio::test]
 async fn event_bus_publishes_to_connected_client() {
     let sock = temp_socket();
     let bus = Arc::new(EventBus::new());

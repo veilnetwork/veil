@@ -104,6 +104,11 @@ enum VeilEventKind {
   /// precisely when the daemon is done draining rather than padding to
   /// a hardcoded timeout.  See [VeilEvent.drainedCount] helper.
   mailboxDrained(ffi.veilEventMailboxDrained),
+
+  /// Asynchronous send refusal. A two-byte payload is the IPC error code;
+  /// other payload layouts must not be interpreted as a code.
+  sendFailed(4),
+
   /// A mailbox relay signalled over our live session that it just stored a
   /// deposit for us (in-network wake — no third-party push). Empty payload;
   /// the client should drain its mailbox promptly. Best-effort hint: a missed
@@ -151,6 +156,14 @@ class VeilEvent {
     if (kind != VeilEventKind.sessionsChanged || payload.length < 2) {
       return null;
     }
+    return (payload[0] << 8) | payload[1];
+  }
+
+  /// Error from an uncorrelated IPC send refusal. Older event layouts can
+  /// contain a content identifier instead, so only the exact code-only
+  /// layout is decoded here.
+  int? get sendFailureCode {
+    if (kind != VeilEventKind.sendFailed || payload.length != 2) return null;
     return (payload[0] << 8) | payload[1];
   }
 

@@ -44,6 +44,15 @@ pub struct EndpointKey {
     pub endpoint_id: u32,
 }
 
+/// Result of admitting a message to a local application's current queue.
+/// This is admission, not proof the recipient has consumed the message.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LocalDeliveryOutcome {
+    Accepted,
+    Unavailable,
+    Busy,
+}
+
 // ── EndpointSender ────────────────────────────────────────────────────────────
 
 /// Messages that an endpoint can receive.
@@ -475,6 +484,36 @@ impl AppEndpointRegistry {
         )
     }
 
+    /// Send from a local IPC binding to another local endpoint, retaining
+    /// the failure reason from the same locked queue-admission decision.
+    /// No separate lookup: the endpoint may close or rebind concurrently.
+    pub fn route_local_ipc_deliver(
+        &self,
+        src_node_id: [u8; 32],
+        src_app_id: [u8; 32],
+        app_id: [u8; 32],
+        endpoint_id: u32,
+        data: veil_bufpool::PooledShared,
+    ) -> LocalDeliveryOutcome {
+        self.try_send_to(
+            EndpointKey {
+                app_id,
+                endpoint_id,
+            },
+            AppMessage::Deliver {
+                src_node_id,
+                provenance: SenderProvenance::LocalIpc,
+                sender_device_id: None,
+                origin_device: None,
+                src_app_id,
+                app_id,
+                endpoint_id,
+                data,
+                reply_id: 0,
+            },
+        )
+    }
+
     /// Like [`Self::route_ipc_deliver`], for a path that proved which DEVICE
     /// the frame came from (see `origin_device` on [`AppMessage::Deliver`]).
     #[allow(clippy::too_many_arguments)]
@@ -641,11 +680,15 @@ impl AppEndpointRegistry {
     }
 
     fn send_to(&self, key: EndpointKey, msg: AppMessage) -> bool {
+        self.try_send_to(key, msg) == LocalDeliveryOutcome::Accepted
+    }
+
+    fn try_send_to(&self, key: EndpointKey, msg: AppMessage) -> LocalDeliveryOutcome {
         let inner = lock!(self.inner);
         if let Some(slot) = inner.endpoints.get(&key) {
             let tx = &slot.sender;
             match tx.try_send(msg) {
-                Ok(()) => true,
+                Ok(()) => LocalDeliveryOutcome::Accepted,
                 Err(tokio::sync::mpsc::error::TrySendError::Full(_)) => {
                     let app_hex = veil_util::bytes_to_hex(&key.app_id);
                     log::warn!(
@@ -655,7 +698,7 @@ impl AppEndpointRegistry {
                     if let Some(m) = &self.metrics {
                         m.inc_app_msg_channel_full();
                     }
-                    false
+                    LocalDeliveryOutcome::Busy
                 }
                 Err(tokio::sync::mpsc::error::TrySendError::Closed(_)) => {
                     let app_hex = veil_util::bytes_to_hex(&key.app_id);
@@ -666,7 +709,7 @@ impl AppEndpointRegistry {
                     if let Some(m) = &self.metrics {
                         m.inc_app_msg_channel_closed();
                     }
-                    false
+                    LocalDeliveryOutcome::Unavailable
                 }
             }
         } else {
@@ -689,7 +732,7 @@ impl AppEndpointRegistry {
                     key.endpoint_id,
                 );
             }
-            false
+            LocalDeliveryOutcome::Unavailable
         }
     }
 

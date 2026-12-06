@@ -14,6 +14,7 @@ void main() {
       expect(VeilEventKind.fromWire(1), VeilEventKind.mobileTierChanged);
       expect(VeilEventKind.fromWire(2), VeilEventKind.identityRotated);
       expect(VeilEventKind.fromWire(3), VeilEventKind.mailboxDrained);
+      expect(VeilEventKind.fromWire(4), VeilEventKind.sendFailed);
       expect(VeilEventKind.fromWire(6), VeilEventKind.peerAuthorizationChanged);
       expect(VeilEventKind.fromWire(7), VeilEventKind.sessionAdmitted);
     });
@@ -25,6 +26,22 @@ void main() {
   });
 
   group('VeilEvent helpers', () {
+    test('send failure decodes only the exact code-only payload', () {
+      VeilEvent event(VeilEventKind kind, List<int> payload) => VeilEvent(
+            kind: kind,
+            rawKind: kind.wireByte,
+            payload: Uint8List.fromList(payload),
+          );
+      expect(event(VeilEventKind.sendFailed, [0, 12]).sendFailureCode, 12);
+      expect(event(VeilEventKind.sendFailed, [1, 2]).sendFailureCode, 258);
+      expect(event(VeilEventKind.sendFailed, [0]).sendFailureCode, isNull);
+      expect(
+          event(VeilEventKind.sendFailed, List.filled(32, 0)).sendFailureCode,
+          isNull);
+      expect(event(VeilEventKind.sessionsChanged, [0, 12]).sendFailureCode,
+          isNull);
+    });
+
     test('sessionCount decodes BE u16', () {
       final ev = VeilEvent(
         kind: VeilEventKind.sessionsChanged,

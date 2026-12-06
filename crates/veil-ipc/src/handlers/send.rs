@@ -26,7 +26,7 @@ use tokio::sync::mpsc;
 
 use crate::frame_io::write_encoded_frame;
 use veil_abuse::rate_limiter::{RateLimiter, TokenBucket};
-use veil_app::registry::AppEndpointRegistry;
+use veil_app::registry::{AppEndpointRegistry, LocalDeliveryOutcome};
 use veil_proto::{
     AppIpcRtSendPayload, AppIpcSendPayload, AppRtDataPayload, AppSendPayload, FrameFamily,
     FrameHeader, LocalAppMsg, codec, ipc_send_err,
@@ -2344,14 +2344,21 @@ async fn handle_ipc_send_inner(
         // mailbox copy -- the only path that reaches a sibling -- was never
         // deposited. Measured on a two-device stand as a deposit that stayed
         // deferred forever.
-        app_registry.route_ipc_deliver(
+        match app_registry.route_local_ipc_deliver(
             *local_node_id,
-            veil_app::registry::SenderProvenance::LocalIpc,
             send.src_app_id,
             send.app_id,
             send.endpoint_id,
             send.data,
-        );
+        ) {
+            LocalDeliveryOutcome::Accepted => {}
+            LocalDeliveryOutcome::Unavailable => {
+                return app_send_error(sink, ipc_send_err::NO_ROUTE).await;
+            }
+            LocalDeliveryOutcome::Busy => {
+                return app_send_error(sink, ipc_send_err::SERVER_BUSY).await;
+            }
+        }
     } else if let Some(reg) = session_tx_registry {
         // Remote delivery — encode an OVL1 APP_SEND frame and push it to
         // the outbox of the session that leads to dst_node_id.
@@ -3257,6 +3264,11 @@ async fn handle_ipc_send_inner(
             err_frame.extend_from_slice(&err_code);
             return sink.write_all(&err_frame).await;
         }
+    } else {
+        // There is no transport to admit a remote send. This includes a
+        // self-addressed sibling-device send, which must never be looped back
+        // to this local application's endpoint as a substitute.
+        return app_send_error(sink, ipc_send_err::NO_ROUTE).await;
     }
 
     app_send_ok(sink, send.require_ack).await

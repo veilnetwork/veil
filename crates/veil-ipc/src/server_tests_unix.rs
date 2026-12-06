@@ -904,6 +904,138 @@ async fn e2e_local_send_delivers_to_receiver() {
 }
 
 #[tokio::test]
+async fn local_send_reports_actual_queue_admission_and_recovers_when_available() {
+    use veil_proto::ipc::ipc_send_err;
+    let sock = temp_socket_path();
+    let (mut server, shutdown, registry) = make_server(sock.clone());
+    let task = tokio::spawn(async move { server.run().await });
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    let mut client = connect_and_hello(&sock).await;
+    let binding = AppBindPayload {
+        endpoint_id: 1,
+        flags: 0,
+        namespace: b"admission".to_vec(),
+        name: b"sender".to_vec(),
+    };
+    send_ipc_frame(&mut client, LocalAppMsg::AppBind as u16, &binding.encode()).await;
+    let (header, body) = recv_ipc_frame(&mut client).await;
+    assert_eq!(header.msg_type, LocalAppMsg::AppBindOk as u16);
+    let src_app_id = AppBindOkPayload::decode(&body).unwrap().app_id;
+    let target = [0x35; 32];
+    let mut send = AppIpcSendPayload {
+        my_other_devices: false,
+        src_app_id,
+        dst_node_id: node_id(),
+        app_id: target,
+        endpoint_id: 17,
+        data: veil_bufpool::pooled_shared_from_vec(b"local payload".to_vec()),
+        require_ack: true,
+        anonymous: false,
+        anonymous_authenticated: false,
+        expect_reply: false,
+        is_reply: false,
+        reply_id: 0,
+        reply_endpoint_id: 0,
+    };
+
+    // A normal send before the receiving endpoint is registered must not
+    // be marked as accepted. The same sender remains usable afterward.
+    send_ipc_frame(&mut client, LocalAppMsg::AppIpcSend as u16, &send.encode()).await;
+    let (header, body) = recv_ipc_frame(&mut client).await;
+    assert_eq!(header.msg_type, LocalAppMsg::AppSendFailed as u16);
+    assert_eq!(body, ipc_send_err::NO_ROUTE.to_be_bytes());
+
+    let (_handle, mut rx) = registry.register(target, 17, 1);
+    send_ipc_frame(&mut client, LocalAppMsg::AppIpcSend as u16, &send.encode()).await;
+    let (header, _) = recv_ipc_frame(&mut client).await;
+    assert_eq!(header.msg_type, LocalAppMsg::AppSendOk as u16);
+
+    // A one-slot local test inbox is temporarily busy until its consumer
+    // receives the preceding ordinary message.
+    send_ipc_frame(&mut client, LocalAppMsg::AppIpcSend as u16, &send.encode()).await;
+    let (header, body) = recv_ipc_frame(&mut client).await;
+    assert_eq!(header.msg_type, LocalAppMsg::AppSendFailed as u16);
+    assert_eq!(body, ipc_send_err::SERVER_BUSY.to_be_bytes());
+    let first = rx.try_recv().unwrap();
+    match first {
+        veil_app::registry::AppMessage::Deliver {
+            data, provenance, ..
+        } => {
+            assert_eq!(data.as_ref(), b"local payload");
+            assert_eq!(provenance, veil_proto::SenderProvenance::LocalIpc);
+        }
+        other => panic!("unexpected delivery: {other:?}"),
+    }
+    send_ipc_frame(&mut client, LocalAppMsg::AppIpcSend as u16, &send.encode()).await;
+    let (header, _) = recv_ipc_frame(&mut client).await;
+    assert_eq!(header.msg_type, LocalAppMsg::AppSendOk as u16);
+    assert!(rx.try_recv().is_ok());
+
+    // A closed consumer is unavailable, not busy. A fire-and-forget
+    // failure still reports the existing async error; only success ACKs
+    // are optional.
+    drop(rx);
+    send.require_ack = false;
+    send_ipc_frame(&mut client, LocalAppMsg::AppIpcSend as u16, &send.encode()).await;
+    let (header, body) = recv_ipc_frame(&mut client).await;
+    assert_eq!(header.msg_type, LocalAppMsg::AppSendFailed as u16);
+    assert_eq!(body, ipc_send_err::NO_ROUTE.to_be_bytes());
+
+    drop(client);
+    let _ = shutdown.send(true);
+    task.await.unwrap().unwrap();
+}
+
+#[tokio::test]
+async fn offline_remote_and_sibling_sends_report_no_route() {
+    use veil_proto::ipc::ipc_send_err;
+    let sock = temp_socket_path();
+    let (mut server, shutdown, registry) = make_server(sock.clone());
+    let task = tokio::spawn(async move { server.run().await });
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    let mut client = connect_and_hello(&sock).await;
+    let binding = AppBindPayload {
+        endpoint_id: 1,
+        flags: 0,
+        namespace: b"offline".to_vec(),
+        name: b"sender".to_vec(),
+    };
+    send_ipc_frame(&mut client, LocalAppMsg::AppBind as u16, &binding.encode()).await;
+    let (header, body) = recv_ipc_frame(&mut client).await;
+    assert_eq!(header.msg_type, LocalAppMsg::AppBindOk as u16);
+    let src_app_id = AppBindOkPayload::decode(&body).unwrap().app_id;
+    let target = [0x36; 32];
+    let (_handle, mut rx) = registry.register(target, 17, 2);
+    // The local recipient happens to exist; a sibling-device send must
+    // still not route into it when the physical transport is unavailable.
+    for (dest, my_other_devices) in [([0x77; 32], false), (node_id(), true)] {
+        let send = AppIpcSendPayload {
+            my_other_devices,
+            src_app_id,
+            dst_node_id: dest,
+            app_id: target,
+            endpoint_id: 17,
+            data: veil_bufpool::pooled_shared_from_vec(b"offline payload".to_vec()),
+            require_ack: true,
+            anonymous: false,
+            anonymous_authenticated: false,
+            expect_reply: false,
+            is_reply: false,
+            reply_id: 0,
+            reply_endpoint_id: 0,
+        };
+        send_ipc_frame(&mut client, LocalAppMsg::AppIpcSend as u16, &send.encode()).await;
+        let (header, body) = recv_ipc_frame(&mut client).await;
+        assert_eq!(header.msg_type, LocalAppMsg::AppSendFailed as u16);
+        assert_eq!(body, ipc_send_err::NO_ROUTE.to_be_bytes());
+        assert!(rx.try_recv().is_err());
+    }
+    drop(client);
+    let _ = shutdown.send(true);
+    task.await.unwrap().unwrap();
+}
+
+#[tokio::test]
 async fn inbound_rt_delivery_preserves_authenticated_source() {
     let sock = temp_socket_path();
     let (mut server, shutdown_tx, registry) = make_server(sock.clone());
