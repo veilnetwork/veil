@@ -1,5 +1,6 @@
 use super::*;
 use std::time::Duration;
+use tokio::io::AsyncWriteExt;
 use tokio::net::{UnixListener, UnixStream};
 use veil_app::registry::AppEndpointRegistry;
 use veil_proto::{
@@ -807,23 +808,9 @@ async fn second_bind_same_endpoint_rejected() {
 
 // ── 26.5: E2E: client B sends → client A (same node) gets APP_DELIVER ─
 
-// Audit batch 2026-05-24: documented as a pre-existing flake on sandboxed
-// Unix-socket TIMING (commit 884e32c, "pre-existing flakes that hang on
-// master too"). Run explicitly with `cargo test -p veil-ipc -- --ignored`
-// when validating IPC changes on Linux bare metal.
-//
-// Measured 2026-08-25 on macOS, and timing is not what it looks like: no
-// frame arrives AT ALL, not a late one. Sockets themselves are fine — the
-// hello roundtrip, the wrong-token rejection and the stream open/data/close
-// tests in this same file pass on the same run. What is silent is
-// specifically the local `AppIpcSend` path: instrumented with an 8-second
-// budget, `slow_reader_does_not_block_server` received zero of its twenty
-// `AppSendOk` replies rather than slow ones.
-//
-// Whoever has Linux bare metal: that is the comparison worth making. "Slow
-// under sandboxing" and "answers nothing on this platform" call for
-// different fixes, and the label was costing the reader the difference.
-#[ignore = "flaky on sandboxed Unix sockets — run with --ignored"]
+// A successful APP_SEND only has a reverse IPC reply when require_ack is
+// true. Exercise both contracts; a fire-and-forget sender must not wait
+// for a nonexistent success reply.
 #[tokio::test]
 async fn e2e_local_send_delivers_to_receiver() {
     let sock = temp_socket_path();
@@ -859,42 +846,56 @@ async fn e2e_local_send_delivers_to_receiver() {
     let ok_b = AppBindOkPayload::decode(&body).unwrap();
     let src_app_id = ok_b.app_id;
 
-    let send = AppIpcSendPayload {
-        my_other_devices: false,
-        src_app_id,
-        dst_node_id: node_id(), // same node
-        app_id: target_app_id,
-        endpoint_id: 42,
-        data: veil_bufpool::pooled_shared_from_vec(b"hello from B".to_vec()),
-        require_ack: false,
-        anonymous: false,
-        anonymous_authenticated: false,
-        expect_reply: false,
-        is_reply: false,
-        reply_id: 0,
-        reply_endpoint_id: 0,
+    for require_ack in [true, false] {
+        let message = if require_ack {
+            b"hello with receipt".as_slice()
+        } else {
+            b"hello without receipt".as_slice()
+        };
+        let send = AppIpcSendPayload {
+            my_other_devices: false,
+            src_app_id,
+            dst_node_id: node_id(),
+            app_id: target_app_id,
+            endpoint_id: 42,
+            data: veil_bufpool::pooled_shared_from_vec(message.to_vec()),
+            require_ack,
+            anonymous: false,
+            anonymous_authenticated: false,
+            expect_reply: false,
+            is_reply: false,
+            reply_id: 0,
+            reply_endpoint_id: 0,
+        };
+        send_ipc_frame(
+            &mut client_b,
+            LocalAppMsg::AppIpcSend as u16,
+            &send.encode(),
+        )
+        .await;
+        if require_ack {
+            let (hdr, _) = recv_ipc_frame(&mut client_b).await;
+            assert_eq!(hdr.msg_type, LocalAppMsg::AppSendOk as u16);
+        }
+        let (hdr, body) = recv_ipc_frame(&mut client_a).await;
+        assert_eq!(hdr.msg_type, LocalAppMsg::AppDeliver as u16);
+        let deliver = AppDeliverPayload::decode(&body).unwrap();
+        assert_eq!(deliver.data.as_ref(), message);
+        assert_eq!(deliver.app_id, target_app_id);
+        assert_eq!(deliver.endpoint_id, 42);
+    }
+
+    // A subsequent ordinary reply on B must not be confused with a
+    // phantom success acknowledgment for the fire-and-forget send.
+    let next = AppBindPayload {
+        endpoint_id: 43,
+        flags: 0,
+        namespace: b"chat".to_vec(),
+        name: b"other".to_vec(),
     };
-    send_ipc_frame(
-        &mut client_b,
-        LocalAppMsg::AppIpcSend as u16,
-        &send.encode(),
-    )
-    .await;
-
-    // Client B gets APP_SEND_OK
+    send_ipc_frame(&mut client_b, LocalAppMsg::AppBind as u16, &next.encode()).await;
     let (hdr, _) = recv_ipc_frame(&mut client_b).await;
-    assert_eq!(hdr.msg_type, LocalAppMsg::AppSendOk as u16);
-
-    // Client A receives APP_DELIVER
-    let (hdr, body) =
-        tokio::time::timeout(Duration::from_millis(500), recv_ipc_frame(&mut client_a))
-            .await
-            .expect("timeout waiting for APP_DELIVER");
-    assert_eq!(hdr.msg_type, LocalAppMsg::AppDeliver as u16);
-    let deliver = AppDeliverPayload::decode(&body).unwrap();
-    assert_eq!(deliver.data.as_ref(), b"hello from B");
-    assert_eq!(deliver.app_id, target_app_id);
-    assert_eq!(deliver.endpoint_id, 42);
+    assert_eq!(hdr.msg_type, LocalAppMsg::AppBindOk as u16);
 
     drop(client_a);
     drop(client_b);
@@ -956,16 +957,14 @@ async fn inbound_rt_delivery_preserves_authenticated_source() {
 
 // ── 26.6: slow reader — node drops, doesn't block ────────────────────
 
-// Audit batch 2026-05-24: pre-existing flake (see
-// [`e2e_local_send_delivers_to_receiver`]).  Documented in commit
-// 884e32c.  Run with --ignored on Linux bare metal to validate IPC changes.
-#[ignore = "flaky on sandboxed Unix sockets — run with --ignored"]
+// Request positive receipts explicitly; no success notification is
+// emitted otherwise.
 #[tokio::test]
 async fn slow_reader_does_not_block_server() {
     let sock = temp_socket_path();
     let (mut server, shutdown_tx, _) = make_server(sock.clone());
-    // Use a very low send rate so we can trigger rate limiting in rate tests.
-    // For this test we need to saturate the delivery channel.
+    // A healthy sender should still receive its normal local receipts
+    // while an unrelated bound client has paused its reads.
     let sh = tokio::spawn(async move { server.run().await });
     tokio::time::sleep(Duration::from_millis(50)).await;
 
@@ -1002,7 +1001,7 @@ async fn slow_reader_does_not_block_server() {
         app_id: ok.app_id,
         endpoint_id: 1,
         data: veil_bufpool::pooled_shared_from_vec(b"flood".to_vec()),
-        require_ack: false,
+        require_ack: true,
         anonymous: false,
         anonymous_authenticated: false,
         expect_reply: false,
@@ -1011,7 +1010,7 @@ async fn slow_reader_does_not_block_server() {
         reply_endpoint_id: 0,
     };
 
-    // Send 20 messages quickly; server should not block
+    // Send an ordinary short sequence while the other client is idle.
     for _ in 0..20 {
         send_ipc_frame(
             &mut client_b,

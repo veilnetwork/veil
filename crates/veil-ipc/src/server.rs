@@ -6,7 +6,9 @@ use std::path::PathBuf;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
 
-use crate::frame_io::{encode_ipc_frame, read_frame, write_frame_stream, write_frame_wh};
+use crate::frame_io::{
+    encode_ipc_frame, read_frame, write_encoded_frame, write_frame_stream, write_frame_wh,
+};
 use crate::handlers::anycast::{
     handle_anycast_advertise, handle_anycast_report_failure, handle_anycast_resolve,
     handle_anycast_withdraw, handle_transport_hint_query,
@@ -27,7 +29,7 @@ use crate::handlers::stream::handle_stream_open;
 use crate::path::IPC_PIPE_FILENAME;
 use crate::path::{IPC_PORT_FILENAME, IPC_TOKEN_FILENAME, IpcEndpoint};
 use crate::transport::{self, IpcStream};
-use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::io::AsyncReadExt;
 use tokio::sync::{mpsc, watch};
 
 use crate::IpcMetrics;
@@ -2469,20 +2471,19 @@ async fn handle_ipc_client(
         hello_header.flags |= veil_proto::ipc::IPC_HELLO_OK_LOCAL_DATAGRAM_PREPARATION;
     }
 
-    stream
-        .write_all(&codec::encode_header(&hello_header))
-        .await?;
-    stream.write_all(&ok.encode()).await?;
+    let mut hello_frame =
+        Vec::with_capacity(veil_proto::HEADER_SIZE + hello_header.body_len as usize);
+    hello_frame.extend_from_slice(&codec::encode_header(&hello_header));
+    hello_frame.extend_from_slice(&ok.encode());
     if let Some(authority) = authority {
-        stream.write_all(&authority.encode()).await?;
+        hello_frame.extend_from_slice(&authority.encode());
     }
     if wide_stream_credit.is_some() {
-        stream
-            .write_all(&veil_proto::ipc::stream_write_window_suffix(
-                stream_write_window,
-            ))
-            .await?;
+        hello_frame.extend_from_slice(&veil_proto::ipc::stream_write_window_suffix(
+            stream_write_window,
+        ));
     }
+    write_encoded_frame(&mut stream, &hello_frame).await?;
 
     // ── Step 4: split socket + bidirectional message loop ───────────────
     let (mut rh, mut wh) = stream.into_split();
@@ -2621,9 +2622,7 @@ async fn handle_ipc_client(
                     remote_writes.cancel(close.stream_id);
                 }
                 idle.as_mut().reset(bump());
-                if wh.write_all(&frame_bytes).await.is_err() {
-                    break;
-                }
+                write_encoded_frame(&mut wh, &frame_bytes).await?;
             }
 
             // Finished reply from a spawned slow-handler task → socket.
@@ -2644,9 +2643,7 @@ async fn handle_ipc_client(
                         frame
                     }
                 };
-                if wh.write_all(&frame).await.is_err() {
-                    break;
-                }
+                write_encoded_frame(&mut wh, &frame).await?;
             }
 
             // Push event → IPC client.
@@ -2699,14 +2696,12 @@ async fn handle_ipc_client(
                             _ => {}
                         }
                     }
-                    if write_frame_wh(
+                    write_frame_wh(
                         &mut wh,
                         FrameFamily::LocalApp as u8,
                         LocalAppMsg::Event as u16,
                         &event.encode(),
-                    ).await.is_err() {
-                        break;
-                    }
+                    ).await?;
                 }
             }
 
@@ -2796,7 +2791,7 @@ async fn handle_ipc_client(
                                 "source_refused", veil_proto::ipc::ipc_local_source_lane(&hdr), &body,
                             );
                             let frame = crate::frame_io::encode_send_error(0, ipc_send_err::SPOOFED_SRC);
-                            wh.write_all(&frame).await?;
+                            write_encoded_frame(&mut wh, &frame).await?;
                         } else {
                             let source_received_at = std::time::Instant::now();
                             let local_priority = veil_proto::ipc::ipc_local_source_lane(&hdr);
@@ -2840,7 +2835,7 @@ async fn handle_ipc_client(
                                         let frame = crate::frame_io::encode_send_error(
                                             hdr.request_id, ipc_send_err::SERVER_BUSY,
                                         );
-                                        wh.write_all(&frame).await?;
+                                        write_encoded_frame(&mut wh, &frame).await?;
                                         continue;
                                     }
                                 };
@@ -3228,7 +3223,7 @@ async fn handle_ipc_client(
                                 "source_refused", hdr.priority(), &body,
                             );
                             let frame = crate::frame_io::encode_send_error(0, ipc_send_err::SPOOFED_SRC);
-                            wh.write_all(&frame).await?;
+                            write_encoded_frame(&mut wh, &frame).await?;
                         } else {
                             handle_rt_send(
                                 &mut wh,
@@ -3319,7 +3314,7 @@ async fn handle_ipc_client(
                         hdr.body_len = 2;
                         let mut frame = codec::encode_header(&hdr).to_vec();
                         frame.extend_from_slice(&status.to_be_bytes());
-                        wh.write_all(&frame).await?;
+                        write_encoded_frame(&mut wh, &frame).await?;
                     }
                     Ok(LocalAppMsg::RegisterRendezvousPublisher) => {
                         use veil_proto::ipc::{RegisterRendezvousPublisherPayload, ipc_send_err};
@@ -3362,7 +3357,7 @@ async fn handle_ipc_client(
                         hdr.body_len = 2;
                         let mut frame = codec::encode_header(&hdr).to_vec();
                         frame.extend_from_slice(&status.to_be_bytes());
-                        wh.write_all(&frame).await?;
+                        write_encoded_frame(&mut wh, &frame).await?;
                     }
                     Ok(LocalAppMsg::SendToOnionService) => {
                         use veil_proto::ipc::{SendToOnionServicePayload, ipc_send_err};
@@ -3486,7 +3481,7 @@ async fn handle_ipc_client(
                         hdr.body_len = 2;
                         let mut frame = codec::encode_header(&hdr).to_vec();
                         frame.extend_from_slice(&status.to_be_bytes());
-                        wh.write_all(&frame).await?;
+                        write_encoded_frame(&mut wh, &frame).await?;
                     }
                     Ok(LocalAppMsg::SendAuthenticatedDirectWithReply) => {
                         use veil_proto::ipc::{

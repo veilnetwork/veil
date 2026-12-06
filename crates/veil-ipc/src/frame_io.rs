@@ -13,7 +13,7 @@
 //! that the process never reclaims.
 
 use crate::transport::{IpcReadHalf, IpcStream, IpcWriteHalf};
-use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::io::{AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use veil_proto::{FrameFamily, FrameHeader, HEADER_SIZE, LocalAppMsg, codec};
 
 /// Build a complete IPC OVL1 frame (`LocalApp` family) from a `msg_type` and
@@ -168,6 +168,58 @@ pub(crate) mod body_budget {
     }
 }
 
+/// A local client which stops draining the IPC pipe must not retain the
+/// connection, its stream ownership, reply queue or reader task indefinitely.
+/// The client SDK uses the same bound in the opposite direction. Expiration
+/// means the connection is unusable: the caller must retire it rather than
+/// retry a frame after an unknown prefix may already have been written.
+pub(crate) const WRITE_DEADLINE: std::time::Duration = std::time::Duration::from_secs(30);
+
+async fn within_write_deadline(
+    write: impl std::future::Future<Output = std::io::Result<()>>,
+) -> std::io::Result<()> {
+    tokio::time::timeout(WRITE_DEADLINE, write)
+        .await
+        .map_err(|_| {
+            std::io::Error::new(
+                std::io::ErrorKind::TimedOut,
+                "IPC frame write timed out: local client did not drain its connection",
+            )
+        })?
+}
+
+/// Write a complete pre-encoded frame with the same deadline as the
+/// header/body path. An error is terminal for this connection.
+pub(crate) async fn write_encoded_frame<W: AsyncWrite + Unpin>(
+    writer: &mut W,
+    frame: &[u8],
+) -> std::io::Result<()> {
+    within_write_deadline(writer.write_all(frame)).await
+}
+
+async fn write_header_body<W: AsyncWrite + Unpin>(
+    writer: &mut W,
+    header: &[u8; HEADER_SIZE],
+    body: &[u8],
+) -> std::io::Result<()> {
+    // Credit refunds, close and small control frames need no second
+    // Named Pipe I/O completion or allocation. Large bodies keep their
+    // existing two-piece write; both pieces share a single deadline.
+    const SMALL_BODY: usize = 128;
+    if body.len() <= SMALL_BODY {
+        let mut frame = [0u8; HEADER_SIZE + SMALL_BODY];
+        frame[..HEADER_SIZE].copy_from_slice(header);
+        frame[HEADER_SIZE..HEADER_SIZE + body.len()].copy_from_slice(body);
+        write_encoded_frame(writer, &frame[..HEADER_SIZE + body.len()]).await
+    } else {
+        within_write_deadline(async {
+            writer.write_all(header).await?;
+            writer.write_all(body).await
+        })
+        .await
+    }
+}
+
 /// Encode and write a framed message to a split write half.
 pub(crate) async fn write_frame_wh(
     wh: &mut IpcWriteHalf,
@@ -195,11 +247,7 @@ pub(crate) async fn write_frame_wh_id(
         std::io::Error::new(std::io::ErrorKind::InvalidInput, "frame body too large")
     })?;
     let hdr_buf = codec::encode_header(&hdr);
-    wh.write_all(&hdr_buf).await?;
-    if !body.is_empty() {
-        wh.write_all(body).await?;
-    }
-    Ok(())
+    write_header_body(wh, &hdr_buf, body).await
 }
 
 /// Encode a complete `LocalApp` reply frame (header + body) into one buffer,
@@ -266,11 +314,116 @@ pub(crate) async fn write_frame_stream(
         std::io::Error::new(std::io::ErrorKind::InvalidInput, "frame body too large")
     })?;
     let hdr_buf = codec::encode_header(&hdr);
-    stream.write_all(&hdr_buf).await?;
-    if !body.is_empty() {
-        stream.write_all(body).await?;
+    write_header_body(stream, &hdr_buf, body).await
+}
+
+#[cfg(test)]
+mod write_tests {
+    use super::*;
+    use std::{
+        io,
+        pin::Pin,
+        task::{Context, Poll},
+        time::Duration,
+    };
+
+    #[derive(Default)]
+    struct Writer {
+        writes: Vec<Vec<u8>>,
+        // Once the initial write has consumed a prefix, stop making progress.
+        stop_after_prefix: Option<usize>,
+        initial_delay: Option<Pin<Box<tokio::time::Sleep>>>,
     }
-    Ok(())
+
+    impl AsyncWrite for Writer {
+        fn poll_write(
+            mut self: Pin<&mut Self>,
+            cx: &mut Context<'_>,
+            bytes: &[u8],
+        ) -> Poll<io::Result<usize>> {
+            if let Some(delay) = self.initial_delay.as_mut() {
+                if std::future::Future::poll(delay.as_mut(), cx).is_pending() {
+                    return Poll::Pending;
+                }
+                self.initial_delay = None;
+            }
+            let count = match self.stop_after_prefix {
+                Some(0) => return Poll::Pending,
+                Some(n) => {
+                    let count = bytes.len().min(n);
+                    self.stop_after_prefix = Some(n - count);
+                    count
+                }
+                None => bytes.len(),
+            };
+            self.writes.push(bytes[..count].to_vec());
+            Poll::Ready(Ok(count))
+        }
+
+        fn poll_flush(self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<io::Result<()>> {
+            Poll::Ready(Ok(()))
+        }
+        fn poll_shutdown(self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<io::Result<()>> {
+            Poll::Ready(Ok(()))
+        }
+    }
+
+    #[tokio::test]
+    async fn short_credit_frames_are_one_write_and_preserve_wire_bytes() {
+        let body = veil_proto::StreamWindowPayload {
+            stream_id: 7,
+            increment: 2048,
+        }
+        .encode();
+        let expected = encode_reply_frame_id(LocalAppMsg::StreamWindow as u16, 0, &body);
+        let header = expected[..HEADER_SIZE].try_into().unwrap();
+        let mut writer = Writer::default();
+        write_header_body(&mut writer, header, &body).await.unwrap();
+        assert_eq!(writer.writes, vec![expected]);
+    }
+
+    #[tokio::test]
+    async fn large_frames_preserve_header_and_body_without_copying_into_one_write() {
+        let body = vec![5; 1024];
+        let expected = encode_reply_frame_id(LocalAppMsg::Event as u16, 42, &body);
+        let header: &[u8; HEADER_SIZE] = expected[..HEADER_SIZE].try_into().unwrap();
+        let mut writer = Writer::default();
+        write_header_body(&mut writer, header, &body).await.unwrap();
+        assert_eq!(writer.writes, vec![header.to_vec(), body]);
+        assert_eq!(writer.writes.concat(), expected);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn complete_frame_deadline_bounds_partial_write() {
+        let mut writer = Writer {
+            stop_after_prefix: Some(5),
+            ..Default::default()
+        };
+        let start = tokio::time::Instant::now();
+        let err = write_encoded_frame(&mut writer, &[42; 32])
+            .await
+            .unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::TimedOut);
+        assert_eq!(start.elapsed(), WRITE_DEADLINE);
+        assert_eq!(writer.writes, vec![vec![42; 5]]);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn header_and_body_share_one_deadline() {
+        let mut writer = Writer {
+            stop_after_prefix: Some(HEADER_SIZE),
+            initial_delay: Some(Box::pin(tokio::time::sleep(Duration::from_secs(20)))),
+            ..Default::default()
+        };
+        let start = tokio::time::Instant::now();
+        let header = [1; HEADER_SIZE];
+        let err = write_header_body(&mut writer, &header, &[2; 1024])
+            .await
+            .unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::TimedOut);
+        assert_eq!(start.elapsed(), WRITE_DEADLINE);
+        assert_eq!(writer.writes, vec![header.to_vec()]);
+    }
 }
 
 #[cfg(test)]

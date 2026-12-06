@@ -24,7 +24,7 @@
 use std::sync::{Arc, Mutex, RwLock};
 use tokio::sync::mpsc;
 
-use tokio::io::AsyncWriteExt;
+use crate::frame_io::write_encoded_frame;
 use veil_abuse::rate_limiter::{RateLimiter, TokenBucket};
 use veil_app::registry::AppEndpointRegistry;
 use veil_proto::{
@@ -1139,7 +1139,7 @@ pub(crate) enum SendReply<'a> {
 impl SendReply<'_> {
     pub(crate) async fn write_all(&mut self, bytes: &[u8]) -> std::io::Result<()> {
         match self {
-            SendReply::Inline(wh) => wh.write_all(bytes).await,
+            SendReply::Inline(wh) => write_encoded_frame(*wh, bytes).await,
             SendReply::Offloop(tx) => {
                 // A closed channel means the client is gone; its error frame
                 // has nowhere to go and nothing is owed to it.
@@ -1160,7 +1160,7 @@ pub(crate) async fn rate_limited(
         && !rl.allow()
     {
         let frame = crate::frame_io::encode_send_error(0, ipc_send_err::RATE_LIMITED);
-        wh.write_all(&frame).await?;
+        write_encoded_frame(wh, &frame).await?;
         return Ok(true);
     }
     Ok(false)
@@ -3362,7 +3362,7 @@ pub(crate) async fn handle_rt_send(
             hdr.body_len = 2;
             let mut frame = codec::encode_header(&hdr).to_vec();
             frame.extend_from_slice(&err_code);
-            return wh.write_all(&frame).await;
+            return write_encoded_frame(wh, &frame).await;
         }
     };
 
@@ -3456,7 +3456,7 @@ pub(crate) async fn handle_rt_send(
         err_hdr.body_len = 2;
         let mut err_frame = codec::encode_header(&err_hdr).to_vec();
         err_frame.extend_from_slice(&err_code);
-        wh.write_all(&err_frame).await
+        write_encoded_frame(wh, &err_frame).await
     }
 }
 
