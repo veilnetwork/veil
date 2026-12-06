@@ -4791,6 +4791,23 @@ int veil_sovereign_recovery_certificate_export_zeroize(const uint8_t *bundle,
 ;
 
 /**
+ * Export with explicit protection: 1 random code (legacy), 2 password,
+ * 3 file-only bearer certificate (requires explicit confirmation token).
+ */
+
+int veil_sovereign_recovery_certificate_export_protected_zeroize(const uint8_t *bundle,
+                                                                 size_t bundle_len,
+                                                                 uint8_t *phrase,
+                                                                 size_t phrase_len,
+                                                                 uint8_t *recovery_code,
+                                                                 size_t recovery_code_len,
+                                                                 uint8_t protection,
+                                                                 uint8_t **out_certificate,
+                                                                 size_t *out_certificate_len,
+                                                                 char **err_out)
+;
+
+/**
  * Open an XVRC with its independent recovery code as a short-lived hybrid
  * signer. The code is wiped before return and plaintext material stays native.
  */

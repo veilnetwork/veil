@@ -194,6 +194,37 @@ pub unsafe extern "C" fn veil_sovereign_recovery_certificate_export_zeroize(
     out_certificate_len: *mut size_t,
     err_out: *mut *mut c_char,
 ) -> c_int {
+    unsafe {
+        veil_sovereign_recovery_certificate_export_protected_zeroize(
+            bundle,
+            bundle_len,
+            phrase,
+            phrase_len,
+            recovery_code,
+            recovery_code_len,
+            1,
+            out_certificate,
+            out_certificate_len,
+            err_out,
+        )
+    }
+}
+
+/// Export with explicit protection: 1 random code (legacy), 2 password,
+/// 3 file-only bearer certificate (requires explicit confirmation token).
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn veil_sovereign_recovery_certificate_export_protected_zeroize(
+    bundle: *const u8,
+    bundle_len: size_t,
+    phrase: *mut u8,
+    phrase_len: size_t,
+    recovery_code: *mut u8,
+    recovery_code_len: size_t,
+    protection: u8,
+    out_certificate: *mut *mut u8,
+    out_certificate_len: *mut size_t,
+    err_out: *mut *mut c_char,
+) -> c_int {
     unsafe { clear_err(err_out) };
     if !out_certificate.is_null() {
         unsafe { *out_certificate = ptr::null_mut() }
@@ -232,10 +263,11 @@ pub unsafe extern "C" fn veil_sovereign_recovery_certificate_export_zeroize(
         volatile_wipe(recovery_code, recovery_code_len);
     }
     let encrypted = unsafe { std::slice::from_raw_parts(bundle, bundle_len) };
-    match veil_identity::sovereign_bundle::export_recovery_certificate(
+    match veil_identity::sovereign_bundle::export_recovery_certificate_with_protection(
         encrypted,
         &owned_phrase,
         &owned_code,
+        protection,
     ) {
         Ok(certificate) => {
             let boxed = certificate.into_boxed_slice();

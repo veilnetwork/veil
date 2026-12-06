@@ -554,8 +554,8 @@ int Function(Pointer<VeilApp>, int, Pointer<Pointer<Utf8>>)?
     return nativeLib
         .lookup<
                 NativeFunction<
-                    Int32 Function(Pointer<VeilApp>, Uint64,
-                        Pointer<Pointer<Utf8>>)>>(
+                    Int32 Function(
+                        Pointer<VeilApp>, Uint64, Pointer<Pointer<Utf8>>)>>(
             'veil_app_report_local_source_recovery_probe')
         .asFunction();
   } on ArgumentError {
@@ -1281,6 +1281,34 @@ final int Function(
               Pointer<IntPtr>,
               Pointer<Pointer<Utf8>>,
             )>>('veil_sovereign_recovery_certificate_export_zeroize')
+    .asFunction();
+
+final int Function(
+  Pointer<Uint8>,
+  int,
+  Pointer<Uint8>,
+  int,
+  Pointer<Uint8>,
+  int,
+  int,
+  Pointer<Pointer<Uint8>>,
+  Pointer<IntPtr>,
+  Pointer<Pointer<Utf8>>,
+) veilSovereignRecoveryCertificateExportProtectedZeroize = nativeLib
+    .lookup<
+        NativeFunction<
+            Int32 Function(
+              Pointer<Uint8>,
+              IntPtr,
+              Pointer<Uint8>,
+              IntPtr,
+              Pointer<Uint8>,
+              IntPtr,
+              Uint8,
+              Pointer<Pointer<Uint8>>,
+              Pointer<IntPtr>,
+              Pointer<Pointer<Utf8>>,
+            )>>('veil_sovereign_recovery_certificate_export_protected_zeroize')
     .asFunction();
 
 final int Function(
@@ -2331,8 +2359,8 @@ final bool supportsCallControlOnRelayPrimary =
 final int Function(int, Pointer<Uint8>, int)
     veilMediaSendCallControlOnRelayPrimary = nativeLib.lookupFunction<
         Int32 Function(Uint64, Pointer<Uint8>, Size),
-        int Function(int, Pointer<Uint8>, int)>(
-    'veil_media_send_call_control_on_relay_primary');
+        int Function(int, Pointer<Uint8>,
+            int)>('veil_media_send_call_control_on_relay_primary');
 final int Function(int, Pointer<Uint8>, int) veilMediaPollCallControl =
     nativeLib.lookupFunction<Int32 Function(Uint64, Pointer<Uint8>, Size),
         int Function(int, Pointer<Uint8>, int)>('veil_media_poll_call_control');

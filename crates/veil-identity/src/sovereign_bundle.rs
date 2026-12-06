@@ -22,7 +22,14 @@ use crate::master_file::{
 const MAGIC: &[u8; 4] = b"XVSB";
 const RECOVERY_MAGIC: &[u8; 4] = b"XVRC";
 const VERSION: u8 = 1;
+const RECOVERY_PROTECTION_VERSION: u8 = 2;
 const KDF_ARGON2ID: u8 = 1;
+const RECOVERY_PASSWORD: u8 = 2;
+const RECOVERY_FILE_ONLY: u8 = 3;
+const FILE_ONLY_CONFIRMATION: &[u8] = b"xveil-file-only-confirmed";
+const FILE_ONLY_PUBLIC_SECRET: &[u8] = b"xveil.recovery.file-only.v2";
+const PASSWORD_M_COST_KIB: u32 = 128 * 1024;
+const PASSWORD_T_COST: u32 = 4;
 const SALT_LEN: usize = 16;
 const NONCE_LEN: usize = 12;
 const AAD: &[u8] = b"xveil.sovereign.bundle.v1";
@@ -215,7 +222,19 @@ pub fn export_recovery_certificate(
     current_secret: &[u8],
     recovery_code: &[u8],
 ) -> Result<Vec<u8>, SovereignBundleError> {
-    validate_recovery_code(recovery_code)?;
+    export_recovery_certificate_with_protection(credential, current_secret, recovery_code, 1)
+}
+
+/// Protection 1 preserves the legacy independent random code; 2 uses a
+/// user password; 3 is explicitly a bearer file, with no secret outside it.
+/// This rewraps the same key material, and does not revoke prior copies.
+pub fn export_recovery_certificate_with_protection(
+    credential: &[u8],
+    current_secret: &[u8],
+    new_secret: &[u8],
+    protection: u8,
+) -> Result<Vec<u8>, SovereignBundleError> {
+    validate_recovery_secret(protection, new_secret)?;
     let material = if credential.starts_with(MAGIC) {
         open(credential, current_secret)?
     } else if credential.starts_with(RECOVERY_MAGIC) {
@@ -225,7 +244,7 @@ pub fn export_recovery_certificate(
             "unsupported sovereign credential".into(),
         ));
     };
-    encode_recovery_material(&material, recovery_code)
+    encode_recovery_material(&material, new_secret, protection)
 }
 
 /// Open an XVRC recovery certificate with its independent high-entropy code.
@@ -241,17 +260,36 @@ pub fn open_recovery_certificate(
             "recovery certificate too large".into(),
         ));
     }
-    validate_recovery_code(recovery_code)?;
     let parsed = parse_recovery_outer(certificate)?;
+    validate_recovery_secret(parsed.protection, recovery_code)?;
+    // New-format costs are fixed for this version. An untrusted file cannot
+    // choose an arbitrarily expensive KDF before authentication.
+    if parsed.protection != KDF_ARGON2ID {
+        let expected = if parsed.protection == RECOVERY_PASSWORD {
+            (PASSWORD_M_COST_KIB, PASSWORD_T_COST, DEFAULT_P_COST as u8)
+        } else {
+            (DEFAULT_M_COST_KIB, DEFAULT_T_COST, DEFAULT_P_COST as u8)
+        };
+        if (parsed.m_cost, parsed.t_cost, parsed.p_cost) != expected {
+            return Err(SovereignBundleError::Malformed(
+                "invalid v2 recovery KDF costs".into(),
+            ));
+        }
+    }
     validate_costs(parsed.m_cost, parsed.t_cost, parsed.p_cost)?;
+    let secret = if parsed.protection == RECOVERY_FILE_ONLY {
+        FILE_ONLY_PUBLIC_SECRET
+    } else {
+        recovery_code
+    };
     let key = derive_key(
-        recovery_code,
+        secret,
         parsed.salt,
         parsed.m_cost,
         parsed.t_cost,
         parsed.p_cost,
     )?;
-    let aad = recovery_aad(&parsed.node_id);
+    let aad = recovery_aad(&parsed.node_id, parsed.protection);
     let cipher = ChaCha20Poly1305::new(Key::from_slice(&key[..]));
     let plaintext = Zeroizing::new(
         cipher
@@ -281,9 +319,25 @@ fn validate_recovery_code(code: &[u8]) -> Result<(), SovereignBundleError> {
     Ok(())
 }
 
-fn recovery_aad(node_id: &[u8; 32]) -> Vec<u8> {
+fn validate_recovery_secret(protection: u8, secret: &[u8]) -> Result<(), SovereignBundleError> {
+    match protection {
+        KDF_ARGON2ID => validate_recovery_code(secret),
+        RECOVERY_PASSWORD if (12..=MAX_RECOVERY_CODE_BYTES).contains(&secret.len()) => Ok(()),
+        RECOVERY_FILE_ONLY if secret == FILE_ONLY_CONFIRMATION => Ok(()),
+        _ => Err(SovereignBundleError::Malformed(
+            "invalid recovery protection or secret".into(),
+        )),
+    }
+}
+
+fn recovery_aad(node_id: &[u8; 32], protection: u8) -> Vec<u8> {
     let mut aad = Vec::with_capacity(RECOVERY_AAD.len() + node_id.len());
     aad.extend_from_slice(RECOVERY_AAD);
+    // Preserve the exact v1 AAD for old certificates. New modes are bound
+    // to the AEAD, so changing the public tag cannot reinterpret the secret.
+    if protection != KDF_ARGON2ID {
+        aad.extend_from_slice(&[RECOVERY_PROTECTION_VERSION, protection]);
+    }
     aad.extend_from_slice(node_id);
     aad
 }
@@ -291,6 +345,7 @@ fn recovery_aad(node_id: &[u8; 32]) -> Vec<u8> {
 fn encode_recovery_material(
     material: &SovereignMaterial,
     recovery_code: &[u8],
+    protection: u8,
 ) -> Result<Vec<u8>, SovereignBundleError> {
     let mut plaintext = Zeroizing::new(Vec::with_capacity(
         7 + material.public_key.len() + material.private_key.len(),
@@ -306,14 +361,18 @@ fn encode_recovery_material(
     let mut nonce = [0u8; NONCE_LEN];
     OsRng.fill_bytes(&mut salt);
     OsRng.fill_bytes(&mut nonce);
-    let key = derive_key(
-        recovery_code,
-        &salt,
-        DEFAULT_M_COST_KIB,
-        DEFAULT_T_COST,
-        DEFAULT_P_COST as u8,
-    )?;
-    let aad = recovery_aad(&node_id);
+    let (m_cost, t_cost) = if protection == RECOVERY_PASSWORD {
+        (PASSWORD_M_COST_KIB, PASSWORD_T_COST)
+    } else {
+        (DEFAULT_M_COST_KIB, DEFAULT_T_COST)
+    };
+    let secret = if protection == RECOVERY_FILE_ONLY {
+        FILE_ONLY_PUBLIC_SECRET
+    } else {
+        recovery_code
+    };
+    let key = derive_key(secret, &salt, m_cost, t_cost, DEFAULT_P_COST as u8)?;
+    let aad = recovery_aad(&node_id, protection);
     let cipher = ChaCha20Poly1305::new(Key::from_slice(&key[..]));
     let ciphertext = cipher
         .encrypt(
@@ -327,11 +386,15 @@ fn encode_recovery_material(
 
     let mut out = Vec::with_capacity(64 + ciphertext.len());
     out.extend_from_slice(RECOVERY_MAGIC);
-    out.push(VERSION);
-    out.push(KDF_ARGON2ID);
+    out.push(if protection == KDF_ARGON2ID {
+        VERSION
+    } else {
+        RECOVERY_PROTECTION_VERSION
+    });
+    out.push(protection);
     out.extend_from_slice(&node_id);
-    out.extend_from_slice(&DEFAULT_M_COST_KIB.to_be_bytes());
-    out.extend_from_slice(&DEFAULT_T_COST.to_be_bytes());
+    out.extend_from_slice(&m_cost.to_be_bytes());
+    out.extend_from_slice(&t_cost.to_be_bytes());
     out.push(DEFAULT_P_COST as u8);
     out.push(SALT_LEN as u8);
     out.extend_from_slice(&salt);
@@ -411,6 +474,7 @@ struct ParsedOuter<'a> {
 }
 
 struct ParsedRecoveryOuter<'a> {
+    protection: u8,
     node_id: [u8; 32],
     m_cost: u32,
     t_cost: u32,
@@ -478,13 +542,24 @@ fn parse_recovery_outer(bytes: &[u8]) -> Result<ParsedRecoveryOuter<'_>, Soverei
         *p = end;
         Ok(value)
     };
-    if take(&mut p, 4)? != RECOVERY_MAGIC || take(&mut p, 1)?[0] != VERSION {
+    if take(&mut p, 4)? != RECOVERY_MAGIC {
         return Err(SovereignBundleError::Malformed(
             "bad recovery magic/version".into(),
         ));
     }
-    if take(&mut p, 1)?[0] != KDF_ARGON2ID {
-        return Err(SovereignBundleError::Malformed("unsupported KDF".into()));
+    let version = take(&mut p, 1)?[0];
+    let protection = take(&mut p, 1)?[0];
+    if !matches!(
+        (version, protection),
+        (VERSION, KDF_ARGON2ID)
+            | (
+                RECOVERY_PROTECTION_VERSION,
+                RECOVERY_PASSWORD | RECOVERY_FILE_ONLY
+            )
+    ) {
+        return Err(SovereignBundleError::Malformed(
+            "unsupported recovery protection".into(),
+        ));
     }
     let mut node_id = [0u8; 32];
     node_id.copy_from_slice(take(&mut p, 32)?);
@@ -507,6 +582,7 @@ fn parse_recovery_outer(bytes: &[u8]) -> Result<ParsedRecoveryOuter<'_>, Soverei
         return Err(SovereignBundleError::Malformed("trailing bytes".into()));
     }
     Ok(ParsedRecoveryOuter {
+        protection,
         node_id,
         m_cost,
         t_cost,
@@ -659,6 +735,63 @@ mod tests {
             open(&bundle, recovery_phrase.as_bytes()),
             Err(SovereignBundleError::WrongPasswordOrTampered)
         ));
+    }
+
+    #[test]
+    fn recovery_protection_rewraps_same_identity_and_never_revokes_old_copies() {
+        let phrase = phrase();
+        let bundle = create_hybrid512(phrase.as_bytes()).unwrap();
+        let code = b"xvrc-6DJm7JdJ55YtS5Xx1QEe9T9VyuXxJY2QpQqZ";
+        let old = export_recovery_certificate(&bundle, phrase.as_bytes(), code).unwrap();
+        let password = b" a unique synthetic password ";
+        let protected =
+            export_recovery_certificate_with_protection(&old, code, password, RECOVERY_PASSWORD)
+                .unwrap();
+        assert_eq!(&protected[4..6], &[2, RECOVERY_PASSWORD]);
+        let parsed = parse_recovery_outer(&protected).unwrap();
+        assert_eq!(
+            (parsed.m_cost, parsed.t_cost),
+            (PASSWORD_M_COST_KIB, PASSWORD_T_COST)
+        );
+        assert!(open_recovery_certificate(&protected, b"a unique synthetic password").is_err());
+        assert!(open_recovery_certificate(&protected, code).is_err());
+        let owner = open_recovery_certificate(&protected, password)
+            .unwrap()
+            .node_id();
+        assert_eq!(
+            open_recovery_certificate(&old, code).unwrap().node_id(),
+            owner
+        );
+        let file = export_recovery_certificate_with_protection(
+            &protected,
+            password,
+            FILE_ONLY_CONFIRMATION,
+            RECOVERY_FILE_ONLY,
+        )
+        .unwrap();
+        assert_eq!(&file[4..6], &[2, RECOVERY_FILE_ONLY]);
+        assert!(open_recovery_certificate(&file, b"").is_err());
+        assert_eq!(
+            open_recovery_certificate(&file, FILE_ONLY_CONFIRMATION)
+                .unwrap()
+                .node_id(),
+            owner
+        );
+        let mut altered = protected.clone();
+        altered[5] = RECOVERY_FILE_ONLY;
+        assert!(open_recovery_certificate(&altered, FILE_ONLY_CONFIRMATION).is_err());
+        let mut excessive = protected.clone();
+        excessive[38..42].copy_from_slice(&u32::MAX.to_be_bytes());
+        assert!(open_recovery_certificate(&excessive, password).is_err());
+        let fresh = export_recovery_certificate(&file, FILE_ONLY_CONFIRMATION, code).unwrap();
+        assert_eq!(
+            open_recovery_certificate(&fresh, code).unwrap().node_id(),
+            owner
+        );
+        assert!(
+            export_recovery_certificate_with_protection(&old, code, b"weak", RECOVERY_PASSWORD,)
+                .is_err()
+        );
     }
 
     #[test]

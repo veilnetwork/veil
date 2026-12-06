@@ -286,8 +286,15 @@ String generateSovereignRecoveryCode() {
 Uint8List exportSovereignRecoveryCertificate(
   Uint8List bundle,
   String phrase,
-  String recoveryCode,
-) {
+  String recoveryCode, {
+  int protection = 1,
+}) {
+  if (protection < 1 ||
+      protection > 3 ||
+      phrase.contains('\u0000') ||
+      recoveryCode.contains('\u0000')) {
+    throw ArgumentError('invalid recovery protection or secret');
+  }
   final bundleBuf = calloc<Uint8>(bundle.length);
   final phraseC = phrase.toNativeUtf8();
   final codeC = recoveryCode.toNativeUtf8();
@@ -296,17 +303,30 @@ Uint8List exportSovereignRecoveryCertificate(
   final errOut = calloc<Pointer<Utf8>>();
   try {
     bundleBuf.asTypedList(bundle.length).setAll(0, bundle);
-    final rc = ffi.veilSovereignRecoveryCertificateExportZeroize(
-      bundleBuf,
-      bundle.length,
-      phraseC.cast<Uint8>(),
-      phraseC.length,
-      codeC.cast<Uint8>(),
-      codeC.length,
-      certificateOut,
-      certificateLenOut,
-      errOut,
-    );
+    final rc = protection == 1
+        ? ffi.veilSovereignRecoveryCertificateExportZeroize(
+            bundleBuf,
+            bundle.length,
+            phraseC.cast<Uint8>(),
+            phraseC.length,
+            codeC.cast<Uint8>(),
+            codeC.length,
+            certificateOut,
+            certificateLenOut,
+            errOut,
+          )
+        : ffi.veilSovereignRecoveryCertificateExportProtectedZeroize(
+            bundleBuf,
+            bundle.length,
+            phraseC.cast<Uint8>(),
+            phraseC.length,
+            codeC.cast<Uint8>(),
+            codeC.length,
+            protection,
+            certificateOut,
+            certificateLenOut,
+            errOut,
+          );
     if (rc != ffi.veilOk) {
       throw VeilException(_takeError(errOut), code: rc);
     }
