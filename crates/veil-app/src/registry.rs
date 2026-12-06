@@ -22,7 +22,7 @@
 use std::{
     collections::HashMap,
     sync::{Arc, Mutex},
-    time::{SystemTime, UNIX_EPOCH},
+    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 
 use tokio::sync::mpsc;
@@ -238,16 +238,90 @@ pub struct AppDeliveryPermit {
 struct RegistryInner {
     endpoints: HashMap<EndpointKey, EndpointSlot>,
     next_generation: EndpointGen,
-    /// How many messages have been dropped for an endpoint nobody registered,
-    /// per key. See the `else` branch of [`AppRegistry::send_to`]: that case
-    /// used to be a bare `false` — the only one of the three failure modes
-    /// that said nothing at all, while "channel full" and "channel closed"
-    /// both warn.
-    ///
-    /// Counted rather than logged every time: real-time media arrives around
-    /// fifty frames a second, and an unthrottled warning would bury the log it
-    /// is meant to explain.
-    unroutable: HashMap<EndpointKey, u64>,
+    delivery_failures: DeliveryFailureJournal,
+}
+
+/// A process-local registry retains only one counter and cadence per failure
+/// reason. Addresses of retired or absent applications cannot accumulate in
+/// diagnostics across a long session. Keep the first reason immediately
+/// visible, then summarize repeated refusals without per-frame warning I/O.
+const DELIVERY_FAILURE_LOG_INTERVAL: Duration = Duration::from_secs(5);
+
+#[derive(Clone, Copy, Debug)]
+enum DeliveryFailureKind {
+    Missing,
+    Full,
+    Closed,
+}
+
+impl DeliveryFailureKind {
+    fn outcome(self) -> LocalDeliveryOutcome {
+        match self {
+            Self::Missing | Self::Closed => LocalDeliveryOutcome::Unavailable,
+            Self::Full => LocalDeliveryOutcome::Busy,
+        }
+    }
+
+    fn label(self) -> &'static str {
+        match self {
+            Self::Missing => "NO ENDPOINT",
+            Self::Full => "channel full",
+            Self::Closed => "channel closed",
+        }
+    }
+}
+
+#[derive(Debug, Default)]
+struct DeliveryFailureBucket {
+    total: u64,
+    pending: u64,
+    last_log: Option<Instant>,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+struct DeliveryFailureSample {
+    total: u64,
+    since_last: u64,
+}
+
+impl DeliveryFailureBucket {
+    fn observe(&mut self, now: Instant) -> Option<DeliveryFailureSample> {
+        self.total = self.total.saturating_add(1);
+        self.pending = self.pending.saturating_add(1);
+        if self
+            .last_log
+            .is_some_and(|last| now.saturating_duration_since(last) < DELIVERY_FAILURE_LOG_INTERVAL)
+        {
+            return None;
+        }
+        self.last_log = Some(now);
+        Some(DeliveryFailureSample {
+            total: self.total,
+            since_last: std::mem::take(&mut self.pending),
+        })
+    }
+}
+
+#[derive(Debug, Default)]
+struct DeliveryFailureJournal {
+    missing: DeliveryFailureBucket,
+    full: DeliveryFailureBucket,
+    closed: DeliveryFailureBucket,
+}
+
+impl DeliveryFailureJournal {
+    fn observe(
+        &mut self,
+        kind: DeliveryFailureKind,
+        now: Instant,
+    ) -> Option<DeliveryFailureSample> {
+        let bucket = match kind {
+            DeliveryFailureKind::Missing => &mut self.missing,
+            DeliveryFailureKind::Full => &mut self.full,
+            DeliveryFailureKind::Closed => &mut self.closed,
+        };
+        bucket.observe(now)
+    }
 }
 
 impl AppEndpointRegistry {
@@ -587,28 +661,29 @@ impl AppEndpointRegistry {
             app_id,
             endpoint_id,
         };
-        let inner = lock!(self.inner);
-        let slot = inner.endpoints.get(&key)?;
-        let permit = match slot.sender.clone().try_reserve_owned() {
-            Ok(permit) => permit,
-            Err(error) => {
-                if let Some(metrics) = &self.metrics {
-                    match error {
-                        mpsc::error::TrySendError::Full(_) => metrics.inc_app_msg_channel_full(),
-                        mpsc::error::TrySendError::Closed(_) => {
-                            metrics.inc_app_msg_channel_closed()
-                        }
-                    }
-                }
-                return None;
-            }
+        let mut inner = lock!(self.inner);
+        let reservation = match inner.endpoints.get(&key) {
+            Some(slot) => match slot.sender.clone().try_reserve_owned() {
+                Ok(permit) => Ok((slot.generation, permit)),
+                Err(mpsc::error::TrySendError::Full(_)) => Err(DeliveryFailureKind::Full),
+                Err(mpsc::error::TrySendError::Closed(_)) => Err(DeliveryFailureKind::Closed),
+            },
+            None => Err(DeliveryFailureKind::Missing),
         };
-        Some(AppDeliveryPermit {
-            key,
-            generation: slot.generation,
-            registry: Arc::clone(&self.inner),
-            permit,
-        })
+        match reservation {
+            Ok((generation, permit)) => Some(AppDeliveryPermit {
+                key,
+                generation,
+                registry: Arc::clone(&self.inner),
+                permit,
+            }),
+            Err(kind) => {
+                let sample = inner.delivery_failures.observe(kind, Instant::now());
+                drop(inner);
+                self.report_delivery_failure(key, kind, sample);
+                None
+            }
+        }
     }
 
     /// Admit a delivery event to the current endpoint. A reservation must
@@ -684,55 +759,47 @@ impl AppEndpointRegistry {
     }
 
     fn try_send_to(&self, key: EndpointKey, msg: AppMessage) -> LocalDeliveryOutcome {
-        let inner = lock!(self.inner);
-        if let Some(slot) = inner.endpoints.get(&key) {
-            let tx = &slot.sender;
-            match tx.try_send(msg) {
-                Ok(()) => LocalDeliveryOutcome::Accepted,
-                Err(tokio::sync::mpsc::error::TrySendError::Full(_)) => {
-                    let app_hex = veil_util::bytes_to_hex(&key.app_id);
-                    log::warn!(
-                        "app_endpoint: channel full — dropping message for app_id={app_hex} endpoint_id={}",
-                        key.endpoint_id,
-                    );
-                    if let Some(m) = &self.metrics {
-                        m.inc_app_msg_channel_full();
-                    }
-                    LocalDeliveryOutcome::Busy
-                }
-                Err(tokio::sync::mpsc::error::TrySendError::Closed(_)) => {
-                    let app_hex = veil_util::bytes_to_hex(&key.app_id);
-                    log::warn!(
-                        "app_endpoint: channel closed — dropping message for app_id={app_hex} endpoint_id={}",
-                        key.endpoint_id,
-                    );
-                    if let Some(m) = &self.metrics {
-                        m.inc_app_msg_channel_closed();
-                    }
-                    LocalDeliveryOutcome::Unavailable
-                }
+        let mut inner = lock!(self.inner);
+        let kind = match inner.endpoints.get(&key) {
+            Some(slot) => match slot.sender.try_send(msg) {
+                Ok(()) => return LocalDeliveryOutcome::Accepted,
+                Err(mpsc::error::TrySendError::Full(_)) => DeliveryFailureKind::Full,
+                Err(mpsc::error::TrySendError::Closed(_)) => DeliveryFailureKind::Closed,
+            },
+            None => DeliveryFailureKind::Missing,
+        };
+        let sample = inner.delivery_failures.observe(kind, Instant::now());
+        drop(inner);
+        self.report_delivery_failure(key, kind, sample);
+        kind.outcome()
+    }
+
+    /// The counters record every refusal; only warning output is sampled.
+    /// Run external metrics/log sinks after releasing the endpoint mutex:
+    /// a slow log sink must not block unrelated registry operations.
+    fn report_delivery_failure(
+        &self,
+        key: EndpointKey,
+        kind: DeliveryFailureKind,
+        sample: Option<DeliveryFailureSample>,
+    ) {
+        if let Some(metrics) = &self.metrics {
+            match kind {
+                DeliveryFailureKind::Full => metrics.inc_app_msg_channel_full(),
+                DeliveryFailureKind::Closed => metrics.inc_app_msg_channel_closed(),
+                DeliveryFailureKind::Missing => {}
             }
-        } else {
-            // NOT REGISTERED. This is where inbound media went to die: the
-            // node received the frames, had no endpoint to hand them to, and
-            // dropped them without a word — so the engine reported
-            // `packets_received=0` and every layer above it looked healthy
-            // while sending worked perfectly, because sending needs no
-            // registration (report19 follow-up, 2026-08-30).
-            let mut inner = inner;
-            let seen = inner.unroutable.entry(key).or_insert(0);
-            *seen += 1;
-            let count = *seen;
-            if count == 1 || count.is_multiple_of(500) {
-                log::warn!(
-                    "app_endpoint: NO ENDPOINT — dropped {count} message(s) for \
-                     app_id={} endpoint_id={}; nothing is registered to receive \
-                     them",
-                    veil_util::bytes_to_hex(&key.app_id),
-                    key.endpoint_id,
-                );
-            }
-            LocalDeliveryOutcome::Unavailable
+        }
+        if let Some(sample) = sample {
+            log::warn!(
+                "app_endpoint: {} — {} refused delivery attempt(s) since previous report, total={}; \
+                 latest app_id={} endpoint_id={}",
+                kind.label(),
+                sample.since_last,
+                sample.total,
+                veil_util::bytes_to_hex(&key.app_id),
+                key.endpoint_id,
+            );
         }
     }
 
@@ -963,6 +1030,109 @@ impl Drop for EndpointHandle {
 mod tests {
     use super::*;
     use veil_proto::app::{AppDataPayload, AppSendPayload};
+
+    #[test]
+    fn failure_journal_keeps_exact_totals_and_independent_warning_cadences() {
+        let now = Instant::now();
+        let mut journal = DeliveryFailureJournal::default();
+        for kind in [
+            DeliveryFailureKind::Missing,
+            DeliveryFailureKind::Full,
+            DeliveryFailureKind::Closed,
+        ] {
+            assert_eq!(
+                journal.observe(kind, now),
+                Some(DeliveryFailureSample {
+                    total: 1,
+                    since_last: 1,
+                })
+            );
+            assert_eq!(journal.observe(kind, now + Duration::from_secs(1)), None);
+            assert_eq!(journal.observe(kind, now + Duration::from_secs(2)), None);
+            assert_eq!(
+                journal.observe(kind, now + DELIVERY_FAILURE_LOG_INTERVAL),
+                Some(DeliveryFailureSample {
+                    total: 4,
+                    since_last: 3
+                })
+            );
+        }
+        assert_eq!(journal.missing.total, 4);
+        assert_eq!(journal.full.total, 4);
+        assert_eq!(journal.closed.total, 4);
+        assert_eq!(journal.full.pending, 0);
+        // Counters are process-lifetime diagnostics, not ring indices.
+        let mut long_lived = DeliveryFailureBucket {
+            total: u64::MAX,
+            pending: u64::MAX,
+            last_log: None,
+        };
+        assert_eq!(
+            long_lived.observe(now),
+            Some(DeliveryFailureSample {
+                total: u64::MAX,
+                since_last: u64::MAX
+            })
+        );
+    }
+
+    #[test]
+    fn delivery_refusals_keep_exact_metrics_and_report_outside_registry_lock() {
+        use std::sync::atomic::{AtomicU64, Ordering};
+        struct Metrics {
+            registry: Arc<Mutex<RegistryInner>>,
+            full: AtomicU64,
+            closed: AtomicU64,
+        }
+        impl AppMetrics for Metrics {
+            fn inc_app_msg_channel_full(&self) {
+                assert!(self.registry.try_lock().is_ok());
+                self.full.fetch_add(1, Ordering::Relaxed);
+            }
+            fn inc_app_msg_channel_closed(&self) {
+                assert!(self.registry.try_lock().is_ok());
+                self.closed.fetch_add(1, Ordering::Relaxed);
+            }
+        }
+        let registry = AppEndpointRegistry::new();
+        let metrics = Arc::new(Metrics {
+            registry: Arc::clone(&registry.inner),
+            full: AtomicU64::new(0),
+            closed: AtomicU64::new(0),
+        });
+        let registry = registry.with_metrics(metrics.clone());
+        let app = sample_app_id();
+        let send = || {
+            registry.route_local_ipc_deliver(
+                [1; 32],
+                [2; 32],
+                app,
+                1,
+                veil_bufpool::pooled_shared_from_vec(b"normal message".to_vec()),
+            )
+        };
+        assert_eq!(send(), LocalDeliveryOutcome::Unavailable);
+        assert!(registry.reserve_delivery(app, 1).is_none());
+
+        let (_handle, mut rx) = registry.register(app, 1, 1);
+        assert_eq!(send(), LocalDeliveryOutcome::Accepted);
+        assert_eq!(send(), LocalDeliveryOutcome::Busy);
+        assert!(registry.reserve_delivery(app, 1).is_none());
+        assert!(rx.try_recv().is_ok());
+        assert!(registry.reserve_delivery(app, 1).is_some());
+        assert_eq!(send(), LocalDeliveryOutcome::Accepted);
+        assert!(rx.try_recv().is_ok());
+
+        drop(rx);
+        assert_eq!(send(), LocalDeliveryOutcome::Unavailable);
+        assert!(registry.reserve_delivery(app, 1).is_none());
+        assert_eq!(metrics.full.load(Ordering::Relaxed), 2);
+        assert_eq!(metrics.closed.load(Ordering::Relaxed), 2);
+        let guard = registry.inner.lock().unwrap();
+        assert_eq!(guard.delivery_failures.missing.total, 2);
+        assert_eq!(guard.delivery_failures.full.total, 2);
+        assert_eq!(guard.delivery_failures.closed.total, 2);
+    }
 
     #[test]
     fn delivery_reservation_requires_the_same_endpoint_generation() {
