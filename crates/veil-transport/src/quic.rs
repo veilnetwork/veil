@@ -777,7 +777,14 @@ fn build_quic_server_config(
     Ok(server_config)
 }
 
-fn build_client_endpoint(bind_addr: std::net::SocketAddr) -> Result<quinn::Endpoint> {
+fn quic_requires_outbound_pin(remote_addr: std::net::SocketAddr) -> bool {
+    !remote_addr.ip().to_canonical().is_loopback()
+}
+
+fn build_client_endpoint(
+    bind_addr: std::net::SocketAddr,
+    pin_outbound: bool,
+) -> Result<quinn::Endpoint> {
     use socket2::{Domain, Protocol, Socket, Type};
     use veil_util::outbound_interface::{SocketFamilies, configure_outbound_socket};
 
@@ -797,7 +804,9 @@ fn build_client_endpoint(bind_addr: std::net::SocketAddr) -> Result<quinn::Endpo
     } else {
         SocketFamilies::V4
     };
-    configure_outbound_socket(&socket, families)?;
+    if pin_outbound {
+        configure_outbound_socket(&socket, families)?;
+    }
     socket.bind(&bind_addr.into())?;
     let socket: std::net::UdpSocket = socket.into();
     socket.set_nonblocking(true)?;
@@ -839,14 +848,16 @@ pub async fn promote_punched_quic(
     let alpn = Vec::new();
     let server_config = build_quic_server_config(&ctx, alpn.clone())?;
     let std_socket = socket.into_std()?;
-    veil_util::outbound_interface::configure_outbound_socket(
-        &std_socket,
-        if remote_addr.is_ipv4() {
-            veil_util::outbound_interface::SocketFamilies::V4
-        } else {
-            veil_util::outbound_interface::SocketFamilies::V6
-        },
-    )?;
+    if quic_requires_outbound_pin(remote_addr) {
+        veil_util::outbound_interface::configure_outbound_socket(
+            &std_socket,
+            if remote_addr.is_ipv4() {
+                veil_util::outbound_interface::SocketFamilies::V4
+            } else {
+                veil_util::outbound_interface::SocketFamilies::V6
+            },
+        )?;
+    }
     let mut endpoint = build_punched_endpoint(std_socket, server_config)?;
     endpoint.set_default_client_config(build_quic_client_config(&ctx, alpn)?);
 
@@ -938,16 +949,37 @@ async fn connect_native_quic(
     sni: Option<&str>,
     alpn: Vec<Vec<u8>>,
 ) -> Result<(quinn::Endpoint, std::net::SocketAddr, quinn::Connection)> {
-    let mut endpoint = build_client_endpoint(ctx.quic.bind_addr)?;
-    endpoint.set_server_config(Some(build_quic_server_config(ctx, alpn.clone())?));
-    endpoint.set_default_client_config(build_quic_client_config(ctx, alpn)?);
     let remote_addrs = resolve_remote_addr(ctx, host, port).await?;
+    let server_config = build_quic_server_config(ctx, alpn.clone())?;
+    let client_config = build_quic_client_config(ctx, alpn)?;
     // Try all resolved addresses (IPv4 + IPv6), not just the first.
     let mut last_err = None;
+    let mut active: Option<(bool, quinn::Endpoint)> = None;
     for &remote_addr in &remote_addrs {
+        // Windows' external-interface pin is necessary for non-loopback
+        // traffic, but forces a wildcard-bound UDP socket off the loopback
+        // route when the destination is local. Keep the two policies separate,
+        // including when DNS supplies both kinds of address.
+        let pin = cfg!(windows) && quic_requires_outbound_pin(remote_addr);
+        if active.as_ref().is_none_or(|(previous, _)| *previous != pin) {
+            drop(active.take());
+            let mut endpoint = match build_client_endpoint(ctx.quic.bind_addr, pin) {
+                Ok(endpoint) => endpoint,
+                Err(error) => {
+                    last_err = Some(error);
+                    continue;
+                }
+            };
+            endpoint.set_server_config(Some(server_config.clone()));
+            endpoint.set_default_client_config(client_config.clone());
+            active = Some((pin, endpoint));
+        }
+        let Some((_, endpoint)) = active.as_ref() else {
+            continue;
+        };
         match endpoint.connect(remote_addr, ctx.effective_sni(sni, host)) {
             Ok(connecting) => match timeout(ctx.quic.connect_timeout, connecting).await {
-                Ok(Ok(connection)) => return Ok((endpoint, remote_addr, connection)),
+                Ok(Ok(connection)) => return Ok((endpoint.clone(), remote_addr, connection)),
                 Ok(Err(e)) => last_err = Some(TransportError::from(e)),
                 Err(_) => last_err = Some(connect_timeout(ctx.quic.connect_timeout)),
             },
@@ -1266,6 +1298,64 @@ mod tests {
         let user = vec![b"my-test-proto".to_vec()];
         let effective = effective_quic_alpn(user.clone());
         assert_eq!(effective, user);
+    }
+
+    #[test]
+    fn loopback_uses_local_routing_and_other_destinations_keep_the_pin() {
+        for address in ["127.0.0.1:1", "[::1]:1", "[::ffff:127.0.0.1]:1"] {
+            assert!(!quic_requires_outbound_pin(address.parse().unwrap()));
+        }
+        for address in ["192.0.2.1:1", "[2001:db8::1]:1"] {
+            assert!(quic_requires_outbound_pin(address.parse().unwrap()));
+        }
+    }
+
+    #[tokio::test]
+    async fn ordinary_quic_loopback_roundtrip() {
+        use std::time::Duration;
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        for bind in ["127.0.0.1", "0.0.0.0"] {
+            let ctx = Arc::new(TransportContext::for_debug().unwrap());
+            let listener = QuicTransport
+                .bind(
+                    &TransportUri::parse(&format!("quic://{bind}:0")).unwrap(),
+                    ctx.clone(),
+                )
+                .await
+                .unwrap();
+            let addr: std::net::SocketAddr = listener.local_addr().parse().unwrap();
+            let target = TransportUri::parse(&format!("quic://127.0.0.1:{}", addr.port())).unwrap();
+            let accept = tokio::spawn(async move {
+                let mut stream = listener.accept().await.unwrap().into_stream().unwrap();
+                let mut buf = [0; 4];
+                stream.read_exact(&mut buf).await.unwrap();
+                assert_eq!(&buf, b"veil");
+                stream.write_all(&buf).await.unwrap();
+                stream.flush().await.unwrap();
+                // The echo must be read before the server retires its stream.
+                let mut ack = [0; 1];
+                stream.read_exact(&mut ack).await.unwrap();
+            });
+            let mut client = QuicTransport
+                .connect(&target, ctx)
+                .await
+                .unwrap()
+                .into_stream()
+                .unwrap();
+            client.write_all(b"veil").await.unwrap();
+            let mut buf = [0; 4];
+            tokio::time::timeout(Duration::from_secs(5), client.read_exact(&mut buf))
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(&buf, b"veil");
+            client.write_all(&[1]).await.unwrap();
+            tokio::time::timeout(Duration::from_secs(5), accept)
+                .await
+                .unwrap()
+                .unwrap();
+        }
     }
 
     #[tokio::test]
