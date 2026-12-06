@@ -6087,6 +6087,40 @@ fn reload_identity_bundle_ready(rt: &NodeRuntime) -> bool {
         && cert.ratchet_x25519_pubkey == rt.identity.mlkem_keys.current_ratchet_pk()
 }
 
+#[tokio::test(flavor = "current_thread")]
+async fn deferred_diagnostic_log_survives_identity_promotion() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("stub.toml");
+    let log = dir.path().join("node.log");
+    let mut stub = veil_cfg::build_stub_config_with_ephemeral_identity(false).unwrap();
+    stub.global.logs = veil_cfg::LogsConfig::File;
+    stub.global.log_file = Some(log.to_string_lossy().into_owned());
+    veil_cfg::save_config(&path, &stub).unwrap();
+    let mut rt = NodeRuntime::start_marked(&path, true, true).await.unwrap();
+    assert!(
+        std::fs::read_to_string(&log)
+            .unwrap()
+            .contains("node.start")
+    );
+
+    let mut real = runtime_config_with_listen();
+    real.peers.clear();
+    real.global.builtin_seed_policy = veil_cfg::BuiltinSeedPolicy::Never;
+    real.global.meeting_points = veil_cfg::MeetingPoints::Only(Vec::new());
+    real.global.logs = stub.global.logs;
+    real.global.log_file = stub.global.log_file;
+    let stopped = rt.take_stop_tasks_context();
+    NodeRuntime::do_stop_tasks(stopped).await;
+    rt.apply_reload_after_stop(real).await.unwrap();
+    assert!(
+        std::fs::read_to_string(&log)
+            .unwrap()
+            .contains("node.reload")
+    );
+    rt.stop().await.unwrap();
+    assert!(std::fs::read_to_string(&log).unwrap().contains("node.stop"));
+}
+
 async fn reload_bundle_without_a_network_repair(deferred: bool) -> (bool, bool) {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("node.toml");

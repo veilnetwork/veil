@@ -3414,6 +3414,28 @@ VeilNode *veil_node_start_deferred(const uint8_t *admin_socket_ptr,
 ;
 #endif
 
+#if defined(VEIL_FFI_NODE_EMBEDDED)
+/**
+ * Start a deferred embedded node with an explicit diagnostic file sink.
+ * Unlike the applied configuration, this selects the logger before the
+ * runtime and its services are constructed. A failure to open the diagnostic
+ * file falls back to the default console sink; it cannot prevent node boot.
+ *
+ * # Safety
+ * Both input pointers must refer to their respective readable UTF-8 byte
+ * lengths. The log path must be an absolute local path selected by the host.
+ * `err_out` (if non-null) must be a writable `*mut c_char` slot.
+ */
+
+VeilNode *veil_node_start_deferred_with_log(const uint8_t *admin_socket_ptr,
+                                            size_t admin_socket_len,
+                                            bool anonymous,
+                                            const uint8_t *log_path_ptr,
+                                            size_t log_path_len,
+                                            char **err_out)
+;
+#endif
+
 #if (defined(VEIL_FFI_NODE_EMBEDDED) && defined(VEIL_FFI_PACKET_TUNNEL))
 /**
  * Start a dedicated, ephemeral Veil node that owns the SOCKS5 upstream for an

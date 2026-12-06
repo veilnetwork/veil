@@ -486,7 +486,7 @@ pub unsafe extern "C" fn veil_node_start(
     }
     // Config-file mode carries its own `[anonymity]` in that file — the stub
     // `anonymous` flag only applies to the deferred (config-less) boot.
-    start_thread(Some(path), None, None, false, err_out)
+    start_thread(Some(path), None, None, false, None, err_out)
 }
 
 /// Start an embedded node in deferred-init mode: it boots under an ephemeral
@@ -514,6 +514,59 @@ pub unsafe extern "C" fn veil_node_start_deferred(
     admin_socket_ptr: *const u8,
     admin_socket_len: size_t,
     anonymous: bool,
+    err_out: *mut *mut c_char,
+) -> *mut VeilNode {
+    unsafe { start_deferred_impl(admin_socket_ptr, admin_socket_len, anonymous, None, err_out) }
+}
+
+/// Start a deferred embedded node with an explicit diagnostic file sink.
+/// Unlike the applied configuration, this selects the logger before the
+/// runtime and its services are constructed. A failure to open the diagnostic
+/// file falls back to the default console sink; it cannot prevent node boot.
+///
+/// # Safety
+/// Both input pointers must refer to their respective readable UTF-8 byte
+/// lengths. The log path must be an absolute local path selected by the host.
+/// `err_out` (if non-null) must be a writable `*mut c_char` slot.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn veil_node_start_deferred_with_log(
+    admin_socket_ptr: *const u8,
+    admin_socket_len: size_t,
+    anonymous: bool,
+    log_path_ptr: *const u8,
+    log_path_len: size_t,
+    err_out: *mut *mut c_char,
+) -> *mut VeilNode {
+    // Match the platform's maximum path scale, and refuse malformed input
+    // before constructing an owned path or accessing the filesystem.
+    if log_path_len == 0 || log_path_len > 32 * 1024 {
+        unsafe { set_err(err_out, "invalid diagnostic log path length") };
+        return std::ptr::null_mut();
+    }
+    let Some(log_path) = (unsafe { read_arg(log_path_ptr, log_path_len, "log_path", err_out) })
+    else {
+        return std::ptr::null_mut();
+    };
+    if log_path.contains('\0') || !Path::new(&log_path).is_absolute() {
+        unsafe { set_err(err_out, "diagnostic log path must be absolute") };
+        return std::ptr::null_mut();
+    }
+    unsafe {
+        start_deferred_impl(
+            admin_socket_ptr,
+            admin_socket_len,
+            anonymous,
+            Some(log_path),
+            err_out,
+        )
+    }
+}
+
+unsafe fn start_deferred_impl(
+    admin_socket_ptr: *const u8,
+    admin_socket_len: size_t,
+    anonymous: bool,
+    log_file: Option<String>,
     err_out: *mut *mut c_char,
 ) -> *mut VeilNode {
     if admin_socket_ptr.is_null() {
@@ -549,7 +602,14 @@ pub unsafe extern "C" fn veil_node_start_deferred(
         unsafe { set_err(err_out, "admin_socket must use unix:// or tcp://") };
         return std::ptr::null_mut();
     };
-    start_thread(None, Some(endpoint), Some(anchor), anonymous, err_out)
+    start_thread(
+        None,
+        Some(endpoint),
+        Some(anchor),
+        anonymous,
+        log_file,
+        err_out,
+    )
 }
 
 /// Where THIS boot's deferred working directory belongs, given the admin socket
@@ -594,6 +654,7 @@ fn start_thread(
     admin_endpoint: Option<String>,
     admin_socket: Option<PathBuf>,
     anonymous: bool,
+    log_file: Option<String>,
     err_out: *mut *mut c_char,
 ) -> *mut VeilNode {
     let (tx, mut rx) = watch::channel(false);
@@ -647,10 +708,11 @@ fn start_thread(
                         veil_node_runtime::admin::run_embedded_with_shutdown(p, shutdown).await
                     }
                     None => {
-                        veil_node_runtime::admin::run_embedded_deferred_with_shutdown(
+                        veil_node_runtime::admin::run_embedded_deferred_with_log_and_shutdown(
                             thread_admin_endpoint,
                             anonymous,
                             thread_work_dir,
+                            log_file,
                             shutdown,
                         )
                         .await
@@ -2010,6 +2072,65 @@ mod tests {
             deferred_work_dir_for(Some(first.as_path())).is_some(),
             cfg!(target_os = "android")
         );
+    }
+
+    #[test]
+    fn deferred_diagnostic_log_file_is_selected_at_startup() {
+        use veil_node_runtime::admin::{AdminCommand, AdminResult, send_request};
+
+        // The same authenticated TCP admin backend used on Windows, without
+        // depending on a Unix-domain socket or a public bootstrap service.
+        for writable in [true, false] {
+            let dir = tempfile::tempdir().unwrap();
+            let endpoint = format!("tcp://127.0.0.1:0?runtime_dir={}", dir.path().display());
+            let log_path = if writable {
+                dir.path().join("node diagnostic.log")
+            } else {
+                dir.path().join("missing").join("node.log")
+            };
+            let log_path_str = log_path.to_str().unwrap();
+            let mut err = std::ptr::null_mut();
+            let node = unsafe {
+                veil_node_start_deferred_with_log(
+                    endpoint.as_ptr(),
+                    endpoint.len(),
+                    false,
+                    log_path_str.as_ptr(),
+                    log_path_str.len(),
+                    &mut err,
+                )
+            };
+            assert!(!node.is_null());
+            assert!(err.is_null());
+            let rt = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .unwrap();
+            let anchor = dir.path().join("admin.anchor");
+            let ready = rt.block_on(async {
+                tokio::time::timeout(Duration::from_secs(15), async {
+                    loop {
+                        if let Ok(response) = send_request(&anchor, AdminCommand::Health).await {
+                            if matches!(response.result, Some(AdminResult::Health(_))) {
+                                break;
+                            }
+                        }
+                        tokio::time::sleep(Duration::from_millis(50)).await;
+                    }
+                })
+                .await
+                .is_ok()
+            });
+            unsafe { veil_node_stop(node) };
+            assert!(ready, "diagnostic logging must not block deferred boot");
+            if writable {
+                let log = std::fs::read_to_string(&log_path).unwrap();
+                assert!(log.contains("node.start"), "{log}");
+                assert!(log.contains("node.stop"), "{log}");
+            } else {
+                assert!(!log_path.exists());
+            }
+        }
     }
 
     #[test]

@@ -65,7 +65,24 @@ impl NodeRuntime {
             )));
         }
 
-        let logger = Arc::new(veil_cfg::observability_glue::logger_from_config(&config)?);
+        let logger = Arc::new(
+            match veil_cfg::observability_glue::logger_from_config(&config) {
+                Ok(logger) => logger,
+                Err(error)
+                    if ephemeral_identity && config.global.logs == veil_cfg::LogsConfig::File =>
+                {
+                    // A diagnostic sink requested by an embedded host is optional.
+                    // A disk error must not stop an otherwise usable identity from
+                    // opening. Keep the normal CLI's explicit file policy strict.
+                    config.global.logs = veil_cfg::LogsConfig::Stderr;
+                    config.global.log_file = None;
+                    let logger = veil_cfg::observability_glue::logger_from_config(&config)?;
+                    logger.warn("node.diagnostic_log_unavailable", error.to_string());
+                    logger
+                }
+                Err(error) => return Err(error.into()),
+            },
+        );
 
         #[cfg(windows)]
         if let Err(error) = veil_util::outbound_interface::pin_current_default_interfaces() {

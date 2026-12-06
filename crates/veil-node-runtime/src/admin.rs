@@ -1344,6 +1344,7 @@ where
         admin_endpoint,
         anonymous,
         work_dir,
+        None,
         external_shutdown,
         ProcessSignals::Register,
     )
@@ -1363,10 +1364,33 @@ pub async fn run_embedded_deferred_with_shutdown<F>(
 where
     F: std::future::Future<Output = ()> + Send + 'static,
 {
+    run_embedded_deferred_with_log_and_shutdown(
+        admin_endpoint,
+        anonymous,
+        work_dir,
+        None,
+        external_shutdown,
+    )
+    .await
+}
+
+/// Same embedded lifecycle, with an optional host-selected diagnostic sink.
+/// The logger is constructed at boot, not replaced by the later promotion.
+pub async fn run_embedded_deferred_with_log_and_shutdown<F>(
+    admin_endpoint: Option<String>,
+    anonymous: bool,
+    work_dir: Option<PathBuf>,
+    log_file: Option<String>,
+    external_shutdown: F,
+) -> Result<()>
+where
+    F: std::future::Future<Output = ()> + Send + 'static,
+{
     run_deferred_with_shutdown(
         admin_endpoint,
         anonymous,
         work_dir,
+        log_file,
         external_shutdown,
         ProcessSignals::PreserveHost,
     )
@@ -1382,6 +1406,7 @@ async fn run_deferred_with_shutdown<F>(
     admin_endpoint: Option<String>,
     anonymous: bool,
     work_dir: Option<PathBuf>,
+    log_file: Option<String>,
     external_shutdown: F,
     signals: ProcessSignals,
 ) -> Result<()>
@@ -1399,6 +1424,10 @@ where
     // is used.
     if let Some(endpoint) = &admin_endpoint {
         stub_config.global.admin_socket = Some(endpoint.clone());
+    }
+    if let Some(path) = log_file {
+        stub_config.global.logs = veil_cfg::LogsConfig::File;
+        stub_config.global.log_file = Some(path);
     }
 
     // Per-run temp working dir (mlkem.key + future identity_document.bin land
