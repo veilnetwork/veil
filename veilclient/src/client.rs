@@ -762,12 +762,34 @@ pub(crate) const WRITE_DEADLINE: std::time::Duration = std::time::Duration::from
 /// reading AND a full kernel buffer, which is not something a test can stage
 /// portably.
 pub(crate) async fn run_writer_task<W: tokio::io::AsyncWrite + Unpin>(
+    wh: W,
+    rx: mpsc::Receiver<IpcWriterFrame>,
+) {
+    run_writer_task_with_batching(wh, rx, cfg!(windows)).await
+}
+
+/// Only bounded reliable STREAM_DATA frames may share a local write. Other
+/// frames, particularly deadline-bearing media or requests, are barriers.
+/// The bytes are still independent IPC frames, not a new wire protocol.
+fn can_batch_stream_data(frame: &IpcWriterFrame) -> bool {
+    const BATCH_FRAME_LIMIT: usize = 4096;
+    frame.deadline.is_none()
+        && frame.prewrite_expirations.is_none()
+        && frame.len() <= BATCH_FRAME_LIMIT
+        && codec::decode_header(frame).is_ok_and(|header| {
+            header.family == FrameFamily::LocalApp as u8
+                && header.msg_type == LocalAppMsg::StreamData as u16
+                && header.body_len as usize + veil_proto::HEADER_SIZE == frame.len()
+        })
+}
+
+async fn run_writer_task_with_batching<W: tokio::io::AsyncWrite + Unpin>(
     mut wh: W,
     mut rx: mpsc::Receiver<IpcWriterFrame>,
+    batch_stream_data: bool,
 ) {
-    /// Cap on frames drained in one batch — bounds the worst-case syscall
-    /// size at writev-style concat and keeps tail-latency for interactive
-    /// frames bounded.
+    /// Cap on frames drained in one batch — at most 64 KiB of bounded local
+    /// stream frames, with no timer, new queue or waiting for a full batch.
     const DRAIN_CAP: usize = 16;
 
     while let Some(first) = rx.recv().await {
@@ -785,7 +807,34 @@ pub(crate) async fn run_writer_task<W: tokio::io::AsyncWrite + Unpin>(
             }
         }
         let mut failed = false;
-        for f in frames {
+        let mut frames = frames.into_iter().peekable();
+        while let Some(f) = frames.next() {
+            // Windows Named Pipes can only retain one outstanding write.
+            // Submit an already-queued run of stream frames together rather
+            // than requiring an I/O completion for every individual frame.
+            // Never cross a control/deadline barrier, or await more frames.
+            if batch_stream_data
+                && can_batch_stream_data(&f)
+                && frames.peek().is_some_and(can_batch_stream_data)
+            {
+                let mut batch = f.bytes;
+                while frames.peek().is_some_and(can_batch_stream_data) {
+                    // The preceding peek is from this same iterator.
+                    batch.extend_from_slice(&frames.next().unwrap().bytes);
+                }
+                // These are solely STREAM_DATA, not the sealed send/RT
+                // frames whose individual writer events are traced below.
+                // A partial/error/timeout closes IPC exactly as for one
+                // frame; retrying a suffix would corrupt the ordered stream.
+                if !matches!(
+                    tokio::time::timeout(WRITE_DEADLINE, wh.write_all(&batch)).await,
+                    Ok(Ok(()))
+                ) {
+                    failed = true;
+                    break;
+                }
+                continue;
+            }
             if f.deadline
                 .is_some_and(|at| tokio::time::Instant::now() >= at)
             {
@@ -4674,6 +4723,187 @@ mod tests {
             .await
             .expect("the task ends when its channel closes")
             .expect("no panic");
+    }
+
+    /// Record each native write invocation, not merely the final byte stream,
+    /// to distinguish coalescing from the older drain-with-separate-writes.
+    struct RecordingWriter {
+        writes: Arc<std::sync::Mutex<Vec<Vec<u8>>>>,
+        // Optional first-write prefix followed by I/O error.
+        fail_after: Option<usize>,
+        shut_down: Arc<std::sync::atomic::AtomicBool>,
+    }
+
+    impl tokio::io::AsyncWrite for RecordingWriter {
+        fn poll_write(
+            mut self: std::pin::Pin<&mut Self>,
+            _cx: &mut std::task::Context<'_>,
+            buf: &[u8],
+        ) -> std::task::Poll<std::io::Result<usize>> {
+            let count = match self.fail_after {
+                Some(0) => {
+                    return std::task::Poll::Ready(Err(std::io::ErrorKind::BrokenPipe.into()));
+                }
+                Some(n) => {
+                    let n = n.min(buf.len());
+                    self.fail_after = Some(self.fail_after.unwrap() - n);
+                    n
+                }
+                None => buf.len(),
+            };
+            self.writes.lock().unwrap().push(buf[..count].to_vec());
+            std::task::Poll::Ready(Ok(count))
+        }
+
+        fn poll_flush(
+            self: std::pin::Pin<&mut Self>,
+            _cx: &mut std::task::Context<'_>,
+        ) -> std::task::Poll<std::io::Result<()>> {
+            std::task::Poll::Ready(Ok(()))
+        }
+
+        fn poll_shutdown(
+            self: std::pin::Pin<&mut Self>,
+            _cx: &mut std::task::Context<'_>,
+        ) -> std::task::Poll<std::io::Result<()>> {
+            self.shut_down
+                .store(true, std::sync::atomic::Ordering::Relaxed);
+            std::task::Poll::Ready(Ok(()))
+        }
+    }
+
+    fn stream_writer_frame(byte: u8) -> IpcWriterFrame {
+        encode_frame(
+            LocalAppMsg::StreamData as u16,
+            &veil_proto::StreamDataPayload {
+                stream_id: 7,
+                data: vec![byte; 2048],
+            }
+            .encode(),
+        )
+        .into()
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn writer_batches_only_adjacent_stream_frames_without_crossing_barriers() {
+        use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+        let writes = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let shut_down = Arc::new(AtomicBool::new(false));
+        let (tx, rx) = mpsc::channel(64);
+        let mut expected = Vec::new();
+        for i in 0..20 {
+            let f = stream_writer_frame(i);
+            expected.push(f.bytes.clone());
+            tx.send(f).await.unwrap();
+        }
+        let control: IpcWriterFrame = encode_frame(
+            LocalAppMsg::StreamClose as u16,
+            &veil_proto::StreamClosePayload { stream_id: 7 }.encode(),
+        )
+        .into();
+        expected.push(control.bytes.clone());
+        tx.send(control).await.unwrap();
+        let f = stream_writer_frame(21);
+        expected.push(f.bytes.clone());
+        tx.send(f).await.unwrap();
+        // Even an otherwise eligible stream frame with a deadline is a
+        // barrier. Verify that the expired frame is not written in the batch.
+        let counter = Arc::new(AtomicU64::new(0));
+        let mut expired = stream_writer_frame(22);
+        expired.deadline = Some(tokio::time::Instant::now());
+        expired.prewrite_expirations = Some(counter.clone());
+        tx.send(expired).await.unwrap();
+        for i in [23, 24] {
+            let f = stream_writer_frame(i);
+            expected.push(f.bytes.clone());
+            tx.send(f).await.unwrap();
+        }
+        drop(tx);
+        run_writer_task_with_batching(
+            RecordingWriter {
+                writes: writes.clone(),
+                fail_after: None,
+                shut_down: shut_down.clone(),
+            },
+            rx,
+            true,
+        )
+        .await;
+        let got = writes.lock().unwrap();
+        assert_eq!(got.concat(), expected.concat());
+        assert_eq!(
+            got.as_slice(),
+            [
+                expected[..16].concat(),
+                expected[16..20].concat(),
+                expected[20].clone(),
+                expected[21].clone(),
+                expected[22..24].concat(),
+            ]
+        );
+        assert!(got.iter().all(|b| b.len() <= 64 * 1024));
+        assert_eq!(counter.load(Ordering::Relaxed), 1);
+        assert!(shut_down.load(Ordering::Relaxed));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn writer_batch_partial_failure_retires_connection_without_retrying() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        let writes = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let shut_down = Arc::new(AtomicBool::new(false));
+        let (tx, rx) = mpsc::channel(8);
+        let f = stream_writer_frame(1);
+        let expected_prefix = f.bytes[..31].to_vec();
+        tx.send(f).await.unwrap();
+        tx.send(stream_writer_frame(2)).await.unwrap();
+        tx.send(stream_writer_frame(3)).await.unwrap();
+        drop(tx);
+        run_writer_task_with_batching(
+            RecordingWriter {
+                writes: writes.clone(),
+                fail_after: Some(31),
+                shut_down: shut_down.clone(),
+            },
+            rx,
+            true,
+        )
+        .await;
+        assert_eq!(*writes.lock().unwrap(), vec![expected_prefix]);
+        assert!(shut_down.load(Ordering::Relaxed));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn writer_batch_timeout_retires_connection() {
+        let (tx, rx) = mpsc::channel(4);
+        tx.send(stream_writer_frame(1)).await.unwrap();
+        tx.send(stream_writer_frame(2)).await.unwrap();
+        let task = tokio::spawn(run_writer_task_with_batching(StalledWriter, rx, true));
+        tokio::time::timeout(WRITE_DEADLINE * 3, task)
+            .await
+            .expect("a stalled batch must not retain the connection")
+            .unwrap();
+        assert!(tx.is_closed());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn writer_does_not_wait_to_fill_a_batch() {
+        let (tx, rx) = mpsc::channel(4);
+        let (client, mut server) = tokio::io::duplex(8192);
+        let task = tokio::spawn(run_writer_task_with_batching(client, rx, true));
+        let f = stream_writer_frame(1);
+        let expected = f.bytes.clone();
+        tx.send(f).await.unwrap();
+        let mut got = vec![0; expected.len()];
+        tokio::time::timeout(
+            std::time::Duration::from_millis(10),
+            tokio::io::AsyncReadExt::read_exact(&mut server, &mut got),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        assert_eq!(got, expected);
+        drop(tx);
+        task.await.unwrap();
     }
 
     /// audit cycle-6 (P3 review): consume-one FIFO matching must NOT misroute a
