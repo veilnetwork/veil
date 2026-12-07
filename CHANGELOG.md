@@ -2,6 +2,29 @@
 
 ## Unreleased
 
+## v0.11.63 — 2026-12-07
+
+### Added
+
+- Add authenticated recovery certificate protection modes with either a
+  user-selected Argon2id password or an explicitly unprotected bearer file.
+  Reissuing a certificate retains the sovereign identity and node ID.
+- Expose per-player audio gain and native playback rate acknowledgements.
+
+### Fixed
+
+- Keep opposite-direction direct stream numbers disjoint; coalesce bounded
+  receive fragments and report actual direct stream write progress.
+- Bound Windows local IPC stream admission, queued frames and response
+  writes, and keep local QUIC on the intended loopback path.
+- Bound delivery failure diagnostics and report local send admission
+  accurately without discarding unrelated routing intent.
+
+### Security
+
+- Bind stored file pieces to their authenticated address and fix the
+  recovery password KDF costs before processing untrusted certificates.
+
 ## v0.11.62 — 2026-12-06
 
 ### Fixed
