@@ -6458,6 +6458,54 @@ pub mod event_kind {
     /// document, registry, certificate, expired, authorization, negative cache.
     /// Counters are aggregate, not a receipt or a per-message attribution.
     pub const KEY_LOOKUP_FAILURE: u8 = 12;
+    /// Local-only identifier-free stage diagnostics. Version, stage, kind,
+    /// followed by seven big-endian u32 fields. See key_diagnostic_detail.
+    pub const KEY_DIAGNOSTIC_DETAIL: u8 = 13;
+}
+
+/// A lookup stage, never a peer identifier.
+#[repr(u8)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum KeyDiagnosticStage {
+    Document = 1,
+    Registry = 2,
+    Certificate = 3,
+    Publication = 4,
+}
+
+/// Numeric diagnostic layouts. All fields are counts or fixed categories.
+/// Query: selected sessions, admitted queries, value replies, empty replies,
+/// timeouts, closed waiters, nonempty replies rejected by the prefilter.
+/// Selection: candidates, verified candidates, older verified candidates.
+/// Authorization: pending host checkpoint (0/1), ready (0/1).
+/// Publication: live sessions, locally written bundle mask (1/2/4),
+/// all records offered to >=1 live registration, >=3 live registrations.
+/// CertificateRejection: category (1 decode, 2 binding, 3 validity window,
+/// 4 signing key, 5 signature, 6 unsupported/other). Other fields zero.
+#[repr(u8)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum KeyDiagnosticKind {
+    Query = 1,
+    Selection = 2,
+    Authorization = 3,
+    Publication = 4,
+    CertificateRejection = 5,
+}
+
+pub fn key_diagnostic_detail(
+    stage: KeyDiagnosticStage,
+    kind: KeyDiagnosticKind,
+    values: [u32; 7],
+) -> EventPayload {
+    let mut payload = Vec::with_capacity(31);
+    payload.extend_from_slice(&[1, stage as u8, kind as u8]);
+    for value in values {
+        payload.extend_from_slice(&value.to_be_bytes());
+    }
+    EventPayload {
+        kind: event_kind::KEY_DIAGNOSTIC_DETAIL,
+        payload,
+    }
 }
 
 /// Which local send branch refused encryption, without identifying a peer.

@@ -67,6 +67,28 @@ void main() {
       }
     });
 
+    test('stage details validate layout and outcome arithmetic', () {
+      VeilEvent detail(int stage, int kind, List<int> values) {
+        final bytes = ByteData(31)..setUint8(0, 1)..setUint8(1, stage)..setUint8(2, kind);
+        for (var i = 0; i < values.length; i++) {
+          bytes.setUint32(3 + 4 * i, values[i]);
+        }
+        return VeilEvent(kind: VeilEventKind.fromWire(13), rawKind: 13,
+            payload: bytes.buffer.asUint8List());
+      }
+      expect(detail(1, 1, [3, 3, 1, 0, 2, 0, 1]).keyDiagnosticDetail?.values,
+          [3, 3, 1, 0, 2, 0, 1]);
+      expect(detail(3, 2, [3, 2, 1]).keyDiagnosticDetail?.values.take(3), [3, 2, 1]);
+      expect(detail(4, 4, [3, 7, 1, 1]).keyDiagnosticDetail, isNotNull);
+      expect(detail(1, 1, [2, 3, 3]).keyDiagnosticDetail, isNull);
+      expect(detail(1, 1, [3, 3, 1]).keyDiagnosticDetail, isNull);
+      expect(detail(3, 2, [1, 2]).keyDiagnosticDetail, isNull);
+      expect(detail(3, 5, [7]).keyDiagnosticDetail, isNull);
+      expect(detail(4, 4, [3, 8, 1, 1]).keyDiagnosticDetail, isNull);
+      expect(detail(4, 4, [3, 7, 0, 1]).keyDiagnosticDetail, isNull);
+      expect(detail(2, 3, [1, 0]).keyDiagnosticDetail, isNull);
+    });
+
     test('sessionCount decodes BE u16', () {
       final ev = VeilEvent(
         kind: VeilEventKind.sessionsChanged,

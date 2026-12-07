@@ -286,17 +286,20 @@ impl NodeRuntime {
         // the relay-X25519-by-node_id lookup (`RelayKeyResolver`) — they share
         // the same DHT walk + document fetch, so we coerce the single Arc into
         // both trait objects rather than building two.
-        let dht_key_resolver = Arc::new(crate::mlkem_resolver::DhtMlKemEkResolver::new(
-            Arc::clone(&self.dht),
-            Arc::clone(&self.session_tx_registry),
-            Arc::clone(&self.dispatcher.pending_recursive),
-            *self.identity.local_identity.node_id.as_bytes(),
-            Arc::clone(&self.identity.peer_mlkem_keys),
-            Arc::clone(&self.identity.peer_ratchet_keys),
-            Arc::clone(&self.identity.peer_mlkem_certs),
-            Arc::clone(&self.identity.peer_mlkem_cert_store),
-            Arc::clone(&self.logger),
-        ));
+        let dht_key_resolver = Arc::new(
+            crate::mlkem_resolver::DhtMlKemEkResolver::new(
+                Arc::clone(&self.dht),
+                Arc::clone(&self.session_tx_registry),
+                Arc::clone(&self.dispatcher.pending_recursive),
+                *self.identity.local_identity.node_id.as_bytes(),
+                Arc::clone(&self.identity.peer_mlkem_keys),
+                Arc::clone(&self.identity.peer_ratchet_keys),
+                Arc::clone(&self.identity.peer_mlkem_certs),
+                Arc::clone(&self.identity.peer_mlkem_cert_store),
+                Arc::clone(&self.logger),
+            )
+            .with_diagnostic_events(Arc::clone(&self.event_bus)),
+        );
         let mlkem_ek_resolver: Arc<dyn veil_types::MlKemEkResolver> =
             Arc::clone(&dht_key_resolver) as Arc<dyn veil_types::MlKemEkResolver>;
         *self

@@ -123,6 +123,7 @@ enum VeilEventKind {
 
   /// Identifier-free local diagnostics after a key-related send refusal.
   keyLookupFailure(12),
+  keyDiagnosticDetail(13),
   unknown(-1);
 
   const VeilEventKind(this.wireByte);
@@ -185,6 +186,39 @@ class VeilEvent {
     final counts = List<int>.generate(6, (i) => data.getUint32(3 + 4 * i));
     if (present == 0 && counts.any((n) => n != 0)) return null;
     return (reason: reason, counters: present == 1 ? counts : null);
+  }
+
+  /// Bounded local stage observations. No identity, address or key bytes.
+  ({int stage, int kind, List<int> values})? get keyDiagnosticDetail {
+    if (kind != VeilEventKind.keyDiagnosticDetail ||
+        payload.length != 31 ||
+        payload[0] != 1) return null;
+    final stage = payload[1];
+    final type = payload[2];
+    final data = ByteData.sublistView(payload);
+    final values = List<int>.generate(7, (i) => data.getUint32(3 + 4 * i));
+    bool zeroFrom(int i) => values.skip(i).every((v) => v == 0);
+    final valid = switch (type) {
+      1 => stage >= 1 &&
+          stage <= 3 &&
+          values[1] <= values[0] &&
+          values[2] + values[3] + values[4] + values[5] == values[1] &&
+          values[6] <= values[2],
+      2 => stage >= 1 &&
+          stage <= 3 &&
+          values[1] <= values[0] &&
+          values[2] <= values[1] &&
+          zeroFrom(3),
+      3 => stage == 1 && values[0] <= 1 && values[1] <= 1 && zeroFrom(2),
+      4 => stage == 4 &&
+          values[1] <= 7 &&
+          values[2] <= 1 &&
+          values[3] <= values[2] &&
+          zeroFrom(4),
+      5 => stage == 3 && values[0] >= 1 && values[0] <= 6 && zeroFrom(1),
+      _ => false,
+    };
+    return valid ? (stage: stage, kind: type, values: values) : null;
   }
 
   /// Convenience: decode `MOBILE_TIER_CHANGED` payload as a tier byte.

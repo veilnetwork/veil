@@ -129,6 +129,7 @@ impl NodeRuntime {
         // is polled, and shared Notify wakeups are not a first-session witness.
         let mut sessions_rx = self.event_bus.subscribe();
         let logger = Arc::clone(&self.logger);
+        let diagnostic_events = Arc::clone(&self.event_bus);
         // MlKemCert republish needs the node's own ML-KEM ek to re-sign
         // with a fresh validity window each tick.
         let mlkem_keys = Arc::clone(&self.identity.mlkem_keys);
@@ -609,18 +610,22 @@ impl NodeRuntime {
                             if sessions_for_first_publish.read().is_ok_and(|reg| !reg.is_empty()) {
                                 first_network_publish_pending = false;
                             }
+                            let mut local_written = 0u32;
                             // Document.
                             match veil_identity::publish::publish_identity_document(
                                 &sov.document, &publisher,
                             ).await {
-                                Ok(()) => logger.debug(
+                                Ok(()) => {
+                                    local_written |= 1;
+                                    logger.debug(
                                     "node.sovereign_identity.republished",
                                     format!(
                                         "node_id={} valid_until_unix={}",
                                         veil_util::bytes_to_hex(sov.node_id()),
                                         sov.document.valid_until_unix,
                                     ),
-                                ),
+                                );
+                                },
                                 Err(e) => logger.warn(
                                     "node.sovereign_identity.republish_failed",
                                     format!(
@@ -633,14 +638,17 @@ impl NodeRuntime {
                             match veil_identity::publish::publish_instance_registry(
                                 &registry, &publisher,
                             ).await {
-                                Ok(()) => logger.debug(
+                                Ok(()) => {
+                                    local_written |= 2;
+                                    logger.debug(
                                     "node.sovereign_identity.registry_republished",
                                     format!(
                                         "node_id={} reg_version={}",
                                         veil_util::bytes_to_hex(sov.node_id()),
                                         registry.reg_version,
                                     ),
-                                ),
+                                );
+                                },
                                 Err(e) => logger.warn(
                                     "node.sovereign_identity.registry_republish_failed",
                                     format!(
@@ -678,6 +686,7 @@ impl NodeRuntime {
                                             ),
                                         );
                                     } else {
+                                        local_written |= 4;
                                         logger.debug(
                                             "node.sovereign_identity.mlkem_cert_republished",
                                             format!(
@@ -793,6 +802,24 @@ impl NodeRuntime {
                             // churn) gets a shorter one. Recreate the
                             // interval so subsequent `interval.tick`
                             // uses the new period.
+                            // These are local write and queue-admission observations.
+                            // They never claim that a remote seed stored the bundle.
+                            let required = [
+                                IdentityDocument::dht_key(sov.node_id()),
+                                InstanceRegistry::dht_key(&registry.node_id),
+                                MlKemKeyCert::dht_key(sov.node_id(), &sov.active_instance_id()),
+                            ];
+                            let live_sessions = sessions_for_first_publish.read()
+                                .map(|reg| reg.peer_ids().len()).unwrap_or(0);
+                            let offered_three = publisher.offered_on_live_sessions(&required, 3);
+                            let offered_one = offered_three || publisher.offered_on_live_sessions(&required, 1);
+                            diagnostic_events.publish(veil_proto::ipc::key_diagnostic_detail(
+                                veil_proto::ipc::KeyDiagnosticStage::Publication,
+                                veil_proto::ipc::KeyDiagnosticKind::Publication,
+                                [live_sessions as u32, local_written,
+                                 u32::from(offered_one), u32::from(offered_three),
+                                 0, 0, 0],
+                            ));
                             let contacts = dht_for_density.routing_table_contacts().len();
                             // A mobile leaf can have a healthy, deliberately
                             // small peer set. Keep the first warmup replay, then

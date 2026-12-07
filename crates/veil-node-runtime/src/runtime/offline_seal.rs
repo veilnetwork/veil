@@ -431,13 +431,14 @@ pub struct RuntimeMailboxCrypto {
     sovereign: super::identity_state::SovereignIdentityCell,
     mlkem_keys: Arc<veil_e2e::MlKemSeedRing>,
     logger: Arc<NodeLogger>,
+    diagnostic_events: Option<Arc<veil_ipc::EventBus>>,
 }
 
 impl RuntimeMailboxCrypto {
     /// A one-shot DHT ML-KEM resolver over our shared components (mirrors the
     /// IPC-server resolver wiring in `service_tasks`).
     fn mlkem_resolver(&self) -> DhtMlKemEkResolver {
-        DhtMlKemEkResolver::new(
+        let resolver = DhtMlKemEkResolver::new(
             Arc::clone(&self.dht),
             Arc::clone(&self.session_tx_registry),
             Arc::clone(&self.pending_recursive),
@@ -447,7 +448,11 @@ impl RuntimeMailboxCrypto {
             Arc::clone(&self.peer_mlkem_certs),
             Arc::clone(&self.peer_mlkem_cert_store),
             Arc::clone(&self.logger),
-        )
+        );
+        match &self.diagnostic_events {
+            Some(bus) => resolver.with_diagnostic_events(Arc::clone(bus)),
+            None => resolver,
+        }
     }
 
     /// [`Self::seal_for`] with the audience left implicit.
@@ -959,6 +964,7 @@ impl super::NodeRuntime {
             sovereign: self.identity.sovereign_identity.clone(),
             mlkem_keys: Arc::clone(&self.identity.mlkem_keys),
             logger: Arc::clone(&self.logger),
+            diagnostic_events: Some(Arc::clone(&self.event_bus)),
         }
     }
 }
@@ -1199,6 +1205,7 @@ mod tests {
             sovereign: crate::runtime::identity_state::SovereignIdentityCell::new(Some(sov)),
             mlkem_keys: ring,
             logger: Arc::new(NodeLogger::new_noop()),
+            diagnostic_events: None,
         }
     }
 
@@ -1247,6 +1254,7 @@ mod tests {
             sovereign: cell.clone(),
             mlkem_keys: ring,
             logger: Arc::new(NodeLogger::new_noop()),
+            diagnostic_events: None,
         };
 
         assert!(

@@ -7744,6 +7744,7 @@ async fn existing_identity_certificate_resolves_through_independent_core() {
 #[tokio::test(flavor = "current_thread")]
 async fn first_session_event_publishes_without_the_five_second_poll() {
     let (mut rt, _dir) = isolated_identity_republisher().await;
+    let mut diagnostics = rt.event_bus.subscribe();
     tokio::time::pause();
     rt.spawn_sovereign_identity_republish_task();
     // Let the service enter its empty-session wait before the event. The
@@ -7758,8 +7759,29 @@ async fn first_session_event_publishes_without_the_five_second_poll() {
     // Virtual time: prove that we do not depend on either the 5 s first-peer
     // poll or even the test build's 3 s periodic warmup. No wall-clock SLA.
     let received = tokio::time::timeout(std::time::Duration::from_secs(1), rx.recv()).await;
+    let detail = tokio::time::timeout(Duration::from_secs(1), async {
+        loop {
+            let event = diagnostics.recv().await.unwrap();
+            if event.kind == veil_proto::event_kind::KEY_DIAGNOSTIC_DETAIL
+                && event.payload.starts_with(&[1, 4, 4])
+            {
+                break event;
+            }
+        }
+    })
+    .await;
     tokio::time::resume();
     rt.stop().await.unwrap();
+    let detail = detail.expect("local publication must report its own status");
+    assert_eq!(detail.payload.len(), 31);
+    assert_eq!(
+        u32::from_be_bytes(detail.payload[3..7].try_into().unwrap()),
+        1
+    );
+    assert_eq!(
+        u32::from_be_bytes(detail.payload[7..11].try_into().unwrap()),
+        7
+    );
     assert!(
         received.is_ok_and(|frame| frame.is_some()),
         "session event left the own bundle local until the fallback timer"

@@ -51,6 +51,7 @@ use veil_observability::NodeLogger;
 use veil_proto::header::FrameHeader;
 use veil_proto::identity_document::{IdentityDocument, document_cache_query};
 use veil_proto::instance_registry::{INSTANCE_REGISTRY_SIG_CONTEXT, InstanceRegistry};
+use veil_proto::ipc::{KeyDiagnosticKind as DetailKind, KeyDiagnosticStage as DetailStage};
 use veil_proto::mlkem_cert::MlKemKeyCert;
 use veil_proto::relay_key::RelayKeyRecord;
 use veil_proto::routing::{RecursiveQueryPayload, recursive_query_type};
@@ -283,6 +284,7 @@ pub struct DhtMlKemEkResolver {
     instance_walks: Arc<std::sync::atomic::AtomicUsize>,
     /// Per-resolver, fixed-size diagnostics. No destination-derived state.
     key_lookup_failures: [AtomicU32; 6],
+    diagnostic_events: Option<Arc<veil_ipc::EventBus>>,
     /// Added to every instance walk. Zero outside tests; a test sets it so
     /// that concurrent callers really do overlap a walk, which an empty DHT —
     /// answering at once — would otherwise never let them do.
@@ -478,6 +480,67 @@ fn miss_window(base: Duration, streak: u32) -> Duration {
 }
 
 impl DhtMlKemEkResolver {
+    pub(crate) fn with_diagnostic_events(mut self, bus: Arc<veil_ipc::EventBus>) -> Self {
+        self.diagnostic_events = Some(bus);
+        self
+    }
+
+    fn detail(&self, stage: DetailStage, kind: DetailKind, values: [u32; 7]) {
+        if let Some(bus) = &self.diagnostic_events {
+            bus.publish(veil_proto::ipc::key_diagnostic_detail(stage, kind, values));
+        }
+    }
+
+    fn certificate_rejection(&self, code: u32) {
+        self.detail(
+            DetailStage::Certificate,
+            DetailKind::CertificateRejection,
+            [code, 0, 0, 0, 0, 0, 0],
+        );
+    }
+
+    fn certificate_verification_rejection(
+        &self,
+        error: &veil_identity::mlkem_fanout::MlkemFanoutError,
+    ) {
+        use veil_identity::mlkem_fanout::MlkemFanoutError as E;
+        self.certificate_rejection(match error {
+            E::NodeIdMismatch { .. } => 2,
+            E::CertNotValidNow { .. } => 3,
+            E::SigKeyIdxOutOfBounds { .. } => 4,
+            E::SigInvalid => 5,
+            _ => 6,
+        });
+    }
+
+    fn checked_certificate_candidate(
+        &self,
+        bytes: &[u8],
+        target: &[u8; 32],
+        instance: &[u8; 16],
+        doc: &IdentityDocument,
+        now: u64,
+    ) -> Option<MlKemKeyCert> {
+        let cert = match MlKemKeyCert::decode(bytes) {
+            Ok(cert) => cert,
+            Err(_) => {
+                self.certificate_rejection(1);
+                return None;
+            }
+        };
+        if !cert_addresses_instance(&cert, target, instance) {
+            self.certificate_rejection(2);
+            return None;
+        }
+        match verify_mlkem_cert(&cert, doc, now) {
+            Ok(_) => Some(cert),
+            Err(e) => {
+                self.certificate_verification_rejection(&e);
+                None
+            }
+        }
+    }
+
     fn count_key_lookup_failure(&self, stage: KeyLookupFailure) {
         let _ = self.key_lookup_failures[stage as usize].fetch_update(
             Ordering::Relaxed,
@@ -601,12 +664,18 @@ impl DhtMlKemEkResolver {
         }
         // A host checkpoint is local work, not an absent DHT record. Wait
         // briefly rather than installing a 10-second negative resolve cache.
-        if self.cert_store.peer_authorization_is_pending(&doc.node_id)
-            && self.cert_store.wait_peer_authorization(&doc.node_id).await
-        {
-            return self.observe_document(doc);
-        }
-        false
+        let pending = self.cert_store.peer_authorization_is_pending(&doc.node_id);
+        let ready = if pending && self.cert_store.wait_peer_authorization(&doc.node_id).await {
+            self.observe_document(doc)
+        } else {
+            false
+        };
+        self.detail(
+            DetailStage::Document,
+            DetailKind::Authorization,
+            [u32::from(pending), u32::from(ready), 0, 0, 0, 0, 0],
+        );
+        ready
     }
 
     pub(crate) fn refresh_local_document(&self, peer: NodeIdBytes) {
@@ -696,6 +765,7 @@ impl DhtMlKemEkResolver {
             instance_miss_ttl: INSTANCE_MISS_TTL,
             instance_walks: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
             key_lookup_failures: Default::default(),
+            diagnostic_events: None,
             instance_walk_delay: Duration::ZERO,
         }
     }
@@ -876,6 +946,7 @@ impl DhtMlKemEkResolver {
             }
             let doc = self.select_freshest_candidate(
                 doc_key,
+                Some(DetailStage::Document),
                 candidates,
                 |b| {
                     IdentityDocument::decode(b).ok().filter(|d| {
@@ -979,7 +1050,7 @@ impl DhtMlKemEkResolver {
             .filter(|doc| doc.valid_until_unix >= unix_now() && floor.is_durable(&node_id))
             .map(|doc| doc.encode());
         let digest = known.as_deref().map(blake3::hash);
-        let mut candidates = recursive_dht_get_candidates(
+        let mut candidates = recursive_dht_get_candidates_observed(
             &self.dht,
             &self.session_tx_registry,
             &self.pending_recursive,
@@ -989,6 +1060,9 @@ impl DhtMlKemEkResolver {
             veil_proto::budget::DHT_REPLICATION_K,
             Some(CandidateRetry::staggered(0, None)),
             digest.as_ref(),
+            self.diagnostic_events
+                .as_deref()
+                .map(|bus| (bus, DetailStage::Document)),
             |b| IdentityDocument::decode(b).is_ok(),
         )
         .await;
@@ -1003,11 +1077,12 @@ impl DhtMlKemEkResolver {
     async fn shared_record_candidates(
         &self,
         key: [u8; 32],
+        stage: DetailStage,
         decodes: impl Fn(&[u8]) -> bool,
     ) -> Vec<Vec<u8>> {
         let lease = RecordWalkLease::try_new(&self.record_walks, key, self.step_timeout);
         RecordWalkLease::collect(lease.as_ref(), self.step_timeout, |timeout| {
-            self.collect_key_material_candidates(key, timeout, &decodes)
+            self.collect_key_material_candidates(key, Some(stage), timeout, &decodes)
         })
         .await
     }
@@ -1089,6 +1164,7 @@ impl DhtMlKemEkResolver {
         let reg = match self
             .dht_get_freshest(
                 reg_key,
+                Some(DetailStage::Registry),
                 |b| {
                     InstanceRegistry::decode(b).ok().filter(|r| {
                         r.node_id == target_node_id && verify_instance_registry_sig(r, &doc)
@@ -1130,11 +1206,15 @@ impl DhtMlKemEkResolver {
         let from_dht = match self
             .dht_get_freshest(
                 cert_key,
+                Some(DetailStage::Certificate),
                 |b| {
-                    MlKemKeyCert::decode(b).ok().filter(|c| {
-                        cert_addresses_instance(c, &target_node_id, &instance.instance_id)
-                            && verify_mlkem_cert(c, &doc, now_unix).is_ok()
-                    })
+                    self.checked_certificate_candidate(
+                        b,
+                        &target_node_id,
+                        &instance.instance_id,
+                        &doc,
+                        now_unix,
+                    )
                 },
                 |c| (c.cert_version, c.valid_from_unix),
             )
@@ -1415,7 +1495,7 @@ impl DhtMlKemEkResolver {
             },
             async {
                 Ok::<_, ()>(
-                    self.shared_record_candidates(cert_key, |bytes| {
+                    self.shared_record_candidates(cert_key, DetailStage::Certificate, |bytes| {
                         MlKemKeyCert::decode(bytes).is_ok()
                     })
                     .await,
@@ -1442,10 +1522,12 @@ impl DhtMlKemEkResolver {
         let rejected: std::sync::Mutex<Option<String>> = std::sync::Mutex::new(None);
         let from_dht = match self.select_freshest_candidate(
             cert_key,
+            Some(DetailStage::Certificate),
             candidates,
             |b| {
                 MlKemKeyCert::decode(b).ok().filter(|c| {
                     if !cert_addresses_instance(c, &target_node_id, &instance_id) {
+                        self.certificate_rejection(2);
                         *lock!(rejected) =
                             Some("certificate addresses another node or instance".into());
                         return false;
@@ -1453,6 +1535,7 @@ impl DhtMlKemEkResolver {
                     match verify_mlkem_cert(c, &doc, now_unix) {
                         Ok(_) => true,
                         Err(e) => {
+                            self.certificate_verification_rejection(&e);
                             *lock!(rejected) = Some(format!("{e:?}"));
                             false
                         }
@@ -1623,10 +1706,15 @@ impl DhtMlKemEkResolver {
             let lease = RecordWalkLease::try_new(&self.record_walks, reg_key, self.step_timeout);
             let candidates =
                 RecordWalkLease::collect(lease.as_ref(), self.step_timeout, |timeout| {
-                    self.collect_key_material_candidates(reg_key, timeout, |bytes| {
-                        InstanceRegistry::decode(bytes)
-                            .is_ok_and(|reg| reg.node_id == target_node_id)
-                    })
+                    self.collect_key_material_candidates(
+                        reg_key,
+                        Some(DetailStage::Registry),
+                        timeout,
+                        |bytes| {
+                            InstanceRegistry::decode(bytes)
+                                .is_ok_and(|reg| reg.node_id == target_node_id)
+                        },
+                    )
                 })
                 .await;
             Ok((started, candidates, lease))
@@ -1661,6 +1749,7 @@ impl DhtMlKemEkResolver {
         }
         let Some(reg) = self.select_freshest_candidate(
             reg_key,
+            Some(DetailStage::Registry),
             registries,
             |b| {
                 InstanceRegistry::decode(b).ok().filter(|r| {
@@ -1746,18 +1835,22 @@ impl DhtMlKemEkResolver {
                 async move {
                     let cert_key = MlKemKeyCert::dht_key(&target_node_id, &instance_id);
                     let candidates = self
-                        .shared_record_candidates(cert_key, |bytes| {
+                        .shared_record_candidates(cert_key, DetailStage::Certificate, |bytes| {
                             MlKemKeyCert::decode(bytes).is_ok()
                         })
                         .await;
                     let fetched = self.select_freshest_candidate(
                         cert_key,
+                        Some(DetailStage::Certificate),
                         candidates,
                         |bytes| {
-                            MlKemKeyCert::decode(bytes).ok().filter(|cert| {
-                                cert_addresses_instance(cert, &target_node_id, &instance_id)
-                                    && verify_mlkem_cert(cert, doc, now_unix).is_ok()
-                            })
+                            self.checked_certificate_candidate(
+                                bytes,
+                                &target_node_id,
+                                &instance_id,
+                                doc,
+                                now_unix,
+                            )
                         },
                         |cert| (cert.cert_version, cert.valid_from_unix),
                     );
@@ -1885,11 +1978,12 @@ impl DhtMlKemEkResolver {
                 .chain(remote)
                 .chain(self.dht.get_local(&key))
                 .collect();
-            self.select_freshest_candidate(key, candidates, decode_verified, freshness)
+            self.select_freshest_candidate(key, None, candidates, decode_verified, freshness)
         } else {
             // Off-session, compare reachable signed copies. An in-window
             // local record remains a candidate on a silent network.
-            self.dht_get_freshest(key, decode_verified, freshness).await
+            self.dht_get_freshest(key, None, decode_verified, freshness)
+                .await
         };
         let Some(record) = record else {
             self.log_dbg("relay_key_resolver.dht_miss", &target_node_id, "");
@@ -1932,24 +2026,26 @@ impl DhtMlKemEkResolver {
     async fn dht_get_freshest<T>(
         &self,
         key: [u8; 32],
+        stage: Option<DetailStage>,
         decode_verify: impl Fn(&[u8]) -> Option<T>,
         freshness: impl Fn(&T) -> (u64, u64),
     ) -> Option<T> {
         let candidates = self
-            .collect_key_material_candidates(key, self.step_timeout, |bytes| {
+            .collect_key_material_candidates(key, stage, self.step_timeout, |bytes| {
                 decode_verify(bytes).is_some()
             })
             .await;
-        self.select_freshest_candidate(key, candidates, decode_verify, freshness)
+        self.select_freshest_candidate(key, stage, candidates, decode_verify, freshness)
     }
 
     async fn collect_key_material_candidates(
         &self,
         key: [u8; 32],
+        stage: Option<DetailStage>,
         timeout: Duration,
         is_candidate: impl Fn(&[u8]) -> bool,
     ) -> Vec<Vec<u8>> {
-        recursive_key_material_candidates(
+        recursive_dht_get_candidates_observed(
             &self.dht,
             &self.session_tx_registry,
             &self.pending_recursive,
@@ -1957,6 +2053,9 @@ impl DhtMlKemEkResolver {
             key,
             timeout,
             veil_proto::budget::DHT_REPLICATION_K,
+            Some(CandidateRetry::staggered(0, None)),
+            None,
+            self.diagnostic_events.as_deref().zip(stage),
             is_candidate,
         )
         .await
@@ -1968,6 +2067,7 @@ impl DhtMlKemEkResolver {
     fn select_freshest_candidate<T>(
         &self,
         key: [u8; 32],
+        stage: Option<DetailStage>,
         mut candidates: Vec<Vec<u8>>,
         decode_verify: impl Fn(&[u8]) -> Option<T>,
         freshness: impl Fn(&T) -> (u64, u64),
@@ -1979,11 +2079,34 @@ impl DhtMlKemEkResolver {
         {
             candidates.push(bytes);
         }
+        let candidate_count = candidates.len();
         let mut decoded: Vec<(T, Vec<u8>)> = candidates
             .into_iter()
             .filter_map(|bytes| decode_verify(&bytes).map(|v| (v, bytes)))
             .collect();
         decoded.sort_by_key(|(v, _)| std::cmp::Reverse(freshness(v)));
+        if let Some(stage) = stage {
+            let older = decoded.first().map_or(0, |(winner, _)| {
+                let latest = freshness(winner);
+                decoded
+                    .iter()
+                    .filter(|(candidate, _)| freshness(candidate) < latest)
+                    .count()
+            });
+            self.detail(
+                stage,
+                DetailKind::Selection,
+                [
+                    candidate_count as u32,
+                    decoded.len() as u32,
+                    older as u32,
+                    0,
+                    0,
+                    0,
+                    0,
+                ],
+            );
+        }
         let (winner, bytes) = decoded.into_iter().next()?;
         // Keep other DHT consumers (and our own next walk) from re-reading a
         // known-older value from the ordinary local mirror.
@@ -2232,6 +2355,7 @@ fn dht_opted_out(dht: &Arc<KademliaService>) -> std::collections::HashSet<[u8; 3
         .collect()
 }
 
+#[cfg(test)]
 #[allow(clippy::too_many_arguments)]
 async fn recursive_key_material_candidates<F>(
     dht: &Arc<KademliaService>,
@@ -2296,6 +2420,49 @@ pub(crate) async fn recursive_dht_get_candidates<F>(
 where
     F: Fn(&[u8]) -> bool,
 {
+    recursive_dht_get_candidates_observed(
+        dht,
+        session_tx_registry,
+        pending_recursive,
+        local_node_id,
+        key,
+        timeout,
+        max_peers,
+        retry,
+        known_document,
+        None,
+        is_valid,
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn recursive_dht_get_candidates_observed<F>(
+    dht: &Arc<KademliaService>,
+    session_tx_registry: &Arc<RwLock<SessionTxRegistry>>,
+    pending_recursive: &Arc<Mutex<std::collections::HashMap<[u8; 16], PendingRecursive>>>,
+    local_node_id: [u8; 32],
+    key: [u8; 32],
+    timeout: Duration,
+    max_peers: usize,
+    retry: Option<CandidateRetry<'_>>,
+    known_document: Option<&blake3::Hash>,
+    diagnostic: Option<(&veil_ipc::EventBus, DetailStage)>,
+    is_valid: F,
+) -> Vec<Vec<u8>>
+where
+    F: Fn(&[u8]) -> bool,
+{
+    let mut stats = [0u32; 7];
+    let report = |stats| {
+        if let Some((bus, stage)) = diagnostic {
+            bus.publish(veil_proto::ipc::key_diagnostic_detail(
+                stage,
+                DetailKind::Query,
+                stats,
+            ));
+        }
+    };
     let mut out = Vec::new();
     if let Some(value) = dht.get_local(&key)
         && is_valid(&value)
@@ -2306,7 +2473,9 @@ where
     let peers: Vec<[u8; 32]> = rlock!(session_tx_registry).peer_ids();
     let mut peers = dht_candidate_peers(peers, &dht_opted_out(dht), key);
     peers.truncate(max_peers.clamp(1, veil_proto::budget::DHT_REPLICATION_K));
+    stats[0] = peers.len() as u32;
     if peers.is_empty() {
+        report(stats);
         return out;
     }
 
@@ -2382,6 +2551,7 @@ where
         }
     }
 
+    stats[1] = sent.len() as u32;
     let deadline = tokio::time::Instant::now() + timeout;
     let query_ids: Vec<_> = sent.iter().map(|q| q.query_id).collect();
     let queries = PendingQueries {
@@ -2480,6 +2650,18 @@ where
         let valid = bytes
             .as_ref()
             .is_some_and(|bytes| !bytes.is_empty() && is_valid(bytes));
+        match outcome {
+            "value" => {
+                stats[2] += 1;
+                if !valid {
+                    stats[6] += 1;
+                }
+            }
+            "empty" => stats[3] += 1,
+            "timeout" => stats[4] += 1,
+            "closed" => stats[5] += 1,
+            _ => {}
+        }
         // Explicit endpoint diagnostics only. Bounded by the ordinary replica
         // query cap; no record content, callback I/O or routing-policy change.
         // Raw target/peer identifiers stay in private traces, never reports.
@@ -2516,6 +2698,7 @@ where
             out.len(),
         );
     }
+    report(stats);
     out
 }
 
@@ -4960,6 +5143,35 @@ mod tests {
         let remembered = MlKemCertStore::load(&config, now);
         assert!(matches!(remembered.recall(&target, &instance, &doc, now),
             CertRecall::Verified(c) if c.cert_version == renewed[0].cert_version));
+    }
+
+    #[tokio::test]
+    async fn key_stage_diagnostics_distinguish_no_sessions_and_no_verified_document() {
+        let bus = Arc::new(veil_ipc::EventBus::new());
+        let mut events = bus.subscribe();
+        let resolver =
+            make_test_resolver(Arc::new(KademliaService::new([1; 32]))).with_diagnostic_events(bus);
+        assert!(
+            resolver
+                .fetch_verified_cert_for_instance([9; 32], [3; 16])
+                .await
+                .is_none()
+        );
+        let mut saw_query = false;
+        let mut saw_selection = false;
+        while let Ok(event) = events.try_recv() {
+            assert_eq!(event.kind, veil_proto::event_kind::KEY_DIAGNOSTIC_DETAIL);
+            assert_eq!(event.payload.len(), 31);
+            if event.payload[..3] == [1, 1, 1] {
+                saw_query = true;
+                assert_eq!(&event.payload[3..], &[0; 28]);
+            }
+            if event.payload[..3] == [1, 1, 2] {
+                saw_selection = true;
+                assert_eq!(&event.payload[3..], &[0; 28]);
+            }
+        }
+        assert!(saw_query && saw_selection);
     }
 
     #[tokio::test]

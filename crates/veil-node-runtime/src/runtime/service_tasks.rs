@@ -1230,17 +1230,20 @@ impl NodeRuntime {
     // ── proxy runtime wiring ───────────────────────────────────────
 
     pub(crate) fn proxy_mlkem_ek_resolver(&self) -> Arc<dyn veil_types::MlKemEkResolver> {
-        Arc::new(crate::mlkem_resolver::DhtMlKemEkResolver::new(
-            Arc::clone(&self.dht),
-            Arc::clone(&self.session_tx_registry),
-            Arc::clone(&self.dispatcher.pending_recursive),
-            *self.identity.local_identity.node_id.as_bytes(),
-            Arc::clone(&self.identity.peer_mlkem_keys),
-            Arc::clone(&self.identity.peer_ratchet_keys),
-            Arc::clone(&self.identity.peer_mlkem_certs),
-            Arc::clone(&self.identity.peer_mlkem_cert_store),
-            Arc::clone(&self.logger),
-        ))
+        Arc::new(
+            crate::mlkem_resolver::DhtMlKemEkResolver::new(
+                Arc::clone(&self.dht),
+                Arc::clone(&self.session_tx_registry),
+                Arc::clone(&self.dispatcher.pending_recursive),
+                *self.identity.local_identity.node_id.as_bytes(),
+                Arc::clone(&self.identity.peer_mlkem_keys),
+                Arc::clone(&self.identity.peer_ratchet_keys),
+                Arc::clone(&self.identity.peer_mlkem_certs),
+                Arc::clone(&self.identity.peer_mlkem_cert_store),
+                Arc::clone(&self.logger),
+            )
+            .with_diagnostic_events(Arc::clone(&self.event_bus)),
+        )
     }
 
     /// Spawn the SOCKS5 ingress proxy if `config.proxy.socks5.enabled`.
