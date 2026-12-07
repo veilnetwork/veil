@@ -7587,6 +7587,36 @@ async fn private_certificate_notice_requires_current_signed_instance_keys() {
     runtime.stop().await.unwrap();
 }
 
+fn isolated_certificate_network_config(
+    identity: IdentityConfig,
+    role: veil_cfg::NodeRole,
+) -> Config {
+    let mut config = runtime_config_with_listen();
+    config.identity = Some(IdentityConfig {
+        node_id: Some(NodeId::from_public_key(identity.algo, &identity.public_key).unwrap()),
+        role,
+        lazy_mining: false,
+        ..identity
+    });
+    config.peers.clear();
+    config.bootstrap_peers.clear();
+    config.global.builtin_seed_policy = veil_cfg::BuiltinSeedPolicy::Never;
+    config.global.meeting_points = veil_cfg::MeetingPoints::Only(Vec::new());
+    config.pex.enabled = false;
+    config.nat.enabled = false;
+    config
+}
+
+fn certificate_network_test_identity() -> IdentityConfig {
+    veil_cfg::identity_ops::IdentityUseCases::new(veil_cfg::identity_ops::IdentityPowParams {
+        difficulty: veil_crypto::DEFAULT_POW_DIFFICULTY,
+        timeout: Duration::from_secs(300),
+        threads: veil_crypto::available_thread_count(),
+    })
+    .provision(SignatureAlgorithm::Ed25519, None)
+    .expect("test identity")
+}
+
 /// A real loopback network, not an outbox witness or the publisher's own
 /// mirror. The reader joins only after publication and after the publisher
 /// has stopped, so it can obtain the peer's certificate only through the
@@ -7599,33 +7629,6 @@ async fn existing_identity_certificate_resolves_through_independent_core() {
         mlkem_cert::MlKemKeyCert,
     };
 
-    fn isolated_config(identity: IdentityConfig, role: NodeRole) -> Config {
-        let mut config = runtime_config_with_listen();
-        config.identity = Some(IdentityConfig {
-            node_id: Some(NodeId::from_public_key(identity.algo, &identity.public_key).unwrap()),
-            role,
-            lazy_mining: false,
-            ..identity
-        });
-        config.peers.clear();
-        config.bootstrap_peers.clear();
-        config.global.builtin_seed_policy = veil_cfg::BuiltinSeedPolicy::Never;
-        config.global.meeting_points = veil_cfg::MeetingPoints::Only(Vec::new());
-        config.pex.enabled = false;
-        config.nat.enabled = false;
-        config
-    }
-
-    fn fresh_identity() -> IdentityConfig {
-        veil_cfg::identity_ops::IdentityUseCases::new(veil_cfg::identity_ops::IdentityPowParams {
-            difficulty: veil_crypto::DEFAULT_POW_DIFFICULTY,
-            timeout: Duration::from_secs(300),
-            threads: veil_crypto::available_thread_count(),
-        })
-        .provision(SignatureAlgorithm::Ed25519, None)
-        .expect("test identity")
-    }
-
     let dir = tempfile::tempdir().unwrap();
     let path = |name: &str| {
         let sub = dir.path().join(name);
@@ -7635,10 +7638,13 @@ async fn existing_identity_certificate_resolves_through_independent_core() {
     let core_path = path("core");
     let publisher_path = path("publisher");
     let reader_path = path("reader");
-    let core_config = isolated_config(test_support::valid_identity(), NodeRole::Core);
+    let core_config =
+        isolated_certificate_network_config(test_support::valid_identity(), NodeRole::Core);
     // Generate all identities before starting any network services.
-    let mut publisher_config = isolated_config(fresh_identity(), NodeRole::Leaf);
-    let mut reader_config = isolated_config(fresh_identity(), NodeRole::Leaf);
+    let mut publisher_config =
+        isolated_certificate_network_config(certificate_network_test_identity(), NodeRole::Leaf);
+    let mut reader_config =
+        isolated_certificate_network_config(certificate_network_test_identity(), NodeRole::Leaf);
     veil_cfg::save_config(&core_path, &core_config).unwrap();
     let mut core = NodeRuntime::start(&core_path, true).await.unwrap();
     let listen = core
@@ -7739,6 +7745,200 @@ async fn existing_identity_certificate_resolves_through_independent_core() {
     reader.stop().await.unwrap();
     core.stop().await.unwrap();
     result.expect("existing identity remains discoverable through independent core");
+}
+
+/// A client that was offline during a routine renewal can encounter two
+/// legitimate replicas of the same identity's certificate. Exercise both
+/// network publication and the cold resolver, without injecting DHT records.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn renewed_identity_certificate_resolves_across_two_independent_cores() {
+    use veil_cfg::{BootstrapPeer, NodeRole};
+    use veil_proto::mlkem_cert::MlKemKeyCert;
+
+    fn boot(config: &Config, rt: &NodeRuntime) -> BootstrapPeer {
+        let identity = config.identity.as_ref().unwrap();
+        let listen = rt.listens().into_iter().find_map(|l| l.local_addr).unwrap();
+        BootstrapPeer {
+            transport: format!("tcp://{listen}"),
+            public_key: identity.public_key.clone(),
+            nonce: identity.nonce.clone(),
+            algo: identity.algo,
+            tls_cert: None,
+            tls_ca_cert: None,
+        }
+    }
+
+    async fn wait_certificate(
+        rt: &NodeRuntime,
+        key: &[u8; 32],
+        after: Option<u64>,
+    ) -> Option<MlKemKeyCert> {
+        timeout(Duration::from_secs(30), async {
+            loop {
+                if let Some(cert) = rt
+                    .dht_get_local(key)
+                    .and_then(|b| MlKemKeyCert::decode(&b).ok())
+                    && after.is_none_or(|stamp| cert.valid_from_unix > stamp)
+                {
+                    break cert;
+                }
+                sleep(Duration::from_millis(50)).await;
+            }
+        })
+        .await
+        .ok()
+    }
+
+    async fn wait_sessions(rt: &NodeRuntime, count: usize) -> bool {
+        timeout(Duration::from_secs(20), async {
+            loop {
+                if rt
+                    .sessions()
+                    .iter()
+                    .filter(|s| s.state == SessionState::Active)
+                    .count()
+                    >= count
+                {
+                    break;
+                }
+                sleep(Duration::from_millis(50)).await;
+            }
+        })
+        .await
+        .is_ok()
+    }
+
+    let dir = tempfile::tempdir().unwrap();
+    let path = |name: &str| {
+        let sub = dir.path().join(name);
+        std::fs::create_dir(&sub).unwrap();
+        sub.join("node.toml")
+    };
+    let core_a_path = path("core-a");
+    let core_b_path = path("core-b");
+    let publisher_path = path("publisher");
+    let reader_path = path("reader");
+    let config_a =
+        isolated_certificate_network_config(test_support::valid_identity(), NodeRole::Core);
+    let config_b =
+        isolated_certificate_network_config(certificate_network_test_identity(), NodeRole::Core);
+    let mut publisher_config =
+        isolated_certificate_network_config(certificate_network_test_identity(), NodeRole::Leaf);
+    let mut reader_config =
+        isolated_certificate_network_config(certificate_network_test_identity(), NodeRole::Leaf);
+    veil_cfg::save_config(&core_a_path, &config_a).unwrap();
+    veil_cfg::save_config(&core_b_path, &config_b).unwrap();
+    let mut core_a = NodeRuntime::start(&core_a_path, true).await.unwrap();
+    let mut core_b = NodeRuntime::start(&core_b_path, true).await.unwrap();
+    let seed_a = boot(&config_a, &core_a);
+    let seed_b = boot(&config_b, &core_b);
+
+    let outcome = async {
+        publisher_config.bootstrap_peers = vec![seed_a.clone(), seed_b.clone()];
+        veil_cfg::save_config(&publisher_path, &publisher_config).unwrap();
+        let mut publisher = NodeRuntime::start(&publisher_path, true).await.unwrap();
+        let sovereign = publisher.sovereign_identity().unwrap();
+        let target = *sovereign.node_id();
+        let instance = sovereign.active_instance_id();
+        let key = MlKemKeyCert::dht_key(&target, &instance);
+        let (initial_a, initial_b) = tokio::join!(
+            wait_certificate(&core_a, &key, None),
+            wait_certificate(&core_b, &key, None)
+        );
+        publisher.stop().await.unwrap();
+        drop(publisher);
+        let old_a = initial_a.ok_or("first core did not receive normal publication")?;
+        let old_b = initial_b.ok_or("second core did not receive normal publication")?;
+
+        // A reader remembers the existing identity from the second core.
+        reader_config.bootstrap_peers = vec![seed_b.clone()];
+        veil_cfg::save_config(&reader_path, &reader_config).unwrap();
+        let mut reader = NodeRuntime::start(&reader_path, true).await.unwrap();
+        let initial = if wait_sessions(&reader, 1).await {
+            reader
+                .proxy_mlkem_ek_resolver()
+                .resolve_cert_for_instance(target, instance)
+                .await
+        } else {
+            None
+        };
+        reader.stop().await.unwrap();
+        drop(reader);
+        if initial.is_none() {
+            return Err("first reader lookup failed".to_owned());
+        }
+
+        // The same publisher returns with only the first core configured.
+        // A later timestamp is an ordinary renewal of the same signed record.
+        let old_stamp = old_a.valid_from_unix.max(old_b.valid_from_unix);
+        while veil_util::unix_secs_now_u64() <= old_stamp {
+            sleep(Duration::from_millis(100)).await;
+        }
+        publisher_config.bootstrap_peers = vec![seed_a.clone()];
+        veil_cfg::save_config(&publisher_path, &publisher_config).unwrap();
+        let mut publisher = NodeRuntime::start(&publisher_path, true).await.unwrap();
+        let same_identity = publisher
+            .sovereign_identity()
+            .is_some_and(|s| *s.node_id() == target && s.active_instance_id() == instance);
+        let updated = wait_certificate(&core_a, &key, Some(old_stamp)).await;
+        publisher.stop().await.unwrap();
+        drop(publisher);
+        if !same_identity {
+            return Err("publisher changed identity across restart".to_owned());
+        }
+        let current = updated.ok_or("renewal did not arrive at first core")?;
+        let second = core_b
+            .dht_get_local(&key)
+            .and_then(|b| MlKemKeyCert::decode(&b).ok())
+            .ok_or("second core lost its previously valid certificate")?;
+        if second.valid_from_unix >= current.valid_from_unix {
+            return Err(
+                "both cores already converged; test did not observe independent versions"
+                    .to_owned(),
+            );
+        }
+
+        // A fresh process using the same reader profile now has both cores.
+        // The publisher is offline, so the only available copies are theirs.
+        reader_config.bootstrap_peers = vec![seed_a, seed_b];
+        veil_cfg::save_config(&reader_path, &reader_config).unwrap();
+        let mut reader = NodeRuntime::start(&reader_path, true).await.unwrap();
+        let result = async {
+            if !wait_sessions(&reader, 2).await {
+                return Err("reader did not establish both core sessions".to_owned());
+            }
+            let resolver = reader.proxy_mlkem_ek_resolver();
+            let resolved = resolver
+                .resolve_cert_for_instance(target, instance)
+                .await
+                .ok_or_else(|| {
+                    format!(
+                        "multi-core lookup failed: {:?}",
+                        resolver.key_lookup_failure_counts()
+                    )
+                })?;
+            let selected = reader
+                .dht_get_local(&key)
+                .and_then(|b| MlKemKeyCert::decode(&b).ok())
+                .ok_or("reader did not retain the selected certificate")?;
+            if selected.valid_from_unix != current.valid_from_unix
+                || resolved.node_id != target
+                || resolved.instance_id != instance
+                || resolved.mlkem_ek != current.mlkem_pubkey
+                || resolved.ratchet_x25519_pk != current.ratchet_x25519_pubkey
+            {
+                return Err("reader did not select the latest verified certificate".to_owned());
+            }
+            Ok(())
+        }
+        .await;
+        reader.stop().await.unwrap();
+        result
+    }
+    .await;
+    core_a.stop().await.unwrap();
+    core_b.stop().await.unwrap();
+    outcome.expect("ordinary certificate renewal remains visible across independent cores");
 }
 
 #[tokio::test(flavor = "current_thread")]

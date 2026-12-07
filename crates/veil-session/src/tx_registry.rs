@@ -36,6 +36,9 @@
 //! `peer_ids`, `active_node_ids`) filter closed channels inline so callers
 //! never observe a stale entry.
 
+use crate::local_replication::ReplicationCompletion;
+pub use crate::local_replication::{LocalReplicationReceipt, LocalReplicationStatus};
+
 use std::collections::{HashMap, HashSet};
 use std::sync::{
     Arc, Mutex, RwLock,
@@ -974,7 +977,7 @@ impl SessionTxRegistry {
         peer_id: NodeIdBytes,
         bytes: Vec<u8>,
     ) -> bool {
-        Self::enqueue_local_replication(registry, peer_id, None, None, bytes)
+        Self::enqueue_local_replication(registry, peer_id, None, None, bytes, None)
     }
 
     /// Publish the latest value of a locally owned DHT record. If the same
@@ -986,7 +989,14 @@ impl SessionTxRegistry {
         generation: u64,
         bytes: Vec<u8>,
     ) -> bool {
-        Self::enqueue_local_replication(registry, peer_id, None, Some((key, generation)), bytes)
+        Self::enqueue_local_replication(
+            registry,
+            peer_id,
+            None,
+            Some((key, generation)),
+            bytes,
+            None,
+        )
     }
 
     /// A placement offer belongs to the registration the tracker recorded.
@@ -996,8 +1006,17 @@ impl SessionTxRegistry {
         peer_id: NodeIdBytes,
         registration: u64,
         bytes: Vec<u8>,
-    ) -> bool {
-        Self::enqueue_local_replication(registry, peer_id, Some(registration), None, bytes)
+    ) -> Option<LocalReplicationReceipt> {
+        let receipt = LocalReplicationReceipt::new();
+        Self::enqueue_local_replication(
+            registry,
+            peer_id,
+            Some(registration),
+            None,
+            bytes,
+            Some(receipt.guard()),
+        )
+        .then_some(receipt)
     }
 
     fn enqueue_local_replication(
@@ -1006,6 +1025,7 @@ impl SessionTxRegistry {
         registration: Option<u64>,
         publication: Option<([u8; 32], u64)>,
         bytes: Vec<u8>,
+        completion: Option<ReplicationCompletion>,
     ) -> bool {
         let guard = registry.read().unwrap_or_else(|p| p.into_inner());
         let Some(live) = guard.live_registration(&peer_id) else {
@@ -1021,6 +1041,7 @@ impl SessionTxRegistry {
             publication,
             bytes,
             Arc::clone(&guard.drops_total),
+            completion,
         );
         if !accepted {
             guard.drops_total.fetch_add(1, Ordering::Relaxed);

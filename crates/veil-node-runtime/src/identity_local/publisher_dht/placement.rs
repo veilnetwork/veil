@@ -5,7 +5,9 @@ use std::sync::{Arc, RwLock};
 use std::time::Duration;
 use tokio::time::Instant;
 use veil_dht::KademliaService;
-use veil_session::tx_registry::SessionTxRegistry;
+use veil_session::tx_registry::{
+    LocalReplicationReceipt, LocalReplicationStatus, SessionTxRegistry,
+};
 
 const MAX_RECORDS: usize = 64;
 const MAX_BYTES: usize = 512 * 1024;
@@ -14,7 +16,12 @@ const LEASE: Duration = Duration::from_secs(15 * 60);
 struct Record {
     value: Vec<u8>,
     until: Instant,
-    offered: HashMap<[u8; 32], u64>,
+    offered: HashMap<[u8; 32], Offer>,
+}
+
+struct Offer {
+    registration: u64,
+    receipt: LocalReplicationReceipt,
 }
 
 #[derive(Default)]
@@ -133,8 +140,13 @@ impl PlacementTracker {
                 && record
                     .offered
                     .iter()
-                    .filter(|(peer, registration)| {
-                        live.live_registration(peer) == Some(**registration)
+                    .filter(|(peer, offer)| {
+                        live.live_registration(peer) == Some(offer.registration)
+                            && matches!(
+                                offer.receipt.status(),
+                                LocalReplicationStatus::Pending
+                                    | LocalReplicationStatus::OutboxAdmitted
+                            )
                     })
                     .take(minimum_sessions)
                     .count()
@@ -161,9 +173,21 @@ impl PlacementTracker {
             let Some(registration) = registration else {
                 continue;
             };
-            if record.offered.get(&peer) == Some(&registration) {
-                continue;
+            if let Some(offer) = record.offered.get(&peer)
+                && offer.registration == registration
+            {
+                match offer.receipt.status() {
+                    LocalReplicationStatus::OutboxAdmitted => continue,
+                    LocalReplicationStatus::Pending => {
+                        // A paced offer is still being worked on. Keep the
+                        // existing bounded repair wake-up alive until terminal.
+                        report.retry = true;
+                        continue;
+                    }
+                    _ => {}
+                }
             }
+            record.offered.remove(&peer);
             // A fresh query ID is essential when placement changes: an old
             // recursive STORE may have visited this peer before it was eligible.
             let bytes = frame
@@ -179,9 +203,16 @@ impl PlacementTracker {
                 .unwrap_or_else(|p| p.into_inner())
                 .live_registration(&peer)
                 == Some(registration);
-            if admitted && unchanged {
-                record.offered.insert(peer, registration);
+            if let Some(receipt) = admitted.filter(|_| unchanged) {
+                record.offered.insert(
+                    peer,
+                    Offer {
+                        registration,
+                        receipt,
+                    },
+                );
                 report.enqueued += 1;
+                report.retry = true;
             } else {
                 // Never credit a replacement registration or failed admission.
                 report.retry = true;
@@ -243,7 +274,7 @@ mod tests {
         let mut second = registry.write().unwrap().register([2; 32]);
         let delta = publisher.reconcile_topology();
         assert_eq!(delta.enqueued, 1);
-        assert!(!delta.retry);
+        assert!(delta.retry); // accepted work is not yet in the session outbox
         let copy = receive(&mut second).await;
         assert_eq!(
             (copy.target_key, copy.payload),
@@ -323,8 +354,43 @@ mod tests {
         }
         let repaired = publisher.reconcile_topology();
         assert_eq!(repaired.enqueued, 1);
-        assert!(!repaired.retry);
+        assert!(repaired.retry); // keep repair alive until local completion
         assert_eq!(receive(&mut receiver).await.payload, vec![7; 100]);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn pending_publication_stays_owned_until_paced_queue_completion() {
+        let (_, registry, mut receiver, publisher) = setup();
+        let key = [42; 32];
+        // A normal background publication precedes the identity record.
+        assert!(SessionTxRegistry::send_local_replication(
+            &registry,
+            [1; 32],
+            vec![0; 1024]
+        ));
+        assert_eq!(receiver.recv().await.unwrap().1.len(), 1024);
+        publisher.put(key, vec![7; 100]).await.unwrap();
+        let pending = publisher.reconcile_topology();
+        assert_eq!(
+            pending.enqueued, 0,
+            "do not duplicate a pending publication"
+        );
+        assert!(pending.retry, "keep checking pending local completion");
+        tokio::time::advance(Duration::from_secs(61)).await;
+        tokio::task::yield_now().await;
+        assert!(
+            receiver.try_recv().is_err(),
+            "expired queued copy is not emitted"
+        );
+        let repaired = publisher.reconcile_topology();
+        assert_eq!(
+            repaired.enqueued, 1,
+            "ordinary repair replaces expired local work"
+        );
+        assert_eq!(receive(&mut receiver).await.payload, vec![7; 100]);
+        let completed = publisher.reconcile_topology();
+        assert_eq!(completed.enqueued, 0);
+        assert!(!completed.retry);
     }
 
     #[tokio::test(start_paused = true)]

@@ -1,7 +1,7 @@
 //! Pace this node's own best-effort background records across all neighbors.
 //! Independent of calls, remote priorities and forwarded traffic.
 use std::collections::HashMap;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU8, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, RwLock, Weak};
 use std::time::Duration;
 use tokio::sync::{OwnedSemaphorePermit, Semaphore, mpsc};
@@ -16,6 +16,63 @@ const MAX_PENDING_BYTES: usize = 512 * 1024;
 const MAX_PENDING_FRAMES: usize = 64;
 const MAX_WAIT: Duration = Duration::from_secs(60);
 
+/// Local progress only: never implies a wire or remote storage receipt.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(u8)]
+pub enum LocalReplicationStatus {
+    Pending = 0,
+    OutboxAdmitted = 1,
+    Expired = 2,
+    RegistrationEnded = 3,
+    OutboxRefused = 4,
+    Cancelled = 5,
+}
+
+#[derive(Clone, Debug)]
+pub struct LocalReplicationReceipt(Arc<AtomicU8>);
+
+impl LocalReplicationReceipt {
+    pub(crate) fn new() -> Self {
+        Self(Arc::new(AtomicU8::new(
+            LocalReplicationStatus::Pending as u8,
+        )))
+    }
+
+    pub fn status(&self) -> LocalReplicationStatus {
+        match self.0.load(Ordering::Acquire) {
+            0 => LocalReplicationStatus::Pending,
+            1 => LocalReplicationStatus::OutboxAdmitted,
+            2 => LocalReplicationStatus::Expired,
+            3 => LocalReplicationStatus::RegistrationEnded,
+            4 => LocalReplicationStatus::OutboxRefused,
+            _ => LocalReplicationStatus::Cancelled,
+        }
+    }
+
+    pub(crate) fn guard(&self) -> ReplicationCompletion {
+        ReplicationCompletion(self.clone())
+    }
+}
+
+/// If the worker is aborted or the queue is dropped, no pending receipt
+/// can live forever. Untracked/coalesced publication keeps its old behavior.
+pub(crate) struct ReplicationCompletion(LocalReplicationReceipt);
+impl ReplicationCompletion {
+    fn finish(&self, status: LocalReplicationStatus) {
+        let _ = self.0.0.compare_exchange(
+            LocalReplicationStatus::Pending as u8,
+            status as u8,
+            Ordering::Release,
+            Ordering::Relaxed,
+        );
+    }
+}
+impl Drop for ReplicationCompletion {
+    fn drop(&mut self) {
+        self.finish(LocalReplicationStatus::Cancelled);
+    }
+}
+
 struct Record {
     peer: NodeIdBytes,
     payload: Mutex<Option<Payload>>,
@@ -27,6 +84,7 @@ struct Payload {
     bytes: Vec<u8>,
     queued_at: Instant,
     permit: OwnedSemaphorePermit,
+    completion: Option<ReplicationCompletion>,
 }
 
 #[derive(Debug)]
@@ -68,6 +126,7 @@ impl LocalReplication {
         publication: Option<([u8; 32], u64)>,
         bytes: Vec<u8>,
         dropped: Arc<AtomicU64>,
+        completion: Option<ReplicationCompletion>,
     ) -> bool {
         let Ok(cost) = u32::try_from(bytes.len().max(1)) else {
             return false;
@@ -91,6 +150,7 @@ impl LocalReplication {
             });
         }
         let worker = worker.as_mut().unwrap();
+        debug_assert!(completion.is_none() || publication.is_none());
         let key = publication.map(|(key, _)| (peer, key));
         let generation = publication.map_or(0, |(_, generation)| generation);
         if let Some(key) = key {
@@ -137,6 +197,7 @@ impl LocalReplication {
                 bytes,
                 queued_at: Instant::now(),
                 permit,
+                completion,
             })),
         });
         if worker.sender.try_send(record.clone()).is_err() {
@@ -166,10 +227,13 @@ async fn drain(
         let now = Instant::now();
         if now.saturating_duration_since(payload.queued_at) > MAX_WAIT {
             dropped.fetch_add(1, Ordering::Relaxed);
+            if let Some(completion) = &payload.completion {
+                completion.finish(LocalReplicationStatus::Expired);
+            }
             continue;
         }
         let cost = payload.bytes.len().max(1);
-        let sent = {
+        let result = {
             let Some(registry) = registry.upgrade() else {
                 return;
             };
@@ -178,18 +242,23 @@ async fn drain(
                 .registration
                 .is_some_and(|expected| guard.live_registration(&record.peer) != Some(expected))
             {
-                false
+                LocalReplicationStatus::RegistrationEnded
+            } else if guard.send_to(
+                &record.peer,
+                veil_proto::priority::BACKGROUND,
+                payload.bytes,
+            ) {
+                LocalReplicationStatus::OutboxAdmitted
             } else {
-                guard.send_to(
-                    &record.peer,
-                    veil_proto::priority::BACKGROUND,
-                    payload.bytes,
-                )
+                LocalReplicationStatus::OutboxRefused
             }
         };
+        if let Some(completion) = &payload.completion {
+            completion.finish(result);
+        }
         // Actual emission time, not planned deadlines: a stalled executor must
         // not release accumulated catch-up credit as another publication burst.
-        if sent {
+        if result == LocalReplicationStatus::OutboxAdmitted {
             ready = Instant::now() + Duration::from_secs_f64(cost as f64 / BYTES_PER_SECOND as f64);
         }
     }
