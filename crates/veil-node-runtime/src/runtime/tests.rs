@@ -7942,6 +7942,77 @@ async fn renewed_identity_certificate_resolves_across_two_independent_cores() {
 }
 
 #[tokio::test(flavor = "current_thread")]
+async fn full_publication_uses_the_already_reloaded_identity_cell() {
+    use veil_proto::identity_document::IdentityDocument;
+    use veil_proto::instance_registry::InstanceRegistry;
+    use veil_proto::mlkem_cert::MlKemKeyCert;
+    let (mut rt, _dir) = isolated_identity_republisher().await;
+    let old = rt.identity.sovereign_identity.get().unwrap();
+    let target = *old.node_id();
+    let instance = old.active_instance_id();
+    let renewed = old
+        .reissue_self_delegation(
+            veil_util::unix_secs_now_u64(),
+            old.document.valid_until_unix + 60,
+        )
+        .expect("ordinary standalone delegation renewal");
+    let expected = renewed.encode();
+
+    // Capture the old handle in the republish task, then perform the normal
+    // valid reload before that task's first publication. The filesystem
+    // watcher has not polled yet; the accepted shared cell is authoritative.
+    let mut receiver = rt.session_tx_registry.write().unwrap().register([0x52; 32]);
+    tokio::time::pause();
+    rt.spawn_sovereign_identity_republish_task();
+    let document_path = rt
+        .identity_dir
+        .join(veil_identity::sovereign::IDENTITY_DOCUMENT_FILE);
+    veil_util::atomic_write(&document_path, &expected).unwrap();
+    let current = Arc::new(
+        veil_identity::sovereign::SovereignIdentity::load_from_dir(&rt.identity_dir).unwrap(),
+    );
+    let expected_registry = super::identity_publish::full_registry(&current).encode();
+    rt.identity.sovereign_identity.set(current);
+    let observed = timeout(Duration::from_secs(1), async {
+        let mut actual = Vec::new();
+        while let Some((_, bytes)) = receiver.recv().await {
+            let query = veil_proto::routing::RecursiveQueryPayload::decode(
+                &bytes[veil_proto::HEADER_SIZE..],
+            )
+            .unwrap();
+            actual.push(query);
+            if actual.len() >= 3 {
+                break;
+            }
+        }
+        actual
+    })
+    .await;
+    tokio::time::resume();
+    rt.stop().await.unwrap();
+    let records = observed.expect("first publication before the file watch poll");
+    assert!(
+        records
+            .iter()
+            .any(|r| r.target_key == IdentityDocument::dht_key(&target) && r.payload == expected)
+    );
+    assert!(
+        records
+            .iter()
+            .any(|r| r.target_key == InstanceRegistry::dht_key(&target)
+                && r.payload == expected_registry)
+    );
+    let cert_record = records
+        .iter()
+        .find(|r| r.target_key == MlKemKeyCert::dht_key(&target, &instance))
+        .expect("certificate belongs to the renewed publication");
+    let cert = MlKemKeyCert::decode(&cert_record.payload).unwrap();
+    let doc = IdentityDocument::decode(&expected).unwrap();
+    veil_identity::mlkem_fanout::verify_mlkem_cert(&cert, &doc, veil_util::unix_secs_now_u64())
+        .unwrap();
+}
+
+#[tokio::test(flavor = "current_thread")]
 async fn first_session_event_publishes_without_the_five_second_poll() {
     let (mut rt, _dir) = isolated_identity_republisher().await;
     let mut diagnostics = rt.event_bus.subscribe();

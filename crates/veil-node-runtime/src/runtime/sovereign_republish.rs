@@ -78,6 +78,29 @@ impl ReplicationTopology {
     }
 }
 
+/// A file revision is consumed only once a read and its identity checks
+/// succeed. A transient read failure is not evidence that the update was
+/// applied, and a later poll may see the same modification timestamp.
+#[derive(Default)]
+struct IdentityFileWatch {
+    applied: Option<std::time::SystemTime>,
+}
+
+impl IdentityFileWatch {
+    fn read_changed<T, E>(
+        &mut self,
+        observed: Option<std::time::SystemTime>,
+        read: impl FnOnce() -> Result<T, E>,
+    ) -> Result<Option<T>, E> {
+        if observed.is_none() || observed == self.applied {
+            return Ok(None);
+        }
+        let loaded = read()?;
+        self.applied = observed;
+        Ok(Some(loaded))
+    }
+}
+
 impl NodeRuntime {
     /// runtime: periodic re-publish of the node's sovereign
     /// `IdentityDocument` to the DHT. Keeps the record fresh against
@@ -339,10 +362,9 @@ impl NodeRuntime {
                 // place when the document file's mtime advances.
                 let mut sov = sov;
                 let doc_path = veil_dir.join(veil_identity::sovereign::IDENTITY_DOCUMENT_FILE);
-                let mut last_seen_mtime: Option<std::time::SystemTime> =
-                    std::fs::metadata(&doc_path)
-                        .ok()
-                        .and_then(|m| m.modified().ok());
+                // The captured identity may predate the first stat. Check
+                // the initial file revision instead of assuming it was read.
+                let mut document_watch = IdentityFileWatch::default();
 
                 // Built once before the loop so we don't reallocate it on every
                 // tick — from the DOCUMENT, exactly as the startup publish
@@ -505,86 +527,72 @@ impl NodeRuntime {
                             // file's mtime against the previous tick.
                             let current_mtime =
                                 std::fs::metadata(&doc_path).ok().and_then(|m| m.modified().ok());
-                            if current_mtime != last_seen_mtime && current_mtime.is_some() {
-                                match veil_identity::sovereign::SovereignIdentity::load_from_dir(&veil_dir) {
-                                    Ok(new_sov) => {
-                                        // skip the K-closest STORE
-                                        // re-fan when the on-disk document is
-                                        // byte-identical to what we already
-                                        // have in memory. mtime changes for
-                                        // many reasons that don't change the
-                                        // protocol bytes — `touch`, atomic
-                                        // editor saves, `chmod`, OS-level
-                                        // filesystem ops. Without this guard
-                                        // every such no-op triggers a full
-                                        // K-closest STORE fan-out (≈ K × doc
-                                        // size = 8 × 1 KB = 8 KB outbound on
-                                        // cellular), wasting bandwidth on a
-                                        // device that can least afford it.
-                                        // Equality includes the master sig +
-                                        // every identity_key + valid_until
-                                        // so any meaningful rotation/revoke
-                                        // still goes through the publish path.
-                                        if new_sov.document == sov.document {
+                            match document_watch.read_changed(current_mtime, || {
+                                let loaded = veil_identity::sovereign::SovereignIdentity::load_from_dir(&veil_dir)
+                                    .map_err(|e| e.to_string())?;
+                                if !super::identity_publish::identity_reload_allowed(
+                                    *sov.node_id(), *loaded.node_id(),
+                                ) {
+                                    return Err("identity re-read names a different identity".to_owned());
+                                }
+                                Ok(loaded)
+                            }) {
+                                Ok(Some(new_sov)) => {
+                                    // A successful explicit reload may have
+                                    // already installed this exact document.
+                                    let installed = sovereign_cell.get().filter(|current|
+                                        current.document == new_sov.document &&
+                                        current.sig_key_idx == new_sov.sig_key_idx
+                                    );
+                                    if let Some(current) = installed {
+                                        if sov.document == current.document &&
+                                            sov.sig_key_idx == current.sig_key_idx
+                                        {
                                             logger.debug(
                                                 "node.sovereign_identity.on_change_no_op",
-                                                format!(
-                                                    "node_id={} mtime advanced but document bytes unchanged — skip republish",
-                                                    veil_util::bytes_to_hex(new_sov.node_id()),
-                                                ),
+                                                "file revision advanced but the tracked document is unchanged",
                                             );
-                                            last_seen_mtime = current_mtime;
                                             continue;
                                         }
+                                        // Explicit reload installed the document, but
+                                        // its full tracked placement is still outstanding.
+                                        sov = current;
+                                    } else {
                                         logger.info(
                                             "node.sovereign_identity.reloaded_on_change",
-                                            format!(
-                                                "node_id={} new_valid_until={} prev_valid_until={}",
-                                                veil_util::bytes_to_hex(new_sov.node_id()),
-                                                new_sov.document.valid_until_unix,
-                                                sov.document.valid_until_unix,
-                                            ),
+                                            "updated local identity document loaded",
                                         );
                                         sov = std::sync::Arc::new(new_sov);
-                                        // Everything else reads the cell, so a
-                                        // re-read that stops at this task's own
-                                        // handle changes what the DHT is told
-                                        // and nothing about what this node does.
                                         sovereign_cell.set(std::sync::Arc::clone(&sov));
-                                        // Rebuild registry with the fresh sovereign handle.
-                                        registry =
-                                            super::identity_publish::full_registry(&sov);
-                                        // Immediate re-publish of document + registry.
-                                        if let Err(e) = veil_identity::publish::publish_identity_document(
-                                            &sov.document, &publisher,
-                                        ).await {
-                                            logger.warn(
-                                                "node.sovereign_identity.on_change_publish_failed",
-                                                format!("document republish after reload failed: {e}"),
-                                            );
-                                        }
-                                        if let Err(e) = veil_identity::publish::publish_instance_registry(
-                                            &registry, &publisher,
-                                        ).await {
-                                            logger.warn(
-                                                "node.sovereign_identity.on_change_registry_failed",
-                                                format!("registry republish after reload failed: {e}"),
-                                            );
-                                        }
                                     }
-                                    Err(e) => {
-                                        logger.warn(
-                                            "node.sovereign_identity.reload_on_change_failed",
-                                            format!(
-                                                "reload after mtime change failed: {e} — keeping previous identity in-memory"
-                                            ),
-                                        );
-                                    }
+                                    registry = super::identity_publish::full_registry(&sov);
+                                    // Use the ordinary full-bundle path, so
+                                    // the certificate and placement retries
+                                    // belong to the same updated document.
+                                    next_publish_reason = "identity_change";
+                                    interval.reset_immediately();
                                 }
-                                last_seen_mtime = current_mtime;
+                                Ok(None) => {}
+                                Err(e) => logger.warn(
+                                    "node.sovereign_identity.reload_on_change_failed",
+                                    format!("reload failed: {e} — keeping previous identity, will retry"),
+                                ),
                             }
                         }
                         _ = interval.tick() => {
+                            // Explicit reload and maintenance can install a
+                            // verified document without this watcher's poll.
+                            // Publish that snapshot, never a stale captured
+                            // handle or a registry from a different revision.
+                            if let Some(current) = sovereign_cell.get()
+                                && super::identity_publish::identity_reload_allowed(
+                                    *sov.node_id(), *current.node_id(),
+                                )
+                                && !Arc::ptr_eq(&sov, &current)
+                            {
+                                sov = current;
+                                registry = super::identity_publish::full_registry(&sov);
+                            }
                             // Capture before enqueueing so a session that appears
                             // during publication still gets a placement repair.
                             pending_topology_at = None;
@@ -878,6 +886,33 @@ impl NodeRuntime {
 mod tests {
     use super::adaptive_republish_interval;
     use std::time::Duration;
+
+    #[test]
+    fn transient_identity_read_failure_does_not_consume_the_revision() {
+        use super::IdentityFileWatch;
+        use std::time::{Duration, SystemTime};
+        let stamp = SystemTime::UNIX_EPOCH + Duration::from_secs(1);
+        let mut watch = IdentityFileWatch::default();
+        assert_eq!(
+            watch.read_changed(Some(stamp), || Err::<u8, _>("temporary read failure")),
+            Err("temporary read failure")
+        );
+        assert_eq!(
+            watch.read_changed(Some(stamp), || Ok::<_, &str>(42)),
+            Ok(Some(42))
+        );
+        assert_eq!(
+            watch.read_changed(Some(stamp), || -> Result<u8, &str> {
+                panic!("a successfully applied revision need not be read again")
+            }),
+            Ok(None)
+        );
+        let next = stamp + Duration::from_secs(1);
+        assert_eq!(
+            watch.read_changed(Some(next), || Ok::<_, &str>(43)),
+            Ok(Some(43))
+        );
+    }
 
     #[tokio::test]
     async fn topology_gate_ignores_responses_but_retains_first_session_and_reconnect() {
