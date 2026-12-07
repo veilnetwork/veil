@@ -196,11 +196,10 @@ impl NodeRuntime {
                         local_node_id_for_replication,
                     );
                 // One-shot, once the routing table has had a chance to fill:
-                // ask the network for OUR OWN certificate exactly as a peer
-                // would, and print it beside the keys we actually hold. Equal
-                // means a peer can seal something we can open. Different means
-                // every peer is sealing to keys we cannot answer, and no amount
-                // of looking at our own publish path would ever show it.
+                // use the ordinary resolver for OUR OWN certificate and
+                // compare with the keys we actually hold. The resolver may
+                // select local material; matching is useful for local
+                // consistency but cannot establish visibility to remote peers.
                 let _selfcheck = {
                     let resolver = Arc::clone(&selfcheck_resolver);
                     let ring = Arc::clone(&selfcheck_ring);
@@ -229,36 +228,34 @@ impl NodeRuntime {
                     crate::runtime::AbortOnDrop(tokio::spawn(async move {
                         tokio::time::sleep(SELFCHECK_DELAY).await;
                         let Some(sov) = cell.get() else { return };
-                        let held_pk = veil_util::bytes_to_hex(&ring.current_ratchet_pk()[..4]);
-                        let held_ek = veil_util::bytes_to_hex(&ring.current_ek()[..4]);
                         match resolver
                             .resolve_cert_for_instance(*sov.node_id(), sov.active_instance_id())
                             .await
                         {
                             Some(c) => {
-                                let net_pk = veil_util::bytes_to_hex(&c.ratchet_x25519_pk[..4]);
-                                let net_ek =
-                                    veil_util::bytes_to_hex(&c.mlkem_ek[..4.min(c.mlkem_ek.len())]);
-                                let agree = net_pk == held_pk && net_ek == held_ek;
-                                let line = format!(
-                                    "network returns ratchet_pk={net_pk} ek={net_ek}; \
-                                     we hold ratchet_pk={held_pk} ek={held_ek} — {}",
-                                    if agree { "AGREE" } else { "DISAGREE" }
-                                );
-                                // A warning only when there is something wrong.
+                                // Read the current keys after the awaited lookup: a
+                                // rotation may have completed while it was pending.
+                                // Compare full keys, not abbreviated log labels.
+                                let agree = c.ratchet_x25519_pk == ring.current_ratchet_pk()
+                                    && c.mlkem_ek.as_slice() == ring.current_ek().as_slice();
+                                // The resolver can answer from the local mirror or
+                                // remembered certificates. This is a local
+                                // consistency check, NOT a remote storage receipt.
                                 if agree {
-                                    lg.info("node.identity.selfcheck", line);
+                                    lg.info(
+                                        "node.identity.selfcheck",
+                                        "resolved own certificate matches current local keys; remote replication not verified",
+                                    );
                                 } else {
-                                    lg.warn("node.identity.selfcheck", line);
+                                    lg.warn(
+                                        "node.identity.selfcheck",
+                                        "resolved own certificate differs from current local keys; remote availability unknown",
+                                    );
                                 }
                             }
                             None => lg.warn(
                                 "node.identity.selfcheck",
-                                format!(
-                                    "network returned NO certificate for us; we hold \
-                                     ratchet_pk={held_pk} ek={held_ek} — no peer can seal \
-                                     anything this node could open"
-                                ),
+                                "own certificate did not resolve locally; remote availability unknown",
                             ),
                         }
                     }))

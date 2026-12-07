@@ -4919,6 +4919,86 @@ mod tests {
         (make_test_resolver(dht), signer.doc, instances, certs)
     }
 
+    // Use ordinary signed records of an existing identity. The test changes
+    // neither the identity nor its instance when the certificate is renewed.
+    #[tokio::test]
+    async fn renewed_certificate_replaces_remembered_version_after_restart() {
+        use crate::mlkem_cert_store::MlKemCertStore;
+
+        let (fixture, doc, instances, renewed) = family_walk_fixture(1);
+        let target = doc.node_id;
+        let instance = instances[0].instance_id;
+        let key = MlKemKeyCert::dht_key(&target, &instance);
+        let dir = tempfile::tempdir().unwrap();
+        let config = dir.path().join("node.toml");
+        let dht = fixture.dht.clone();
+        let now = unix_now();
+        {
+            let store = Arc::new(MlKemCertStore::load(&config, now));
+            let resolver = make_test_resolver_with_store(dht.clone(), store);
+            let initial = resolver
+                .fetch_verified_cert_for_instance(target, instance)
+                .await
+                .expect("initial certificate");
+            assert_eq!(initial.cert_version, 1);
+        }
+        // The peer renewed its certificate while the sender was closed.
+        dht.store_local(key, renewed[0].encode());
+        {
+            let store = Arc::new(MlKemCertStore::load(&config, now));
+            assert!(matches!(store.recall(&target, &instance, &doc, now),
+                CertRecall::Verified(c) if c.cert_version == 1));
+            let resolver = make_test_resolver_with_store(dht, store);
+            let current = resolver
+                .fetch_verified_cert_for_instance(target, instance)
+                .await
+                .expect("renewed certificate");
+            assert_eq!(current.cert_version, renewed[0].cert_version);
+            assert_eq!(current.node_id, target);
+            assert_eq!(current.instance_id, instance);
+        }
+        let remembered = MlKemCertStore::load(&config, now);
+        assert!(matches!(remembered.recall(&target, &instance, &doc, now),
+            CertRecall::Verified(c) if c.cert_version == renewed[0].cert_version));
+    }
+
+    #[tokio::test]
+    async fn existing_identity_recovers_when_certificate_becomes_available() {
+        let (fixture, doc, instances, renewed) = family_walk_fixture(1);
+        let target = doc.node_id;
+        let instance = instances[0].instance_id;
+        // An ordinary temporary availability gap: the identity and its
+        // registry are present, its renewed certificate has not arrived yet.
+        let dht = Arc::new(KademliaService::new([1; 32]));
+        for key in [
+            IdentityDocument::dht_key(&target),
+            InstanceRegistry::dht_key(&target),
+        ] {
+            dht.store_local(key, fixture.dht.get_local(&key).unwrap());
+        }
+        let resolver = make_test_resolver(dht.clone()).with_instance_miss_ttl(Duration::ZERO);
+        assert!(
+            resolver
+                .fetch_verified_cert_for_instance(target, instance)
+                .await
+                .is_none()
+        );
+        let counts = resolver.key_lookup_failure_counts().unwrap();
+        assert_eq!(counts.document, 0);
+        assert_eq!(counts.certificate, 1);
+        dht.store_local(
+            MlKemKeyCert::dht_key(&target, &instance),
+            renewed[0].encode(),
+        );
+        let recovered = resolver
+            .fetch_verified_cert_for_instance(target, instance)
+            .await
+            .expect("available certificate after retry window");
+        assert_eq!(recovered.cert_version, renewed[0].cert_version);
+        assert_eq!(resolver.instance_walk_count(), 2);
+        assert!(!resolver.recently_missed(&(target, Some(instance))));
+    }
+
     #[tokio::test]
     async fn family_walk_overlaps_bounded_requests_and_keeps_registry_order() {
         let (resolver, doc, instances, certs) = family_walk_fixture(6);
