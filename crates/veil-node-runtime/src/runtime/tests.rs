@@ -7587,6 +7587,160 @@ async fn private_certificate_notice_requires_current_signed_instance_keys() {
     runtime.stop().await.unwrap();
 }
 
+/// A real loopback network, not an outbox witness or the publisher's own
+/// mirror. The reader joins only after publication and after the publisher
+/// has stopped, so it can obtain the peer's certificate only through the
+/// independent core's retained records.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn existing_identity_certificate_resolves_through_independent_core() {
+    use veil_cfg::{BootstrapPeer, NodeRole};
+    use veil_proto::{
+        identity_document::IdentityDocument, instance_registry::InstanceRegistry,
+        mlkem_cert::MlKemKeyCert,
+    };
+
+    fn isolated_config(identity: IdentityConfig, role: NodeRole) -> Config {
+        let mut config = runtime_config_with_listen();
+        config.identity = Some(IdentityConfig {
+            node_id: Some(NodeId::from_public_key(identity.algo, &identity.public_key).unwrap()),
+            role,
+            lazy_mining: false,
+            ..identity
+        });
+        config.peers.clear();
+        config.bootstrap_peers.clear();
+        config.global.builtin_seed_policy = veil_cfg::BuiltinSeedPolicy::Never;
+        config.global.meeting_points = veil_cfg::MeetingPoints::Only(Vec::new());
+        config.pex.enabled = false;
+        config.nat.enabled = false;
+        config
+    }
+
+    fn fresh_identity() -> IdentityConfig {
+        veil_cfg::identity_ops::IdentityUseCases::new(veil_cfg::identity_ops::IdentityPowParams {
+            difficulty: veil_crypto::DEFAULT_POW_DIFFICULTY,
+            timeout: Duration::from_secs(300),
+            threads: veil_crypto::available_thread_count(),
+        })
+        .provision(SignatureAlgorithm::Ed25519, None)
+        .expect("test identity")
+    }
+
+    let dir = tempfile::tempdir().unwrap();
+    let path = |name: &str| {
+        let sub = dir.path().join(name);
+        std::fs::create_dir(&sub).unwrap();
+        sub.join("node.toml")
+    };
+    let core_path = path("core");
+    let publisher_path = path("publisher");
+    let reader_path = path("reader");
+    let core_config = isolated_config(test_support::valid_identity(), NodeRole::Core);
+    // Generate all identities before starting any network services.
+    let mut publisher_config = isolated_config(fresh_identity(), NodeRole::Leaf);
+    let mut reader_config = isolated_config(fresh_identity(), NodeRole::Leaf);
+    veil_cfg::save_config(&core_path, &core_config).unwrap();
+    let mut core = NodeRuntime::start(&core_path, true).await.unwrap();
+    let listen = core
+        .listens()
+        .into_iter()
+        .find_map(|l| l.local_addr)
+        .unwrap();
+    let core_identity = core_config.identity.as_ref().unwrap();
+    let bootstrap = BootstrapPeer {
+        transport: format!("tcp://{listen}"),
+        public_key: core_identity.public_key.clone(),
+        nonce: core_identity.nonce.clone(),
+        algo: core_identity.algo,
+        tls_cert: None,
+        tls_ca_cert: None,
+    };
+    publisher_config.bootstrap_peers = vec![bootstrap.clone()];
+    reader_config.bootstrap_peers = vec![bootstrap];
+    veil_cfg::save_config(&publisher_path, &publisher_config).unwrap();
+    veil_cfg::save_config(&reader_path, &reader_config).unwrap();
+
+    let mut publisher = NodeRuntime::start(&publisher_path, true).await.unwrap();
+    let identity = publisher.sovereign_identity().unwrap();
+    let target = *identity.node_id();
+    let instance = identity.active_instance_id();
+    let keys = [
+        IdentityDocument::dht_key(&target),
+        InstanceRegistry::dht_key(&target),
+        MlKemKeyCert::dht_key(&target, &instance),
+    ];
+    // Wait for real network replication, not a forced debug republish.
+    let replicated = timeout(Duration::from_secs(30), async {
+        loop {
+            if keys.iter().all(|key| core.dht_get_local(key).is_some()) {
+                break;
+            }
+            sleep(Duration::from_millis(50)).await;
+        }
+    })
+    .await;
+    let remote_cert = core
+        .dht_get_local(&keys[2])
+        .and_then(|bytes| MlKemKeyCert::decode(&bytes).ok());
+
+    publisher.stop().await.unwrap();
+    let mut reader = NodeRuntime::start(&reader_path, true).await.unwrap();
+    let result = async {
+        if replicated.is_err() {
+            return Err(format!(
+                "core did not retain full bundle: {:?}",
+                keys.map(|k| core.dht_get_local(&k).is_some())
+            ));
+        }
+        let expected = remote_cert.ok_or("core certificate did not decode")?;
+        timeout(Duration::from_secs(15), async {
+            loop {
+                if reader
+                    .sessions()
+                    .iter()
+                    .any(|s| s.state == SessionState::Active)
+                {
+                    break;
+                }
+                sleep(Duration::from_millis(50)).await;
+            }
+        })
+        .await
+        .map_err(|_| "reader did not join independent core")?;
+        let resolver = reader.proxy_mlkem_ek_resolver();
+        let resolved = resolver
+            .resolve_cert_for_instance(target, instance)
+            .await
+            .ok_or_else(|| {
+                format!(
+                    "independent device lookup failed: {:?}",
+                    resolver.key_lookup_failure_counts()
+                )
+            })?;
+        if resolved.node_id != target
+            || resolved.instance_id != instance
+            || resolved.mlkem_ek != expected.mlkem_pubkey
+            || resolved.ratchet_x25519_pk != expected.ratchet_x25519_pubkey
+        {
+            return Err(
+                "resolved certificate differs from the core's stored certificate".to_owned(),
+            );
+        }
+        let family = resolver.resolve_device_certs(target).await;
+        if family.is_empty() || !family.iter().any(|(_, c)| c.instance_id == instance) {
+            return Err(format!(
+                "independent family lookup failed: {:?}",
+                resolver.key_lookup_failure_counts()
+            ));
+        }
+        Ok::<(), String>(())
+    }
+    .await;
+    reader.stop().await.unwrap();
+    core.stop().await.unwrap();
+    result.expect("existing identity remains discoverable through independent core");
+}
+
 #[tokio::test(flavor = "current_thread")]
 async fn first_session_event_publishes_without_the_five_second_poll() {
     let (mut rt, _dir) = isolated_identity_republisher().await;
