@@ -716,6 +716,21 @@ final int Function(Pointer<VeilAudioPlayerHandle>, double)
                     Float)>>('veil_media_player_set_speed')
         .asFunction();
 
+// Older native libraries do not have the per-player volume control.
+int Function(Pointer<VeilAudioPlayerHandle>, double)? _lookupPlayerSetVolume() {
+  try {
+    return nativeLib
+        .lookup<NativeFunction<Int32 Function(Pointer<VeilAudioPlayerHandle>, Float)>>(
+          'veil_media_player_set_volume',
+        ).asFunction();
+  } on ArgumentError {
+    return null;
+  }
+}
+
+final int Function(Pointer<VeilAudioPlayerHandle>, double)?
+    veilMediaPlayerSetVolume = _lookupPlayerSetVolume();
+
 final int Function(Pointer<VeilAudioPlayerHandle>) veilMediaPlayerPositionMs =
     nativeLib
         .lookup<NativeFunction<Int32 Function(Pointer<VeilAudioPlayerHandle>)>>(

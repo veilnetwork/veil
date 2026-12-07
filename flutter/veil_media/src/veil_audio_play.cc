@@ -15,6 +15,7 @@
 
 #include <atomic>
 #include <cstdlib>
+#include <cmath>
 #include <cstring>
 #include <mutex>
 #include <vector>
@@ -192,12 +193,13 @@ class PlaybackSink : public webrtc::AudioTransport {
 
     std::lock_guard<std::mutex> lk(mu_);
     const float speed = speed_.load(std::memory_order_relaxed);
+    const float volume = volume_.load(std::memory_order_relaxed);
     const bool paused = paused_.load(std::memory_order_relaxed);
     const size_t total = pcm_.size();
     for (size_t i = 0; i < nSamples; i++) {
       int16_t s = 0;
       if (!paused && cursor_ < total) {
-        s = pcm_[cursor_];
+        s = static_cast<int16_t>(pcm_[cursor_] * volume);
         // Advance the source cursor by `speed` frames per output frame (naive
         // time-compression). Accumulate the fraction so 1.5x is exact over time.
         frac_ += speed;
@@ -242,6 +244,9 @@ class PlaybackSink : public webrtc::AudioTransport {
     if (s > 3.0f) s = 3.0f;
     speed_.store(s, std::memory_order_relaxed);
   }
+  void set_volume(float volume) {
+    volume_.store(volume, std::memory_order_relaxed);
+  }
   void seek_ms(int ms) {
     std::lock_guard<std::mutex> lk(mu_);
     if (ms < 0) ms = 0;
@@ -260,6 +265,7 @@ class PlaybackSink : public webrtc::AudioTransport {
   size_t cursor_ = 0;   // source frame index
   float frac_ = 0;      // fractional-step accumulator for non-integer speeds
   std::atomic<float> speed_{1.0f};
+  std::atomic<float> volume_{1.0f};
   std::atomic<bool> paused_{false};
   std::atomic<bool> finished_{false};
   std::atomic<size_t> pos_frames_{0};
@@ -382,6 +388,21 @@ int veil_media_player_set_speed(VeilAudioPlayer* p, float speed) {
 #else
   (void)p;
   (void)speed;
+  return VEIL_PLAY_ERR;
+#endif
+  VEIL_MEDIA_GUARD_END(VEIL_PLAY_ERR)
+}
+
+int veil_media_player_set_volume(VeilAudioPlayer* p, float volume) {
+  VEIL_MEDIA_GUARD_BEGIN
+#if defined(VEIL_MEDIA_HAVE_WEBRTC)
+  if (!p || !p->sink || !std::isfinite(volume) || volume < 0 || volume > 1)
+    return VEIL_PLAY_ERR_ARG;
+  p->sink->set_volume(volume);
+  return VEIL_PLAY_OK;
+#else
+  (void)p;
+  (void)volume;
   return VEIL_PLAY_ERR;
 #endif
   VEIL_MEDIA_GUARD_END(VEIL_PLAY_ERR)

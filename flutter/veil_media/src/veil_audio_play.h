@@ -57,6 +57,9 @@ int veil_media_player_seek(VeilAudioPlayer* p, int ms);
 /* Playback speed multiplier (e.g. 1.0, 1.5, 2.0). Clamped to a sane range. */
 int veil_media_player_set_speed(VeilAudioPlayer* p, float speed);
 
+/* Per-player gain, 0 (mute) to 1 (unchanged). Does not change device volume. */
+int veil_media_player_set_volume(VeilAudioPlayer* p, float volume);
+
 /* Current playback position + total duration, in ms (for a progress bar). */
 int veil_media_player_position_ms(VeilAudioPlayer* p);
 int veil_media_player_duration_ms(VeilAudioPlayer* p);

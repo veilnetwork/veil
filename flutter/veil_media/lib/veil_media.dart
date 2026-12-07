@@ -1460,9 +1460,15 @@ class VeilAudioPlayer {
     if (_alive) ffi.veilMediaPlayerSeek(_ptr, ms);
   }
 
-  void setSpeed(double speed) {
-    if (_alive) ffi.veilMediaPlayerSetSpeed(_ptr, speed);
-  }
+  bool setSpeed(double speed) =>
+      _alive && speed.isFinite && speed >= 0.5 && speed <= 3.0 &&
+      ffi.veilMediaPlayerSetSpeed(_ptr, speed) == 0;
+
+  bool get supportsVolume => _alive && ffi.veilMediaPlayerSetVolume != null;
+
+  bool setVolume(double volume) =>
+      supportsVolume && volume.isFinite && volume >= 0 && volume <= 1 &&
+      ffi.veilMediaPlayerSetVolume!(_ptr, volume) == 0;
 
   int get positionMs => _alive ? ffi.veilMediaPlayerPositionMs(_ptr) : 0;
   int get durationMs => _alive ? ffi.veilMediaPlayerDurationMs(_ptr) : 0;
