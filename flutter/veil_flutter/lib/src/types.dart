@@ -114,16 +114,19 @@ enum VeilEventKind {
   /// the client should drain its mailbox promptly. Best-effort hint: a missed
   /// wake only delays the next scheduled drain.
   mailboxWake(ffi.veilEventMailboxWake),
+
   /// Empty local-IPC wake hint for the host's durable authorization checkpoint.
   /// Matches veil_proto::event_kind::PEER_AUTHORIZATION_CHANGED. This extends
   /// the opaque event payload protocol, not the C function ABI.
   peerAuthorizationChanged(6),
+
   /// Empty local-IPC hint that an active session gained a TX registration.
   sessionAdmitted(7),
 
   /// Identifier-free local diagnostics after a key-related send refusal.
   keyLookupFailure(12),
   keyDiagnosticDetail(13),
+  sdkReceiveStatus(14),
   unknown(-1);
 
   const VeilEventKind(this.wireByte);
@@ -219,6 +222,21 @@ class VeilEvent {
       _ => false,
     };
     return valid ? (stage: stage, kind: type, values: values) : null;
+  }
+
+  /// Cumulative local SDK queue outcomes and terminal connection reason.
+  /// No identities or payload data; not a remote delivery receipt.
+  ({int endReason, List<int> counters})? get sdkReceiveStatus {
+    if (kind != VeilEventKind.sdkReceiveStatus ||
+        payload.length != 26 ||
+        payload[0] != 1 ||
+        payload[1] > 5) return null;
+    final data = ByteData.sublistView(payload);
+    final counters = List<int>.generate(6, (i) => data.getUint32(2 + 4 * i));
+    // All counters saturate independently at u32::MAX.
+    final total = counters.skip(1).fold<int>(0, (a, b) => a + b);
+    if (counters[0] != (total > 0xffffffff ? 0xffffffff : total)) return null;
+    return (endReason: payload[1], counters: counters);
   }
 
   /// Convenience: decode `MOBILE_TIER_CHANGED` payload as a tier byte.

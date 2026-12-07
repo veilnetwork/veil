@@ -450,3 +450,98 @@ fn a_v2_handler_is_told_the_origin_device_or_null() {
         vec![(Some([0xDE; 32]), vec![1u8; 8]), (None, vec![2u8; 8])],
     );
 }
+
+#[test]
+fn v3_drains_datagrams_then_signals_end_once() {
+    unsafe extern "C" fn callback(
+        user: *mut std::ffi::c_void,
+        node: *const u8,
+        app: *const u8,
+        device: *const u8,
+        provenance: u8,
+        reply: u64,
+        data: *const u8,
+        len: size_t,
+    ) {
+        let seen = unsafe { &*(user as *const StdMutex<Vec<Option<usize>>>) };
+        if node.is_null() {
+            assert!(app.is_null() && device.is_null() && data.is_null());
+            assert_eq!((provenance, reply, len), (0, 0, 0));
+            seen.lock().unwrap().push(None);
+        } else {
+            seen.lock().unwrap().push(Some(len));
+            unsafe { veil_free_buf(node as *mut u8, 96 + len) };
+        }
+    }
+
+    let rt = build_runtime().unwrap();
+    let seen = Box::new(StdMutex::new(Vec::<Option<usize>>::new()));
+    let cb_cell = Arc::new(StdMutex::new(Some(RecvCbSlot {
+        cb: RecvFn::V3(callback),
+        user_addr: (&*seen as *const StdMutex<Vec<Option<usize>>>) as usize,
+    })));
+    let (tx, rx) = mpsc::channel(4);
+    let task = rt.spawn(run_recv_dispatch_loop(rx, Arc::clone(&cb_cell)));
+    rt.block_on(async move {
+        tx.send(frame(1)).await.unwrap();
+        let mut empty = frame(2);
+        empty.data.clear();
+        tx.send(empty).await.unwrap();
+        drop(tx);
+        task.await.unwrap();
+    });
+    assert_eq!(*seen.lock().unwrap(), vec![Some(8), Some(0), None]);
+    assert!(matches!(cb_cell.lock().unwrap().unwrap().cb, RecvFn::Ended));
+}
+
+#[test]
+fn sdk_status_has_a_final_snapshot_outside_the_normal_event_queue() {
+    unsafe extern "C" fn callback(
+        user: *mut std::ffi::c_void,
+        kind: u8,
+        payload: *const u8,
+        len: size_t,
+    ) {
+        let seen = unsafe { &*(user as *const StdMutex<Vec<(u8, Vec<u8>)>>) };
+        let bytes = if len == 0 {
+            Vec::new()
+        } else {
+            unsafe { std::slice::from_raw_parts(payload, len) }.to_vec()
+        };
+        seen.lock().unwrap().push((kind, bytes));
+        if len > 0 {
+            unsafe { veil_free_buf(payload as *mut u8, len) };
+        }
+    }
+    let rt = build_runtime().unwrap();
+    let seen = Box::new(StdMutex::new(Vec::<(u8, Vec<u8>)>::new()));
+    let cb_cell = Arc::new(StdMutex::new(Some(EventCbSlot {
+        cb: callback,
+        user_addr: (&*seen as *const StdMutex<Vec<(u8, Vec<u8>)>>) as usize,
+    })));
+    let (tx, rx) = mpsc::channel(1);
+    let (status, changes) = watch::channel(veilclient::client::ReceiveStatus::default());
+    tx.try_send(veilclient::VeilEvent {
+        kind: 0,
+        payload: vec![0, 1],
+    })
+    .unwrap();
+    status.send_modify(|s| {
+        s.arrived = 2;
+        s.enqueued = 1;
+        s.full = 1;
+        s.end_reason = 1;
+    });
+    drop(tx);
+    rt.block_on(run_event_dispatch_loop_with_status(rx, changes, cb_cell));
+    let captured = seen.lock().unwrap();
+    assert_eq!(captured.len(), 2);
+    assert_eq!(captured[0], (0, vec![0, 1]));
+    assert_eq!(
+        captured[1],
+        (
+            veil_proto::event_kind::SDK_RECEIVE_STATUS,
+            sdk_receive_event(*status.borrow()).payload
+        )
+    );
+}

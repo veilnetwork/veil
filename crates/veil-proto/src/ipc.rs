@@ -6461,6 +6461,10 @@ pub mod event_kind {
     /// Local-only identifier-free stage diagnostics. Version, stage, kind,
     /// followed by seven big-endian u32 fields. See key_diagnostic_detail.
     pub const KEY_DIAGNOSTIC_DETAIL: u8 = 13;
+    /// SDK-local (never emitted by the daemon): version, termination reason,
+    /// six big-endian u32 cumulative datagram counts: arrival, admitted,
+    /// full, closed receiver, missing endpoint, malformed.
+    pub const SDK_RECEIVE_STATUS: u8 = 14;
 }
 
 /// A lookup stage, never a peer identifier.

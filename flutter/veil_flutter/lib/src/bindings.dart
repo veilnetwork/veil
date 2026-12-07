@@ -704,6 +704,22 @@ final int Function(
     .asFunction();
 
 final int Function(
+  Pointer<VeilApp>,
+  Pointer<NativeFunction<VeilRecvCbV2Native>>,
+  Pointer<Void>,
+  Pointer<Pointer<Utf8>>,
+) veilAppSetRecvHandlerV3 = nativeLib
+    .lookup<
+        NativeFunction<
+            Int32 Function(
+              Pointer<VeilApp>,
+              Pointer<NativeFunction<VeilRecvCbV2Native>>,
+              Pointer<Void>,
+              Pointer<Pointer<Utf8>>,
+            )>>('veil_app_set_recv_handler_v3')
+    .asFunction();
+
+final int Function(
   Pointer<VeilHandle>,
   Pointer<NativeFunction<VeilEventCbNative>>,
   Pointer<Void>,

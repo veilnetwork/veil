@@ -898,25 +898,43 @@ pub struct VeilClient {
     /// Authentication token returned by the node in the HELLO_OK response.
     pub client_token: [u8; 16],
     pnet_status_reader: Option<watch::Sender<()>>,
-    /// handle to the dispatch reader
-    /// task, aborted on `VeilClient` drop so the task does not
-    /// linger on a closed IPC socket holding (now-dropped)
-    /// dispatch table. Without this, on `VeilClient::drop`, the
+    /// Handle to the dispatch reader task. Explicit stop on
+    /// `VeilClient` drop lets the reader retire its channels before
+    /// exiting rather than leaving split endpoints waiting forever.
+    /// Without it, on `VeilClient::drop`, the
     /// reader stays alive until its blocking `read_frame_raw` returns
     /// an error from the OS — typically immediate, but in pathological
     /// cases (kernel-level buffering on a non-Linux host) the task
     /// could hold an `Arc<Mutex<DispatchTable>>` reference for an
     /// arbitrary window.
     reader_task: Option<tokio::task::JoinHandle<()>>,
+    reader_stop: Option<tokio::sync::oneshot::Sender<()>>,
 }
 
 impl Drop for VeilClient {
     fn drop(&mut self) {
         self.writer.close_all_stream_credits();
-        if let Some(task) = self.reader_task.take() {
-            task.abort();
+        // Let the reader retire its dispatch channels, even when a split
+        // endpoint still holds the dispatch table. A local close preserves
+        // the existing writer's opportunity to finish queued writes.
+        if let Some(stop) = self.reader_stop.take() {
+            let _ = stop.send(());
         }
     }
+}
+
+/// Connection-local datagram accounting, never a delivery receipt or a peer
+/// identifier. Counters are cumulative for one SDK connection.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct ReceiveStatus {
+    pub arrived: u32,
+    pub enqueued: u32,
+    pub full: u32,
+    pub receiver_closed: u32,
+    pub endpoint_missing: u32,
+    pub malformed: u32,
+    /// 0 running; 1 EOF; 2 I/O; 3 protocol; 4 writer stopped; 5 local close.
+    pub end_reason: u8,
 }
 
 /// Per-endpoint message dispatch table.
@@ -1061,6 +1079,7 @@ pub(crate) struct DispatchTable {
     /// merged) on a second `events` call so re-subscribing after a
     /// receiver drop just works.
     event_sink: Option<EventSink>,
+    receive_status: watch::Sender<ReceiveStatus>,
 }
 
 enum EventSink {
@@ -1254,6 +1273,42 @@ impl DispatchTable {
         }
     }
 
+    fn dispatch_datagram(&self, endpoint_id: u32, message: crate::handle::IncomingMessage) {
+        let outcome = match self.endpoints.get(&endpoint_id) {
+            Some(tx) => match tx.try_send(message) {
+                Ok(()) => 0,
+                Err(mpsc::error::TrySendError::Full(_)) => 1,
+                Err(mpsc::error::TrySendError::Closed(_)) => 2,
+            },
+            None => 3,
+        };
+        self.receive_status.send_modify(|s| {
+            s.arrived = s.arrived.saturating_add(1);
+            let count = match outcome {
+                0 => &mut s.enqueued,
+                1 => &mut s.full,
+                2 => &mut s.receiver_closed,
+                _ => &mut s.endpoint_missing,
+            };
+            *count = count.saturating_add(1);
+        });
+    }
+
+    fn finish_receive(&mut self, reason: u8) {
+        self.receive_status.send_modify(|s| s.end_reason = reason);
+        // Dropping the senders lets consumers drain already-admitted work
+        // and then see EOF; split handles retaining this table cannot keep
+        // an otherwise dead receive channel open.
+        self.endpoints.clear();
+        self.inbound_streams.clear();
+        self.streams.clear();
+        self.event_sink = None;
+        self.pending_binds.clear();
+        while let Some((_, (tx, _data_tx))) = self.pending_stream_opens.pop_front() {
+            let _ = tx.send(Err(ClientError::ConnectionClosed));
+        }
+    }
+
     pub(crate) fn new() -> Self {
         Self {
             endpoints: Default::default(),
@@ -1296,6 +1351,7 @@ impl DispatchTable {
             pending_lookup_replicas: std::collections::VecDeque::new(),
             pending_lookup_relay_key: std::collections::VecDeque::new(),
             event_sink: None,
+            receive_status: watch::channel(ReceiveStatus::default()).0,
         }
     }
 }
@@ -1445,7 +1501,7 @@ impl VeilClient {
         // ── Split socket ─────────────────────────────────────────────────
         let (rh, wh) = stream.into_split();
         let (frame_tx, frame_rx) = mpsc::channel::<IpcWriterFrame>(FRAME_TX_CAPACITY);
-        tokio::spawn(run_writer_task(wh, frame_rx));
+        let writer_task_handle = tokio::spawn(run_writer_task(wh, frame_rx));
         let writer = SharedWriter::new(frame_tx)
             .with_stream_credit_window(veil_proto::ipc::negotiated_stream_write_window(
                 hello.flags,
@@ -1478,9 +1534,14 @@ impl VeilClient {
             (extra_flags & veil_proto::ipc::IPC_CAP_PNET_SESSION_HINTS != 0)
                 .then(|| watch::channel(()))
                 .unzip();
+        let (reader_stop, stop_rx) = tokio::sync::oneshot::channel();
         let reader_task_handle = tokio::spawn(async move {
             let _reader_lifetime = reader_lifetime;
-            reader_task(rh, dispatch_clone, writer_clone).await;
+            let reason = reader_task(rh, dispatch_clone, writer_clone, stop_rx).await;
+            if reason != 5 {
+                writer_task_handle.abort();
+                let _ = writer_task_handle.await;
+            }
         });
 
         Ok(Self {
@@ -1495,6 +1556,7 @@ impl VeilClient {
             pnet_authority,
             pnet_status_reader,
             reader_task: Some(reader_task_handle),
+            reader_stop: Some(reader_stop),
         })
     }
 
@@ -1641,6 +1703,9 @@ impl VeilClient {
         let request_id = self.writer.alloc_request_id();
         {
             let mut d = self.dispatch.lock().await;
+            if d.receive_status.borrow().end_reason != 0 {
+                return Err(ClientError::ConnectionClosed);
+            }
             prune_closed(&mut d.pending_binds);
             if d.pending_binds.len() >= MAX_PENDING_OPS {
                 return Err(ClientError::Protocol(
@@ -3340,7 +3405,10 @@ impl VeilClient {
     /// The dispatcher drops new events while the channel is full.
     pub async fn events(&self) -> mpsc::Receiver<VeilEvent> {
         let (tx, rx) = mpsc::channel(EVENT_QUEUE_CAPACITY);
-        self.dispatch.lock().await.event_sink = Some(EventSink::Queue(tx));
+        let mut d = self.dispatch.lock().await;
+        if d.receive_status.borrow().end_reason == 0 {
+            d.event_sink = Some(EventSink::Queue(tx));
+        }
         rx
     }
 
@@ -3352,8 +3420,16 @@ impl VeilClient {
     /// `EVENTS_LAGGED` event by daemons that send it.
     pub async fn events_with_lag(&self) -> broadcast::Receiver<VeilEvent> {
         let (tx, rx) = broadcast::channel(EVENT_QUEUE_CAPACITY);
-        self.dispatch.lock().await.event_sink = Some(EventSink::Broadcast(tx));
+        let mut d = self.dispatch.lock().await;
+        if d.receive_status.borrow().end_reason == 0 {
+            d.event_sink = Some(EventSink::Broadcast(tx));
+        }
         rx
+    }
+    /// Latest connection-local receive counters, including reader termination.
+    /// A watch retains the last exact snapshot instead of queueing each frame.
+    pub async fn receive_status(&self) -> watch::Receiver<ReceiveStatus> {
+        self.dispatch.lock().await.receive_status.subscribe()
     }
 }
 
@@ -3635,11 +3711,21 @@ async fn reader_task(
     mut rh: IpcReadHalf,
     dispatch: Arc<Mutex<DispatchTable>>,
     writer: SharedWriter,
-) {
-    loop {
-        let (hdr, body) = match read_frame_rh(&mut rh).await {
+    mut stop: tokio::sync::oneshot::Receiver<()>,
+) -> u8 {
+    let end_reason = loop {
+        // Cancelling a partial frame read is safe only here: either other
+        // branch retires the entire connection, never resumes parsing.
+        let read = tokio::select! {
+            result = read_frame_rh(&mut rh) => result,
+            _ = writer.tx.closed() => break 4,
+            _ = &mut stop => break 5,
+        };
+        let (hdr, body) = match read {
             Ok(f) => f,
-            Err(_) => break, // connection closed
+            Err(ClientError::Io(e)) if e.kind() == std::io::ErrorKind::UnexpectedEof => break 1,
+            Err(ClientError::Protocol(_)) => break 3,
+            Err(_) => break 2,
         };
 
         let msg_type = match LocalAppMsg::try_from(hdr.msg_type) {
@@ -3676,11 +3762,11 @@ async fn reader_task(
                         &p.data,
                     );
                     let d = dispatch.lock().await;
-                    if let Some(tx) = d.endpoints.get(&p.endpoint_id) {
-                        // try_send → drop on full. Matches the daemon's
-                        // drop-on-overflow semantics; keeps memory bounded
-                        // when the application thread can't drain in time.
-                        let _ = tx.try_send(crate::handle::IncomingMessage {
+                    // Keep the bounded drop-on-overflow semantics, but account
+                    // for every result rather than calling refusal a handoff.
+                    d.dispatch_datagram(
+                        p.endpoint_id,
+                        crate::handle::IncomingMessage {
                             src_node_id: p.src_node_id,
                             // X/V-01: the trust level the daemon decided for
                             // `src_node_id` rides the last wire byte. Dropping
@@ -3697,8 +3783,14 @@ async fn reader_task(
                             data: p.data.to_vec(),
                             reply_id: p.reply_id,
                             src_device: p.origin_device,
-                        });
-                    }
+                        },
+                    );
+                } else {
+                    let d = dispatch.lock().await;
+                    d.receive_status.send_modify(|s| {
+                        s.arrived = s.arrived.saturating_add(1);
+                        s.malformed = s.malformed.saturating_add(1);
+                    });
                 }
             }
             LocalAppMsg::StreamOpenOk => {
@@ -4344,23 +4436,11 @@ async fn reader_task(
             }
             _ => {}
         }
-    }
+    };
 
     writer.close_all_stream_credits();
-
-    // audit cycle-6 (P3): the read loop only exits when the IPC connection is
-    // closed (daemon death / socket error). Drain every pending stream-open
-    // waiter and fail it with `ConnectionClosed` so callers blocked in
-    // `open_stream` return immediately instead of waiting out
-    // `STREAM_OPEN_TIMEOUT`. (Other pending-RPC queues already wrap their await
-    // in `recv_with_timeout`, so the stream-open queue is the one that needs an
-    // explicit drain here.)
-    {
-        let mut d = dispatch.lock().await;
-        while let Some((_, (tx, _data_tx))) = d.pending_stream_opens.pop_front() {
-            let _ = tx.send(Err(ClientError::ConnectionClosed));
-        }
-    }
+    dispatch.lock().await.finish_receive(end_reason);
+    end_reason
 }
 
 // ── Frame I/O helpers ─────────────────────────────────────────────────────────
@@ -4529,6 +4609,48 @@ mod tests {
     use super::*;
 
     #[tokio::test]
+    async fn local_receive_accounting_keeps_every_queue_outcome() {
+        let mut dispatch = DispatchTable::new();
+        let (tx, mut rx) = mpsc::channel(1);
+        dispatch.endpoints.insert(1, tx);
+        let message = || crate::handle::IncomingMessage {
+            src_node_id: [0; 32],
+            provenance: veil_proto::SenderProvenance::LocalIpc,
+            src_app_id: [0; 32],
+            data: Vec::new(),
+            reply_id: 0,
+            src_device: None,
+        };
+        dispatch.dispatch_datagram(1, message());
+        dispatch.dispatch_datagram(1, message());
+        assert!(rx.recv().await.is_some());
+        drop(rx);
+        dispatch.dispatch_datagram(1, message());
+        dispatch.dispatch_datagram(2, message());
+        assert_eq!(
+            *dispatch.receive_status.borrow(),
+            ReceiveStatus {
+                arrived: 4,
+                enqueued: 1,
+                full: 1,
+                receiver_closed: 1,
+                endpoint_missing: 1,
+                malformed: 0,
+                end_reason: 0,
+            }
+        );
+
+        let (tx, mut rx) = mpsc::channel(1);
+        dispatch.endpoints.insert(3, tx);
+        dispatch.dispatch_datagram(3, message());
+        dispatch.finish_receive(1);
+        assert!(rx.recv().await.is_some());
+        assert!(rx.recv().await.is_none());
+        assert_eq!(dispatch.receive_status.borrow().end_reason, 1);
+        assert_eq!(dispatch.receive_status.borrow().enqueued, 2);
+    }
+
+    #[tokio::test]
     async fn event_subscriptions_keep_their_overflow_behavior() {
         let (tx, _outgoing) = mpsc::channel(1);
         let client = VeilClient {
@@ -4536,6 +4658,7 @@ mod tests {
             dispatch: Arc::new(Mutex::new(DispatchTable::new())),
             client_token: [0; 16],
             reader_task: None,
+            reader_stop: None,
             pnet_admission_batch: false,
             pnet_member_verification: false,
             pnet_authority: None,
@@ -4584,6 +4707,7 @@ mod tests {
             dispatch: Arc::new(Mutex::new(DispatchTable::new())),
             client_token: [0; 16],
             reader_task: None,
+            reader_stop: None,
             pnet_admission_batch: true,
             pnet_member_verification: false,
             pnet_authority: None,

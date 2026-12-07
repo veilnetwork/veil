@@ -592,6 +592,45 @@ async fn echo_roundtrip_via_veilclient() {
 }
 
 #[tokio::test]
+async fn server_shutdown_closes_bound_receivers_and_event_stream() {
+    let sock = temp_socket();
+    let (stop, task) = start_server(sock.clone()).await;
+    let client = veilclient::VeilClient::connect(&sock).await.unwrap();
+    let mut first = client.bind_named("test.shutdown", "one", 10).await.unwrap();
+    let mut second = client.bind_named("test.shutdown", "two", 20).await.unwrap();
+    let mut events = client.events().await;
+    let status = client.receive_status().await;
+
+    // Normal local message before an orderly daemon shutdown.
+    first
+        .send(node_id(), *second.app_id(), 20, b"before shutdown")
+        .await
+        .unwrap();
+    let received = tokio::time::timeout(Duration::from_secs(2), second.recv())
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+    assert_eq!(received.data, b"before shutdown");
+    stop.send(true).unwrap();
+    task.await.unwrap();
+    tokio::time::timeout(Duration::from_secs(2), async {
+        assert!(first.recv().await.unwrap().is_none());
+        assert!(second.recv().await.unwrap().is_none());
+        assert!(first.accept_stream().await.is_none());
+        while events.recv().await.is_some() {}
+    })
+    .await
+    .expect("all held receivers must notice daemon shutdown");
+    let evidence = *status.borrow();
+    assert_eq!(evidence.arrived, 1);
+    assert_eq!(evidence.enqueued, 1);
+    assert_ne!(evidence.end_reason, 0);
+    assert!(client.bind("test.shutdown", "late", 30).await.is_err());
+    assert!(client.events().await.recv().await.is_none());
+}
+
+#[tokio::test]
 async fn explicit_sender_close_allows_same_connection_rebind() {
     let sock = temp_socket();
     let (shutdown_tx, server_handle) = start_server(sock.clone()).await;

@@ -1403,9 +1403,10 @@ int veil_send_reply(VeilApp *app,
  *
  * A single persistent recv loop runs on the runtime and dispatches to the
  * currently-installed callback. Calling `set_recv_handler` again REPLACES the
- * handler (the callback is swapped atomically; no in-flight messages are
- * lost, and the call succeeds on every invocation). [`veil_send`] continues
- * to work throughout via the bundle reference.
+ * handler while the receive channel is live (the callback is swapped
+ * atomically; there is no loss of in-flight messages). An ended channel
+ * rejects replacement with VEIL_ERR_CLOSED. [`veil_send`] continues
+ * to work throughout via the bundle reference while the connection is live.
  *
  * `user` is an opaque pointer passed to every callback invocation. The caller
  * MUST keep EVERY `user` it ever passes to `set_recv_handler` valid until
@@ -1430,6 +1431,19 @@ int veil_send_reply(VeilApp *app,
  * As [`veil_app_set_recv_handler`].
  */
  int veil_app_set_recv_handler_v2(VeilApp *app, VeilRecvCbV2 cb, void *user, char **err_out) ;
+
+/**
+ * The v2 callback contract with one addition: after the receive channel
+ * has drained and ended, the callback is invoked once with all data
+ * pointers NULL and all scalar fields zero. No buffer is allocated for
+ * this terminal notification. An explicit app close retires the callback
+ * before cancelling its task; it need not generate a terminal callback.
+ * The v1 and v2 contracts are unchanged.
+ *
+ * # Safety
+ * As [veil_app_set_recv_handler_v2].
+ */
+ int veil_app_set_recv_handler_v3(VeilApp *app, VeilRecvCbV2 cb, void *user, char **err_out) ;
 
 /**
  * Open a reliable byte-stream to a remote endpoint.

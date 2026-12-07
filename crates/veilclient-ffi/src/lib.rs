@@ -2808,6 +2808,22 @@ enum RecvFn {
             size_t,
         ),
     ),
+    /// V2 data layout, plus an explicit EOF callback with null pointers.
+    V3(
+        unsafe extern "C" fn(
+            *mut std::ffi::c_void,
+            *const u8,
+            *const u8,
+            *const u8,
+            u8,
+            u64,
+            *const u8,
+            size_t,
+        ),
+    ),
+    /// Terminal under the same lock as callback replacement. A new
+    /// registration cannot silently replace an already-ended receiver.
+    Ended,
 }
 
 /// Install a recv handler that calls `cb` for every incoming datagram on this
@@ -2815,9 +2831,10 @@ enum RecvFn {
 ///
 /// A single persistent recv loop runs on the runtime and dispatches to the
 /// currently-installed callback. Calling `set_recv_handler` again REPLACES the
-/// handler (the callback is swapped atomically; no in-flight messages are
-/// lost, and the call succeeds on every invocation). [`veil_send`] continues
-/// to work throughout via the bundle reference.
+/// handler while the receive channel is live (the callback is swapped
+/// atomically; there is no loss of in-flight messages). An ended channel
+/// rejects replacement with VEIL_ERR_CLOSED. [`veil_send`] continues
+/// to work throughout via the bundle reference while the connection is live.
 ///
 /// `user` is an opaque pointer passed to every callback invocation. The caller
 /// MUST keep EVERY `user` it ever passes to `set_recv_handler` valid until
@@ -2867,7 +2884,29 @@ pub unsafe extern "C" fn veil_app_set_recv_handler_v2(
     unsafe { install_recv_handler(app, cb.map(RecvFn::V2), user, err_out) }
 }
 
-/// The body both setters share, after each has checked its own prelude.
+/// The v2 callback contract with one addition: after the receive channel
+/// has drained and ended, the callback is invoked once with all data
+/// pointers NULL and all scalar fields zero. No buffer is allocated for
+/// this terminal notification. An explicit app close retires the callback
+/// before cancelling its task; it need not generate a terminal callback.
+/// The v1 and v2 contracts are unchanged.
+///
+/// # Safety
+/// As [veil_app_set_recv_handler_v2].
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn veil_app_set_recv_handler_v3(
+    app: *mut VeilApp,
+    cb: VeilRecvCbV2,
+    user: *mut std::ffi::c_void,
+    err_out: *mut *mut c_char,
+) -> c_int {
+    if let Err(rc) = unsafe { guard::ffi_prelude(err_out, "veil_app_set_recv_handler_v3") } {
+        return rc;
+    }
+    unsafe { install_recv_handler(app, cb.map(RecvFn::V3), user, err_out) }
+}
+
+/// The body the setters share, after each has checked its own prelude.
 unsafe fn install_recv_handler(
     app: *mut VeilApp,
     cb: Option<RecvFn>,
@@ -2907,6 +2946,12 @@ unsafe fn install_recv_handler(
     // caller's contract is that `user` outlives the recv loop.
     {
         let mut slot = app_ref.recv_cb.lock().unwrap_or_else(|e| e.into_inner());
+        if slot.is_some_and(|slot| matches!(slot.cb, RecvFn::Ended)) {
+            unsafe {
+                write_err(err_out, "app receive channel ended");
+            }
+            return VEIL_ERR_CLOSED;
+        }
         *slot = Some(RecvCbSlot {
             cb: cb_fn,
             user_addr: user as usize,
@@ -3006,7 +3051,8 @@ async fn run_recv_dispatch_loop(
         let data_len = data.len();
         let head = match cb {
             RecvFn::V1(_) => 64,
-            RecvFn::V2(_) => 96,
+            RecvFn::V2(_) | RecvFn::V3(_) => 96,
+            RecvFn::Ended => continue,
         };
         let total_len = head + data_len;
         let mut combined: Vec<u8> = Vec::with_capacity(total_len);
@@ -3035,7 +3081,7 @@ async fn run_recv_dispatch_loop(
                     base.add(64).cast_const(), // data        (data_len bytes)
                     data_len,
                 ),
-                RecvFn::V2(cb) => cb(
+                RecvFn::V2(cb) | RecvFn::V3(cb) => cb(
                     user_ptr,
                     base.cast_const(),         // src_node_id (32 bytes)
                     base.add(32).cast_const(), // src_app_id  (32 bytes)
@@ -3049,6 +3095,7 @@ async fn run_recv_dispatch_loop(
                     base.add(96).cast_const(), // data        (data_len bytes)
                     data_len,
                 ),
+                RecvFn::Ended => unreachable!("terminal callback slot cannot own data"),
             }
         }));
         if result.is_err() {
@@ -3063,6 +3110,35 @@ async fn run_recv_dispatch_loop(
             ffi_diag(
                 "[veilclient-ffi] recv-handler callback panicked; \
                  frame dropped, channel kept open",
+            );
+        }
+    }
+    // The terminal slot update and callback replacement are serialized.
+    // If explicit close already retired the slot, there is nothing to call.
+    let terminal = {
+        let mut slot = cb_cell.lock().unwrap_or_else(|e| e.into_inner());
+        slot.take().inspect(|_| {
+            *slot = Some(RecvCbSlot {
+                cb: RecvFn::Ended,
+                user_addr: 0,
+            });
+        })
+    };
+    if let Some(RecvCbSlot {
+        cb: RecvFn::V3(cb),
+        user_addr,
+    }) = terminal
+    {
+        unsafe {
+            cb(
+                user_addr as *mut std::ffi::c_void,
+                ptr::null(),
+                ptr::null(),
+                ptr::null(),
+                0,
+                0,
+                ptr::null(),
+                0,
             );
         }
     }
@@ -5980,11 +6056,11 @@ pub unsafe extern "C" fn veil_set_event_handler(
         // says single-subscriber, so racing would already be UB on
         // the consumer side, but this keeps the daemon-side behaviour
         // deterministic).
-        let events = {
+        let (events, status) = {
             let client = bundle.client.lock().await;
-            client.events().await
+            (client.events().await, client.receive_status().await)
         };
-        run_event_dispatch_loop(events, cb_cell).await;
+        run_event_dispatch_loop_with_status(events, status, cb_cell).await;
     });
     if let Ok(mut guard) = h_ref.event_task.lock() {
         *guard = Some(task);
@@ -5998,57 +6074,129 @@ pub unsafe extern "C" fn veil_set_event_handler(
 /// Standalone (rather than inline in the spawned task) for the same reason as
 /// [`run_recv_dispatch_loop`] — so the close protocol is tested against the
 /// real loop.
+#[cfg(test)]
 async fn run_event_dispatch_loop(
     mut events: mpsc::Receiver<veilclient::VeilEvent>,
     cb_cell: Arc<StdMutex<Option<EventCbSlot>>>,
 ) {
     while let Some(ev) = events.recv().await {
-        // Copy the current callback out of the slot; never hold the lock
-        // across the C callback. A retired slot (`veil_close` step 1)
-        // drops the event BEFORE the callee-owned buffer below is even
-        // allocated — no dangling trampoline call, no orphaned buffer.
-        let Some(EventCbSlot {
-            cb: cb_fn,
-            user_addr,
-        }) = *cb_cell.lock().unwrap_or_else(|e| e.into_inner())
-        else {
-            continue;
-        };
-        let user_ptr = user_addr as *mut std::ffi::c_void;
-        let kind = ev.kind;
-        let payload_len = ev.payload.len();
-        // cycle-7 H6: same use-after-free hazard as the recv loop — the host
-        // callback may read `payload_ptr` after this frame returns (Dart
-        // `NativeCallable.listener`). For a non-empty payload, hand the callee
-        // an OWNED heap copy it frees via `veil_free_buf(payload_ptr,
-        // payload_len)`; an empty payload passes NULL (nothing to free).
-        let base: *mut u8 = if payload_len == 0 {
-            std::ptr::null_mut()
-        } else {
-            Box::into_raw(ev.payload.into_boxed_slice()).cast()
-        };
-        // catch_unwind around the callback so
-        // a panic doesn't unwind across the C-ABI frame
-        // (UB). Logged and the event-stream stays alive.
-        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| unsafe {
-            cb_fn(user_ptr, kind, base.cast_const(), payload_len);
-        }));
-        if result.is_err() {
-            // Reclaim on the unwinding (dev/test) path so we don't leak.
-            if !base.is_null() {
-                unsafe {
-                    drop(Box::from_raw(std::ptr::slice_from_raw_parts_mut(
-                        base,
-                        payload_len,
-                    )));
+        dispatch_event_callback(ev, &cb_cell);
+    }
+}
+
+fn dispatch_event_callback(ev: veilclient::VeilEvent, cb_cell: &StdMutex<Option<EventCbSlot>>) {
+    // Copy the current callback out of the slot; never hold the lock
+    // across the C callback. A retired slot (`veil_close` step 1)
+    // drops the event BEFORE the callee-owned buffer below is even
+    // allocated — no dangling trampoline call, no orphaned buffer.
+    let Some(EventCbSlot {
+        cb: cb_fn,
+        user_addr,
+    }) = *cb_cell.lock().unwrap_or_else(|e| e.into_inner())
+    else {
+        return;
+    };
+    let user_ptr = user_addr as *mut std::ffi::c_void;
+    let kind = ev.kind;
+    let payload_len = ev.payload.len();
+    // cycle-7 H6: same use-after-free hazard as the recv loop — the host
+    // callback may read `payload_ptr` after this frame returns (Dart
+    // `NativeCallable.listener`). For a non-empty payload, hand the callee
+    // an OWNED heap copy it frees via `veil_free_buf(payload_ptr,
+    // payload_len)`; an empty payload passes NULL (nothing to free).
+    let base: *mut u8 = if payload_len == 0 {
+        std::ptr::null_mut()
+    } else {
+        Box::into_raw(ev.payload.into_boxed_slice()).cast()
+    };
+    // catch_unwind around the callback so
+    // a panic doesn't unwind across the C-ABI frame
+    // (UB). Logged and the event-stream stays alive.
+    let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| unsafe {
+        cb_fn(user_ptr, kind, base.cast_const(), payload_len);
+    }));
+    if result.is_err() {
+        // Reclaim on the unwinding (dev/test) path so we don't leak.
+        if !base.is_null() {
+            unsafe {
+                drop(Box::from_raw(std::ptr::slice_from_raw_parts_mut(
+                    base,
+                    payload_len,
+                )));
+            }
+        }
+        ffi_diag(
+            "[veilclient-ffi] event-handler callback panicked; \
+                 event dropped, stream kept open",
+        );
+    }
+}
+
+/// Local cumulative snapshot. Not forwarded by the daemon or over the
+/// network. The watch retains the newest counters, and the debounce timer
+/// exists only after activity (no idle polling or packet-by-packet callbacks).
+fn sdk_receive_event(status: veilclient::client::ReceiveStatus) -> veilclient::VeilEvent {
+    let mut payload = Vec::with_capacity(26);
+    payload.extend([1, status.end_reason]);
+    for count in [
+        status.arrived,
+        status.enqueued,
+        status.full,
+        status.receiver_closed,
+        status.endpoint_missing,
+        status.malformed,
+    ] {
+        payload.extend(count.to_be_bytes());
+    }
+    veilclient::VeilEvent {
+        kind: veil_proto::event_kind::SDK_RECEIVE_STATUS,
+        payload,
+    }
+}
+
+async fn run_event_dispatch_loop_with_status(
+    mut events: mpsc::Receiver<veilclient::VeilEvent>,
+    mut status: watch::Receiver<veilclient::client::ReceiveStatus>,
+    cb_cell: Arc<StdMutex<Option<EventCbSlot>>>,
+) {
+    let initial = *status.borrow_and_update();
+    if initial.end_reason == 0 {
+        dispatch_event_callback(sdk_receive_event(initial), &cb_cell);
+    }
+    let mut deadline = None;
+    loop {
+        tokio::select! {
+            ev = events.recv() => {
+                match ev {
+                    Some(event) => dispatch_event_callback(event, &cb_cell),
+                    None => {
+                        // The dispatcher drops its event sender only after
+                        // recording termination. Drain earlier events first,
+                        // then hand off the exact final snapshot out-of-band.
+                        dispatch_event_callback(sdk_receive_event(*status.borrow_and_update()), &cb_cell);
+                        break;
+                    }
                 }
             }
-            ffi_diag(
-                "[veilclient-ffi] event-handler callback panicked; \
-                 event dropped, stream kept open",
-            );
+            changed = status.changed(), if deadline.is_none() => {
+                if changed.is_ok() {
+                    deadline = Some(tokio::time::Instant::now() + std::time::Duration::from_secs(1));
+                }
+            }
+            _ = async {
+                if let Some(at) = deadline {
+                    tokio::time::sleep_until(at).await;
+                }
+            }, if deadline.is_some() => {
+                deadline = None;
+                let snapshot = *status.borrow_and_update();
+                // Terminal snapshot is sent only after all ordinary events
+                // are drained, preserving event order on the host callback.
+                if snapshot.end_reason == 0 {
+                    dispatch_event_callback(sdk_receive_event(snapshot), &cb_cell);
+                }
+            }
         }
-        // Loop continues until channel closes (None from recv).
     }
 }
 

@@ -1320,11 +1320,17 @@ class VeilClient implements Finalizable {
         if (len > 0) {
           ffi.veilFreeBuf(payload, len);
         }
-        controller.add(VeilEvent(
+        if (controller.isClosed) return;
+        final event = VeilEvent(
           kind: VeilEventKind.fromWire(kind),
           rawKind: kind,
           payload: bytes,
-        ));
+        );
+        controller.add(event);
+        final status = event.sdkReceiveStatus;
+        if (status != null && status.endReason != 0) {
+          unawaited(controller.close());
+        }
       },
     );
     final errOut = calloc<Pointer<Utf8>>();
@@ -3355,6 +3361,12 @@ class AppHandle implements Finalizable {
         Pointer<Uint8> dataPtr,
         int len,
       ) {
+        // V3 signals EOF out-of-band with all pointers null. Existing
+        // zero-length datagrams still have a real 96-byte backing buffer.
+        if (srcNode == nullptr) {
+          if (!controller.isClosed) unawaited(controller.close());
+          return;
+        }
         final src = Uint8List.fromList(srcNode.asTypedList(32));
         final app = Uint8List.fromList(srcApp.asTypedList(32));
         final device = srcDevicePtr == nullptr
@@ -3372,6 +3384,7 @@ class AppHandle implements Finalizable {
         // This callback runs on the isolate AFTER the Rust frame returned, so
         // reading these pointers was a use-after-free before they became owned.
         ffi.veilFreeBuf(srcNode, 96 + len);
+        if (controller.isClosed) return;
         controller.add(IncomingMessage(
           srcNodeId: src,
           srcAppId: app,
@@ -3387,7 +3400,7 @@ class AppHandle implements Finalizable {
     );
     final errOut = calloc<Pointer<Utf8>>();
     try {
-      final rc = ffi.veilAppSetRecvHandlerV2(
+      final rc = ffi.veilAppSetRecvHandlerV3(
         _app,
         callable.nativeFunction,
         nullptr,
