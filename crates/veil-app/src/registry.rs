@@ -25,7 +25,7 @@ use std::{
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 
-use tokio::sync::mpsc;
+use tokio::sync::{mpsc, watch};
 use veil_util::lock;
 
 use veil_discovery::{directory::AppEndpointEntry, service::DiscoveryService};
@@ -224,6 +224,14 @@ type EndpointGen = u64;
 struct EndpointSlot {
     sender: mpsc::Sender<AppMessage>,
     generation: EndpointGen,
+    delivery: watch::Sender<EndpointDeliveryStatus>,
+}
+
+/// Local endpoint queue outcomes. No addresses or message contents.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct EndpointDeliveryStatus {
+    pub refused: u32,
+    pub reliable_refused: u32,
 }
 
 /// A queue slot reserved against one specific endpoint registration.
@@ -392,6 +400,7 @@ impl AppEndpointRegistry {
         capacity: usize,
     ) -> (EndpointHandle, mpsc::Receiver<AppMessage>) {
         let (tx, rx) = mpsc::channel(capacity);
+        let (delivery, status) = watch::channel(EndpointDeliveryStatus::default());
         let key = EndpointKey {
             app_id,
             endpoint_id,
@@ -421,6 +430,7 @@ impl AppEndpointRegistry {
                 EndpointSlot {
                     sender: tx,
                     generation,
+                    delivery,
                 },
             );
         }
@@ -431,6 +441,7 @@ impl AppEndpointRegistry {
             key,
             generation,
             registry: Arc::clone(&self.inner),
+            status,
         };
         (handle, rx)
     }
@@ -464,11 +475,13 @@ impl AppEndpointRegistry {
             inner.next_generation = inner.next_generation.saturating_add(1);
             generation = inner.next_generation;
             let (tx, rx) = mpsc::channel(capacity);
+            let (delivery, status) = watch::channel(EndpointDeliveryStatus::default());
             inner.endpoints.insert(
                 key,
                 EndpointSlot {
                     sender: tx,
                     generation,
+                    delivery,
                 },
             );
             drop(inner);
@@ -479,6 +492,7 @@ impl AppEndpointRegistry {
                 key,
                 generation,
                 registry: Arc::clone(&self.inner),
+                status,
             };
             Ok((handle, rx))
         }
@@ -760,12 +774,27 @@ impl AppEndpointRegistry {
 
     fn try_send_to(&self, key: EndpointKey, msg: AppMessage) -> LocalDeliveryOutcome {
         let mut inner = lock!(self.inner);
+        let reliable = matches!(
+            &msg,
+            AppMessage::StreamOpen { .. }
+                | AppMessage::StreamData { .. }
+                | AppMessage::StreamClose { .. }
+        );
         let kind = match inner.endpoints.get(&key) {
-            Some(slot) => match slot.sender.try_send(msg) {
-                Ok(()) => return LocalDeliveryOutcome::Accepted,
-                Err(mpsc::error::TrySendError::Full(_)) => DeliveryFailureKind::Full,
-                Err(mpsc::error::TrySendError::Closed(_)) => DeliveryFailureKind::Closed,
-            },
+            Some(slot) => {
+                let kind = match slot.sender.try_send(msg) {
+                    Ok(()) => return LocalDeliveryOutcome::Accepted,
+                    Err(mpsc::error::TrySendError::Full(_)) => DeliveryFailureKind::Full,
+                    Err(mpsc::error::TrySendError::Closed(_)) => DeliveryFailureKind::Closed,
+                };
+                slot.delivery.send_modify(|status| {
+                    status.refused = status.refused.saturating_add(1);
+                    if reliable {
+                        status.reliable_refused = status.reliable_refused.saturating_add(1);
+                    }
+                });
+                kind
+            }
             None => DeliveryFailureKind::Missing,
         };
         let sample = inner.delivery_failures.observe(kind, Instant::now());
@@ -1003,12 +1032,17 @@ pub struct EndpointHandle {
     /// a re-register that bumped the gen is left untouched.
     generation: EndpointGen,
     registry: Arc<Mutex<RegistryInner>>,
+    status: watch::Receiver<EndpointDeliveryStatus>,
 }
 
 impl EndpointHandle {
     /// Returns the key identifying this endpoint.
     pub fn key(&self) -> EndpointKey {
         self.key
+    }
+
+    pub fn delivery_status(&self) -> watch::Receiver<EndpointDeliveryStatus> {
+        self.status.clone()
     }
 }
 

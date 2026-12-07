@@ -102,6 +102,33 @@ pub(crate) struct DeliveryQueueTx {
     tx: mpsc::Sender<veil_bufpool::PooledShared>,
     inflight_bytes: Arc<AtomicUsize>,
     max_bytes: usize,
+    status: watch::Sender<DeliveryQueueStatus>,
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+struct DeliveryQueueStatus {
+    full: u32,
+    closed: u32,
+    registry_refused: u32,
+    reliable_refused: u32,
+}
+
+impl DeliveryQueueStatus {
+    fn event(self) -> veil_proto::EventPayload {
+        let mut payload = vec![1];
+        for count in [
+            self.full,
+            self.closed,
+            self.registry_refused,
+            self.reliable_refused,
+        ] {
+            payload.extend(count.to_be_bytes());
+        }
+        veil_proto::EventPayload {
+            kind: veil_proto::event_kind::IPC_DELIVERY_STATUS,
+            payload,
+        }
+    }
 }
 
 impl DeliveryQueueTx {
@@ -111,12 +138,16 @@ impl DeliveryQueueTx {
         &self,
         frame: veil_bufpool::PooledShared,
     ) -> Result<(), mpsc::error::TrySendError<veil_bufpool::PooledShared>> {
+        if self.status.borrow().reliable_refused != 0 {
+            return Err(mpsc::error::TrySendError::Closed(frame));
+        }
         let len = frame.len();
         // Reserve the byte budget with a CAS loop (no transient over-count), then
         // roll back if the bounded channel itself rejects the frame.
         let mut cur = self.inflight_bytes.load(Ordering::Acquire);
         loop {
             if cur.saturating_add(len) > self.max_bytes {
+                self.note_refusal(&frame, false);
                 return Err(mpsc::error::TrySendError::Full(frame));
             }
             match self.inflight_bytes.compare_exchange_weak(
@@ -133,9 +164,42 @@ impl DeliveryQueueTx {
             Ok(()) => Ok(()),
             Err(e) => {
                 self.inflight_bytes.fetch_sub(len, Ordering::AcqRel);
+                let closed = matches!(&e, mpsc::error::TrySendError::Closed(_));
+                self.note_refusal(
+                    match &e {
+                        mpsc::error::TrySendError::Closed(frame)
+                        | mpsc::error::TrySendError::Full(frame) => frame,
+                    },
+                    closed,
+                );
                 Err(e)
             }
         }
+    }
+    fn note_refusal(&self, frame: &[u8], closed: bool) {
+        let reliable = codec::decode_header(frame).ok().is_some_and(|hdr| {
+            matches!(
+                LocalAppMsg::try_from(hdr.msg_type),
+                Ok(LocalAppMsg::StreamOpenInbound
+                    | LocalAppMsg::StreamData
+                    | LocalAppMsg::StreamClose
+                    | LocalAppMsg::StreamWindow)
+            )
+        });
+        self.status.send_modify(|s| {
+            let counter = if closed { &mut s.closed } else { &mut s.full };
+            *counter = counter.saturating_add(1);
+            if reliable {
+                s.reliable_refused = s.reliable_refused.saturating_add(1);
+            }
+        });
+    }
+
+    fn note_registry_refusal(&self, refused: u32, reliable: u32) {
+        self.status.send_modify(|s| {
+            s.registry_refused = s.registry_refused.saturating_add(refused);
+            s.reliable_refused = s.reliable_refused.saturating_add(reliable);
+        });
     }
 }
 
@@ -149,6 +213,7 @@ impl From<mpsc::Sender<veil_bufpool::PooledShared>> for DeliveryQueueTx {
             tx,
             inflight_bytes: Arc::new(AtomicUsize::new(0)),
             max_bytes: usize::MAX,
+            status: watch::channel(DeliveryQueueStatus::default()).0,
         }
     }
 }
@@ -171,6 +236,7 @@ fn delivery_queue(
             tx,
             inflight_bytes: Arc::clone(&inflight),
             max_bytes,
+            status: watch::channel(DeliveryQueueStatus::default()).0,
         },
         rx,
         inflight,
@@ -694,6 +760,7 @@ impl IpcClientState {
         // bound `AppHandle` to dispatch the inbound notification to.
         let endpoint_app_id = handle.key().app_id;
         let endpoint_id = handle.key().endpoint_id;
+        let status = handle.delivery_status();
         self.handles.push((handle, socket_path));
         let tx = self.delivery_tx.clone();
         let node_id = self.node_id;
@@ -710,6 +777,7 @@ impl IpcClientState {
                 metrics,
                 acceptor_streams,
                 acceptor_routes,
+                Some(status),
             )
             .await;
         });
@@ -807,9 +875,37 @@ async fn forward_endpoint(
     acceptor_streams: Arc<std::sync::Mutex<std::collections::HashSet<u32>>>,
     // Same lock discipline as `acceptor_streams` above (pure-sync insert/remove).
     acceptor_routes: SharedAcceptorRoutes,
+    mut endpoint_status: Option<watch::Receiver<veil_app::registry::EndpointDeliveryStatus>>,
 ) {
     let tx = tx.into();
-    while let Some(msg) = rx.recv().await {
+    let mut previous = veil_app::registry::EndpointDeliveryStatus::default();
+    loop {
+        let next = tokio::select! {
+            biased;
+            changed = async {
+                match endpoint_status.as_mut() {
+                    Some(status) => status.changed().await,
+                    None => std::future::pending().await,
+                }
+            } => {
+                if changed.is_err() {
+                    endpoint_status = None;
+                } else if let Some(status) = endpoint_status.as_mut() {
+                    let current = *status.borrow_and_update();
+                    tx.note_registry_refusal(
+                        current.refused.saturating_sub(previous.refused),
+                        current.reliable_refused.saturating_sub(previous.reliable_refused),
+                    );
+                    previous = current;
+                    if current.reliable_refused != 0 { break; }
+                }
+                continue;
+            }
+            msg = rx.recv() => msg,
+        };
+        let Some(msg) = next else {
+            break;
+        };
         let mut remote_open = None;
         let frame = match msg {
             AppMessage::Send(p) => {
@@ -1042,6 +1138,9 @@ async fn forward_endpoint(
             }
             if let Some(ref m) = metrics {
                 m.inc_ipc_delivery_drops();
+            }
+            if tx.status.borrow().reliable_refused != 0 {
+                break;
             }
         }
     }
@@ -2491,6 +2590,9 @@ async fn handle_ipc_client(
         veil_proto::budget::DELIVERY_CHANNEL_CAP,
         veil_proto::budget::MAX_DELIVERY_INFLIGHT_BYTES,
     );
+    let mut delivery_status = delivery_tx.status.subscribe();
+    let mut fatal_delivery = delivery_tx.status.subscribe();
+    let mut delivery_diagnostic_at = None;
     let mut client_state = IpcClientState::new(delivery_tx, node_id, client_token, metrics);
     let mut rate_limiter: Option<TokenBucket> = if max_send_rate > 0 {
         Some(TokenBucket::new(max_send_rate as f64, max_send_rate as f64))
@@ -2610,8 +2712,34 @@ async fn handle_ipc_client(
                     }
                 }
             }
+            // A reliable fragment or terminal control that cannot be handed
+            // off makes this IPC connection unusable. Retire it explicitly;
+            // never continue presenting the truncated stream as healthy.
+            terminal = async {
+                fatal_delivery.wait_for(|s| s.reliable_refused != 0).await.map(|s| *s)
+            } => {
+                let Ok(snapshot) = terminal else { break; };
+                let event = snapshot.event();
+                write_frame_wh(&mut wh, FrameFamily::LocalApp as u8,
+                    LocalAppMsg::Event as u16, &event.encode()).await?;
+                break;
+            }
+            changed = delivery_status.changed(), if delivery_diagnostic_at.is_none() => {
+                if changed.is_ok() {
+                    delivery_diagnostic_at = Some(tokio::time::Instant::now() + std::time::Duration::from_secs(1));
+                }
+            }
+            _ = async {
+                if let Some(at) = delivery_diagnostic_at { tokio::time::sleep_until(at).await; }
+            }, if delivery_diagnostic_at.is_some() => {
+                delivery_diagnostic_at = None;
+                let snapshot = *delivery_status.borrow_and_update();
+                let event = snapshot.event();
+                write_frame_wh(&mut wh, FrameFamily::LocalApp as u8,
+                    LocalAppMsg::Event as u16, &event.encode()).await?;
+            }
             // Incoming veil → IPC delivery
-            Some(frame_bytes) = delivery_rx.recv() => {
+            Some(frame_bytes) = delivery_rx.recv(), if delivery_status.borrow().reliable_refused == 0 => {
                 // Release the in-flight byte budget reserved at enqueue as soon
                 // as the frame leaves the queue for the socket.
                 delivery_inflight.fetch_sub(frame_bytes.len(), Ordering::AcqRel);
@@ -3872,6 +4000,12 @@ async fn handle_ipc_client(
             // No traffic in EITHER direction for the idle window — close the
             // connection so its M6 semaphore permit is released (audit U3).
             () = &mut idle => {
+                let event = veil_proto::EventPayload {
+                    kind: veil_proto::event_kind::IPC_IDLE_END,
+                    payload: Vec::new(),
+                };
+                write_frame_wh(&mut wh, FrameFamily::LocalApp as u8,
+                    LocalAppMsg::Event as u16, &event.encode()).await?;
                 break;
             }
         }
@@ -3920,6 +4054,25 @@ mod tcp_backend_tests;
 #[cfg(test)]
 mod put_rate_limit_tests {
     use super::*;
+
+    #[test]
+    fn reliable_local_queue_refusal_marks_terminal_without_raising_limits() {
+        let (tx, _rx, _) = delivery_queue(1, 4096);
+        let datagram = || encode_ipc_frame(LocalAppMsg::AppDeliver as u16, &[]);
+        assert!(tx.try_send(datagram()).is_ok());
+        assert!(tx.try_send(datagram()).is_err());
+        assert_eq!(tx.status.borrow().reliable_refused, 0);
+        let close = StreamClosePayload { stream_id: 1 };
+        assert!(
+            tx.try_send(encode_ipc_frame(
+                LocalAppMsg::StreamClose as u16,
+                &close.encode()
+            ))
+            .is_err()
+        );
+        assert_eq!(tx.status.borrow().full, 2);
+        assert_eq!(tx.status.borrow().reliable_refused, 1);
+    }
 
     /// M-4: the delivery queue enforces a BYTE budget independent of the frame
     /// count cap — a slow/non-reading client cannot pin more than `max_bytes`,
@@ -4057,6 +4210,7 @@ mod remote_stream_open_tests {
             None,
             Arc::clone(&owned),
             routes,
+            None,
         )
         .await;
         assert!(table.is_empty());

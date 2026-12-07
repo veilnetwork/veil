@@ -165,7 +165,11 @@ int _openStreamWorker(int appAddr, Uint8List dstNode, Uint8List dstApp,
         ffi.veilStreamAccept(app, timeoutMs, outNode, outProvenance, errOut);
     if (ptr == nullptr) {
       if (errOut.value == nullptr) return null; // timeout
-      throw VeilException('stream accept failed: ${_readErrAndFree(errOut)}');
+      final detail = _readErrAndFree(errOut);
+      final closed = detail == 'inbound-stream channel closed' ||
+          detail == 'inbound-stream receiver gone (app closed)';
+      throw VeilException('stream accept failed: $detail',
+          code: closed ? ffi.veilErrClosed : ffi.veilErr);
     }
     return (
       streamAddr: ptr.address,
@@ -569,8 +573,11 @@ List<String> _listenTransportsWorker(int handleAddr) {
         ffi.veilAnonStreamAccept(handle, timeoutMs, outNode, outApp, errOut);
     if (ptr == nullptr) {
       if (errOut.value == nullptr) return null; // timeout
-      throw VeilException(
-          'anon stream accept failed: ${_readErrAndFree(errOut)}');
+      final detail = _readErrAndFree(errOut);
+      final closed = detail == 'anon stream accept channel closed' ||
+          detail == 'anon stream accept: connection closed';
+      throw VeilException('anon stream accept failed: $detail',
+          code: closed ? ffi.veilErrClosed : ffi.veilErr);
     }
     return (
       streamAddr: ptr.address,
@@ -1238,6 +1245,7 @@ class VeilClient implements Finalizable {
   final String socketPath;
 
   bool _closed = false;
+  bool _ipcEnded = false;
 
   StreamController<VeilEvent>? _eventController;
   NativeCallable<ffi.VeilEventCbNative>? _eventCallable;
@@ -1303,10 +1311,10 @@ class VeilClient implements Finalizable {
   /// Closing the stream subscription does NOT close the FFI handler;
   /// call [close] to fully tear down.
   Stream<VeilEvent> events() {
-    _ensureOpen();
     if (_eventController != null) {
       return _eventController!.stream;
     }
+    _ensureOpen();
     final controller = StreamController<VeilEvent>.broadcast();
     final callable = NativeCallable<ffi.VeilEventCbNative>.listener(
       (Pointer<Void> _, int kind, Pointer<Uint8> payload, int len) {
@@ -1329,6 +1337,7 @@ class VeilClient implements Finalizable {
         controller.add(event);
         final status = event.sdkReceiveStatus;
         if (status != null && status.endReason != 0) {
+          _ipcEnded = true;
           unawaited(controller.close());
         }
       },
@@ -2689,7 +2698,7 @@ class VeilClient implements Finalizable {
   }
 
   void _ensureOpen() {
-    if (_closed) {
+    if (_closed || _ipcEnded) {
       throw VeilException('handle already closed', code: ffi.veilErrClosed);
     }
   }
@@ -2720,6 +2729,8 @@ class AppHandle implements Finalizable {
   late final Uint8List _appId;
   late final int _endpointId;
   bool _closed = false;
+  bool _receiveEnded = false;
+  Future<void>? _closeFuture;
 
   StreamController<IncomingMessage>? _msgController;
   NativeCallable<ffi.VeilRecvCbV2Native>? _recvCallable;
@@ -3345,10 +3356,10 @@ class AppHandle implements Finalizable {
   /// Subscribe to inbound datagrams.  Replaces any prior handler —
   /// matches the C-FFI single-subscriber contract.
   Stream<IncomingMessage> messages() {
-    _ensureOpen();
     if (_msgController != null) {
       return _msgController!.stream;
     }
+    _ensureOpen();
     final controller = StreamController<IncomingMessage>.broadcast();
     final callable = NativeCallable<ffi.VeilRecvCbV2Native>.listener(
       (
@@ -3364,6 +3375,7 @@ class AppHandle implements Finalizable {
         // V3 signals EOF out-of-band with all pointers null. Existing
         // zero-length datagrams still have a real 96-byte backing buffer.
         if (srcNode == nullptr) {
+          _receiveEnded = true;
           if (!controller.isClosed) unawaited(controller.close());
           return;
         }
@@ -3430,7 +3442,9 @@ class AppHandle implements Finalizable {
   /// trampoline is unreachable by the time it is dropped; the two microtask
   /// yields that used to stand in for that synchronisation are gone (audit
   /// V-01, see `VeilClient.close`).
-  Future<void> close() async {
+  Future<void> close() => _closeFuture ??= _closeOwned();
+
+  Future<void> _closeOwned() async {
     if (_closed) return;
     _closed = true;
     final cb = _recvCallable;
@@ -3438,14 +3452,21 @@ class AppHandle implements Finalizable {
     _recvCallable = null;
     _msgController = null;
     _appHandleFinalizer.detach(this);
-    ffi.veilAppClose(_app);
+    final address = _app.address;
+    // Native close joins the receive callback and the endpoint's owned
+    // teardown. Never occupy the UI isolate while that work settles.
+    await Isolate.run(() => _closeAppWorker(address));
     if (cb != null) cb.close();
     if (ctl != null) await ctl.close();
   }
 
   void _ensureOpen() {
-    if (_closed) {
+    if (_closed || _receiveEnded) {
       throw VeilException('app already closed', code: ffi.veilErrClosed);
     }
   }
+}
+
+void _closeAppWorker(int address) {
+  ffi.veilAppClose(Pointer<ffi.VeilApp>.fromAddress(address));
 }

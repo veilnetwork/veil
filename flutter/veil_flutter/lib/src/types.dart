@@ -122,11 +122,13 @@ enum VeilEventKind {
 
   /// Empty local-IPC hint that an active session gained a TX registration.
   sessionAdmitted(7),
+  eventsLagged(8),
 
   /// Identifier-free local diagnostics after a key-related send refusal.
   keyLookupFailure(12),
   keyDiagnosticDetail(13),
   sdkReceiveStatus(14),
+  ipcDeliveryStatus(15),
   unknown(-1);
 
   const VeilEventKind(this.wireByte);
@@ -230,13 +232,21 @@ class VeilEvent {
     if (kind != VeilEventKind.sdkReceiveStatus ||
         payload.length != 26 ||
         payload[0] != 1 ||
-        payload[1] > 5) return null;
+        payload[1] > 8) return null;
     final data = ByteData.sublistView(payload);
     final counters = List<int>.generate(6, (i) => data.getUint32(2 + 4 * i));
     // All counters saturate independently at u32::MAX.
     final total = counters.skip(1).fold<int>(0, (a, b) => a + b);
     if (counters[0] != (total > 0xffffffff ? 0xffffffff : total)) return null;
     return (endReason: payload[1], counters: counters);
+  }
+
+  /// Daemon-side local queue refusal totals; no message identifiers.
+  List<int>? get ipcDeliveryStatus {
+    if (kind != VeilEventKind.ipcDeliveryStatus ||
+        payload.length != 17 || payload[0] != 1) return null;
+    final bytes = ByteData.sublistView(payload);
+    return List<int>.generate(4, (i) => bytes.getUint32(1 + 4 * i));
   }
 
   /// Convenience: decode `MOBILE_TIER_CHANGED` payload as a tier byte.
@@ -857,6 +867,7 @@ class VeilException implements Exception {
   VeilException(this.message, {this.code = ffi.veilErr});
   final String message;
   final int code;
+  bool get isClosed => code == ffi.veilErrClosed;
 
   @override
   String toString() => 'VeilException(code=$code): $message';

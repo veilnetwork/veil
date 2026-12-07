@@ -18,7 +18,7 @@ pub enum ClientError {
     Bind { code: u16, detail: String },
 
     /// Failed to open a stream to the remote endpoint.
-    #[error("stream open error (code {code})")]
+    #[error("stream open error (code {code}){detail}", detail = if *code == veil_proto::ipc::stream_open_err::CAPACITY_REACHED { ": connection stream capacity reached" } else { "" })]
     StreamOpen { code: u16 },
 
     /// The connection was closed unexpectedly.

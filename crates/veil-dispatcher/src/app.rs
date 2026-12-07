@@ -283,7 +283,9 @@ impl FrameDispatcher {
                             Err(error) => {
                                 let cause = match error {
                                     mpsc::error::TrySendError::Full(_) => "wire_ingress_queue_full",
-                                    mpsc::error::TrySendError::Closed(_) => "wire_ingress_receiver_gone",
+                                    mpsc::error::TrySendError::Closed(_) => {
+                                        "wire_ingress_receiver_gone"
+                                    }
                                 };
                                 log::warn!("direct_stream_close cause={cause}");
                                 map.remove(&map_key);
@@ -348,6 +350,19 @@ impl FrameDispatcher {
                         payload.data,
                     ) {
                         log::warn!("direct_stream_data_not_delivered cause=endpoint_unavailable");
+                        self.stream_table
+                            .close(node_id.as_bytes(), header.stream_id);
+                        let close = AppClosePayload {
+                            app_id: payload.app_id,
+                            endpoint_id: payload.endpoint_id,
+                            reason: veil_proto::app::close_reason::NORMAL,
+                        };
+                        return DispatchResult::Response(encode_response(
+                            header,
+                            FrameFamily::App as u8,
+                            AppMsg::AppClose as u16,
+                            &close.encode(),
+                        ));
                     }
                 }
                 DispatchResult::NoResponse

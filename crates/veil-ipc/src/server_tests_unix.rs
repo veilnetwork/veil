@@ -2301,6 +2301,7 @@ async fn full_delivery_channel_drops_frame_and_increments_counter() {
             Some(metrics_clone),
             acceptor_streams,
             acceptor_routes,
+            None,
         )
         .await;
     });
@@ -3709,6 +3710,7 @@ async fn a_delivery_names_its_origin_device_to_the_client() {
             None,
             std::sync::Arc::new(std::sync::Mutex::new(std::collections::HashSet::new())),
             SharedAcceptorRoutes::default(),
+            None,
         )
         .await;
     });

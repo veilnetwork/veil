@@ -121,6 +121,7 @@ pub(crate) struct SharedWriter {
     /// (`FrameHeader.request_id`). Non-zero by construction — zero is the
     /// legacy "no id" marker on the wire.
     next_request_id: std::sync::Arc<std::sync::atomic::AtomicU32>,
+    receive_ended: Arc<std::sync::atomic::AtomicBool>,
     stream_credits: Option<SharedStreamCredits>,
     stream_credit_window: u32,
     local_source_feedback: bool,
@@ -174,6 +175,7 @@ impl SharedWriter {
         Self {
             tx,
             next_request_id: std::sync::Arc::new(std::sync::atomic::AtomicU32::new(1)),
+            receive_ended: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             stream_credits: None,
             stream_credit_window: veil_proto::ipc::IPC_STREAM_WRITE_WINDOW,
             local_source_feedback: false,
@@ -327,6 +329,16 @@ impl SharedWriter {
         }
     }
 
+    pub(crate) fn receive_ended(&self) -> bool {
+        self.receive_ended
+            .load(std::sync::atomic::Ordering::Acquire)
+    }
+
+    fn retire_receive(&self) {
+        self.receive_ended
+            .store(true, std::sync::atomic::Ordering::Release);
+    }
+
     /// Allocate the next request-correlation id. Wraps, never returns 0
     /// (0 = legacy "no id" on the wire).
     pub(crate) fn alloc_request_id(&self) -> u32 {
@@ -399,6 +411,9 @@ impl SharedWriter {
         deadline: Option<tokio::time::Instant>,
         prewrite_expirations: Option<Arc<std::sync::atomic::AtomicU64>>,
     ) -> Result<bool, ClientError> {
+        if self.receive_ended() {
+            return Err(ClientError::ConnectionClosed);
+        }
         if let Some(at) = deadline {
             if tokio::time::Instant::now() >= at {
                 return Ok(false);
@@ -432,6 +447,9 @@ impl SharedWriter {
         request_id: u32,
         body: &[u8],
     ) -> Result<(), ClientError> {
+        if self.receive_ended() {
+            return Err(ClientError::ConnectionClosed);
+        }
         let frame = encode_frame_with_id(msg_type, request_id, body);
         self.tx
             .send(frame.into())
@@ -445,6 +463,9 @@ impl SharedWriter {
     /// keeps the pending amount and retries on a later poll, so no credit is
     /// lost.
     pub(crate) fn try_send_frame(&self, msg_type: u16, body: &[u8]) -> bool {
+        if self.receive_ended() {
+            return false;
+        }
         self.tx
             .try_send(encode_frame(msg_type, body).into())
             .is_ok()
@@ -913,6 +934,7 @@ pub struct VeilClient {
 
 impl Drop for VeilClient {
     fn drop(&mut self) {
+        self.writer.retire_receive();
         self.writer.close_all_stream_credits();
         // Let the reader retire its dispatch channels, even when a split
         // endpoint still holds the dispatch table. A local close preserves
@@ -933,7 +955,9 @@ pub struct ReceiveStatus {
     pub receiver_closed: u32,
     pub endpoint_missing: u32,
     pub malformed: u32,
-    /// 0 running; 1 EOF; 2 I/O; 3 protocol; 4 writer stopped; 5 local close.
+    /// 0 running; 1 EOF; 2 I/O; 3 protocol; 4 writer stopped; 5 local close;
+    /// 6 local reliable control queue unavailable; 7 idle policy;
+    /// 8 daemon reliable delivery refusal.
     pub end_reason: u8,
 }
 
@@ -1212,8 +1236,7 @@ impl StreamIngress {
             bytes
         };
         let batch = StreamDataBatch::new(bytes);
-        let tail = (remaining < STREAM_INGRESS_BATCH_BYTES)
-            .then(|| Arc::downgrade(&batch.0));
+        let tail = (remaining < STREAM_INGRESS_BATCH_BYTES).then(|| Arc::downgrade(&batch.0));
         match self.sender.try_send(StreamEvent::Data(batch)) {
             Ok(()) => {
                 self.tail = tail;
@@ -1273,10 +1296,17 @@ impl DispatchTable {
         }
     }
 
-    fn dispatch_datagram(&self, endpoint_id: u32, message: crate::handle::IncomingMessage) {
+    fn dispatch_datagram(
+        &self,
+        endpoint_id: u32,
+        message: impl FnOnce() -> crate::handle::IncomingMessage,
+    ) {
         let outcome = match self.endpoints.get(&endpoint_id) {
-            Some(tx) => match tx.try_send(message) {
-                Ok(()) => 0,
+            Some(tx) => match tx.try_reserve() {
+                Ok(permit) => {
+                    permit.send(message());
+                    0
+                }
                 Err(mpsc::error::TrySendError::Full(_)) => 1,
                 Err(mpsc::error::TrySendError::Closed(_)) => 2,
             },
@@ -1294,19 +1324,25 @@ impl DispatchTable {
         });
     }
 
+    pub(crate) fn ensure_receive_open(&self) -> Result<(), ClientError> {
+        if self.receive_status.borrow().end_reason != 0 {
+            Err(ClientError::ConnectionClosed)
+        } else {
+            Ok(())
+        }
+    }
+
     fn finish_receive(&mut self, reason: u8) {
-        self.receive_status.send_modify(|s| s.end_reason = reason);
-        // Dropping the senders lets consumers drain already-admitted work
-        // and then see EOF; split handles retaining this table cannot keep
-        // an otherwise dead receive channel open.
-        self.endpoints.clear();
-        self.inbound_streams.clear();
-        self.streams.clear();
-        self.event_sink = None;
-        self.pending_binds.clear();
-        while let Some((_, (tx, _data_tx))) = self.pending_stream_opens.pop_front() {
+        let status = self.receive_status.clone();
+        status.send_modify(|s| s.end_reason = reason);
+        // Retire every channel and pending RPC atomically, not just binds
+        // and stream opens. Preserve the watch and its terminal snapshot.
+        let mut retired = std::mem::replace(self, Self::new());
+        self.receive_status = status;
+        while let Some((_, (tx, _data_tx))) = retired.pending_stream_opens.pop_front() {
             let _ = tx.send(Err(ClientError::ConnectionClosed));
         }
+        drop(retired);
     }
 
     pub(crate) fn new() -> Self {
@@ -1703,9 +1739,7 @@ impl VeilClient {
         let request_id = self.writer.alloc_request_id();
         {
             let mut d = self.dispatch.lock().await;
-            if d.receive_status.borrow().end_reason != 0 {
-                return Err(ClientError::ConnectionClosed);
-            }
+            d.ensure_receive_open()?;
             prune_closed(&mut d.pending_binds);
             if d.pending_binds.len() >= MAX_PENDING_OPS {
                 return Err(ClientError::Protocol(
@@ -1838,6 +1872,7 @@ impl VeilClient {
         let request_id = self.writer.alloc_request_id();
         {
             let mut d = self.dispatch.lock().await;
+            d.ensure_receive_open()?;
             prune_closed(&mut d.pending_set_push_envelope);
             if d.pending_set_push_envelope.len() >= MAX_PENDING_OPS {
                 return Err(ClientError::Protocol(format!(
@@ -1887,6 +1922,7 @@ impl VeilClient {
         let request_id = self.writer.alloc_request_id();
         {
             let mut d = self.dispatch.lock().await;
+            d.ensure_receive_open()?;
             prune_closed(&mut d.pending_set_wake_hmac_envelope);
             if d.pending_set_wake_hmac_envelope.len() >= MAX_PENDING_OPS {
                 return Err(ClientError::Protocol(format!(
@@ -1927,6 +1963,7 @@ impl VeilClient {
         let request_id = self.writer.alloc_request_id();
         {
             let mut d = self.dispatch.lock().await;
+            d.ensure_receive_open()?;
             prune_closed(&mut d.pending_register_onion_service);
             if d.pending_register_onion_service.len() >= MAX_PENDING_OPS {
                 return Err(ClientError::Protocol(format!(
@@ -1982,6 +2019,7 @@ impl VeilClient {
         let request_id = self.writer.alloc_request_id();
         {
             let mut d = self.dispatch.lock().await;
+            d.ensure_receive_open()?;
             prune_closed(&mut d.pending_register_rendezvous_publisher);
             if d.pending_register_rendezvous_publisher.len() >= MAX_PENDING_OPS {
                 return Err(ClientError::Protocol(format!(
@@ -2045,6 +2083,7 @@ impl VeilClient {
         let request_id = self.writer.alloc_request_id();
         {
             let mut d = self.dispatch.lock().await;
+            d.ensure_receive_open()?;
             prune_closed(&mut d.pending_send_to_onion_service);
             if d.pending_send_to_onion_service.len() >= MAX_PENDING_OPS {
                 return Err(ClientError::Protocol(format!(
@@ -2100,6 +2139,7 @@ impl VeilClient {
         let request_id = self.writer.alloc_request_id();
         {
             let mut d = self.dispatch.lock().await;
+            d.ensure_receive_open()?;
             prune_closed(&mut d.pending_send_to_onion_service);
             if d.pending_send_to_onion_service.len() >= MAX_PENDING_OPS {
                 return Err(ClientError::Protocol(format!(
@@ -2158,6 +2198,7 @@ impl VeilClient {
         let request_id = self.writer.alloc_request_id();
         {
             let mut d = self.dispatch.lock().await;
+            d.ensure_receive_open()?;
             prune_closed(&mut d.pending_send_anonymous_direct);
             if d.pending_send_anonymous_direct.len() >= MAX_PENDING_OPS {
                 return Err(ClientError::Protocol(format!(
@@ -2243,6 +2284,7 @@ impl VeilClient {
         let request_id = self.writer.alloc_request_id();
         {
             let mut d = self.dispatch.lock().await;
+            d.ensure_receive_open()?;
             prune_closed(&mut d.pending_mailbox_put);
             if d.pending_mailbox_put.len() >= MAX_PENDING_OPS {
                 return Err(ClientError::Protocol(format!(
@@ -2290,6 +2332,7 @@ impl VeilClient {
         let request_id = self.writer.alloc_request_id();
         {
             let mut d = self.dispatch.lock().await;
+            d.ensure_receive_open()?;
             prune_closed(&mut d.pending_mailbox_fetch);
             if d.pending_mailbox_fetch.len() >= MAX_PENDING_OPS {
                 return Err(ClientError::Protocol(format!(
@@ -2342,6 +2385,7 @@ impl VeilClient {
         let request_id = self.writer.alloc_request_id();
         {
             let mut d = self.dispatch.lock().await;
+            d.ensure_receive_open()?;
             prune_closed(&mut d.pending_mailbox_ack);
             if d.pending_mailbox_ack.len() >= MAX_PENDING_OPS {
                 return Err(ClientError::Protocol(format!(
@@ -2384,6 +2428,7 @@ impl VeilClient {
         let request_id = self.writer.alloc_request_id();
         {
             let mut d = self.dispatch.lock().await;
+            d.ensure_receive_open()?;
             prune_closed(&mut d.pending_outbox_put);
             if d.pending_outbox_put.len() >= MAX_PENDING_OPS {
                 return Err(ClientError::Protocol(format!(
@@ -2425,6 +2470,7 @@ impl VeilClient {
         let request_id = self.writer.alloc_request_id();
         {
             let mut d = self.dispatch.lock().await;
+            d.ensure_receive_open()?;
             prune_closed(&mut d.pending_outbox_find_missing);
             if d.pending_outbox_find_missing.len() >= MAX_PENDING_OPS {
                 return Err(ClientError::Protocol(format!(
@@ -2466,6 +2512,7 @@ impl VeilClient {
         let request_id = self.writer.alloc_request_id();
         {
             let mut d = self.dispatch.lock().await;
+            d.ensure_receive_open()?;
             prune_closed(&mut d.pending_outbox_ack);
             if d.pending_outbox_ack.len() >= MAX_PENDING_OPS {
                 return Err(ClientError::Protocol(format!(
@@ -2512,6 +2559,7 @@ impl VeilClient {
         let request_id = self.writer.alloc_request_id();
         {
             let mut d = self.dispatch.lock().await;
+            d.ensure_receive_open()?;
             prune_closed(&mut d.pending_lookup_replicas);
             if d.pending_lookup_replicas.len() >= MAX_PENDING_OPS {
                 return Err(ClientError::Protocol(format!(
@@ -2561,6 +2609,7 @@ impl VeilClient {
         let request_id = self.writer.alloc_request_id();
         {
             let mut d = self.dispatch.lock().await;
+            d.ensure_receive_open()?;
             prune_closed(&mut d.pending_lookup_relay_key);
             if d.pending_lookup_relay_key.len() >= MAX_PENDING_OPS {
                 return Err(ClientError::Protocol(format!(
@@ -2632,6 +2681,7 @@ impl VeilClient {
             // cap pending requests so a hung
             // daemon (no replies arriving) doesn't grow this queue
             // unboundedly and exhaust the host's heap.
+            d.ensure_receive_open()?;
             prune_closed(&mut d.pending_node_identity);
             if d.pending_node_identity.len() >= MAX_PENDING_OPS {
                 return Err(ClientError::Protocol(format!(
@@ -2668,6 +2718,7 @@ impl VeilClient {
             let mut d = self.dispatch.lock().await;
             // cap pending requests against a
             // hung daemon (see `node_identity` for the same guard).
+            d.ensure_receive_open()?;
             prune_closed(&mut d.pending_peers_list);
             if d.pending_peers_list.len() >= MAX_PENDING_OPS {
                 return Err(ClientError::Protocol(format!(
@@ -2706,6 +2757,7 @@ impl VeilClient {
         let request_id = self.writer.alloc_request_id();
         {
             let mut d = self.dispatch.lock().await;
+            d.ensure_receive_open()?;
             prune_closed(&mut d.pending_pnet_status);
             if d.pending_pnet_status.len() >= MAX_PENDING_OPS {
                 return Err(ClientError::Protocol(format!(
@@ -2760,6 +2812,7 @@ impl VeilClient {
         let (tx, rx) = tokio::sync::oneshot::channel();
         {
             let mut dispatch = self.dispatch.lock().await;
+            dispatch.ensure_receive_open()?;
             let pending = &mut dispatch.pending_pnet_member_verifications;
             prune_closed(pending);
             if pending.len() >= MAX_PENDING_OPS {
@@ -2805,6 +2858,7 @@ impl VeilClient {
         let request_id = self.writer.alloc_request_id();
         {
             let mut dispatch = self.dispatch.lock().await;
+            dispatch.ensure_receive_open()?;
             let pending = &mut dispatch.pending_pnet_admission_batches;
             prune_closed(pending);
             if pending.len() >= MAX_PENDING_OPS {
@@ -2885,6 +2939,7 @@ impl VeilClient {
         let request_id = self.writer.alloc_request_id();
         {
             let mut d = self.dispatch.lock().await;
+            d.ensure_receive_open()?;
             prune_closed(&mut d.pending_local_preparation);
             if d.pending_local_preparation.len() >= MAX_PENDING_OPS {
                 return Err(ClientError::Protocol(
@@ -2915,6 +2970,7 @@ impl VeilClient {
         let request_id = self.writer.alloc_request_id();
         {
             let mut d = self.dispatch.lock().await;
+            d.ensure_receive_open()?;
             prune_closed(&mut d.pending_listen_transports);
             if d.pending_listen_transports.len() >= MAX_PENDING_OPS {
                 return Err(ClientError::Protocol(format!(
@@ -2952,6 +3008,7 @@ impl VeilClient {
         let request_id = self.writer.alloc_request_id();
         {
             let mut d = self.dispatch.lock().await;
+            d.ensure_receive_open()?;
             prune_closed(&mut d.pending_attempt_hole_punch);
             if d.pending_attempt_hole_punch.len() >= MAX_PENDING_OPS {
                 return Err(ClientError::Protocol(format!(
@@ -2991,6 +3048,7 @@ impl VeilClient {
             let mut d = self.dispatch.lock().await;
             // cap pending requests against a
             // hung daemon (see `node_identity` for the same guard).
+            d.ensure_receive_open()?;
             prune_closed(&mut d.pending_mobile_status);
             if d.pending_mobile_status.len() >= MAX_PENDING_OPS {
                 return Err(ClientError::Protocol(format!(
@@ -3035,6 +3093,7 @@ impl VeilClient {
             let mut d = self.dispatch.lock().await;
             // cap pending requests against a
             // hung daemon (see `node_identity` for the same guard).
+            d.ensure_receive_open()?;
             prune_closed(&mut d.pending_bootstrap_join);
             if d.pending_bootstrap_join.len() >= MAX_PENDING_OPS {
                 return Err(ClientError::Protocol(format!(
@@ -3073,6 +3132,7 @@ impl VeilClient {
         let request_id = self.writer.alloc_request_id();
         {
             let mut d = self.dispatch.lock().await;
+            d.ensure_receive_open()?;
             prune_closed(&mut d.pending_create_invite);
             if d.pending_create_invite.len() >= MAX_PENDING_OPS {
                 return Err(ClientError::Protocol(format!(
@@ -3113,6 +3173,7 @@ impl VeilClient {
         let request_id = self.writer.alloc_request_id();
         {
             let mut d = self.dispatch.lock().await;
+            d.ensure_receive_open()?;
             prune_closed(&mut d.pending_mailbox_seal);
             if d.pending_mailbox_seal.len() >= MAX_PENDING_OPS {
                 return Err(ClientError::Protocol(format!(
@@ -3165,6 +3226,7 @@ impl VeilClient {
         let request_id = self.writer.alloc_request_id();
         {
             let mut d = self.dispatch.lock().await;
+            d.ensure_receive_open()?;
             prune_closed(&mut d.pending_mailbox_open);
             if d.pending_mailbox_open.len() >= MAX_PENDING_OPS {
                 return Err(ClientError::Protocol(format!(
@@ -3209,6 +3271,7 @@ impl VeilClient {
         let request_id = self.writer.alloc_request_id();
         {
             let mut d = self.dispatch.lock().await;
+            d.ensure_receive_open()?;
             prune_closed(&mut d.pending_pair_source_create);
             if d.pending_pair_source_create.len() >= MAX_PENDING_OPS {
                 return Err(ClientError::Protocol(format!(
@@ -3238,6 +3301,7 @@ impl VeilClient {
         let request_id = self.writer.alloc_request_id();
         {
             let mut d = self.dispatch.lock().await;
+            d.ensure_receive_open()?;
             prune_closed(&mut d.pending_pair_source_hello);
             if d.pending_pair_source_hello.len() >= MAX_PENDING_OPS {
                 return Err(ClientError::Protocol(format!(
@@ -3269,6 +3333,7 @@ impl VeilClient {
         let request_id = self.writer.alloc_request_id();
         {
             let mut d = self.dispatch.lock().await;
+            d.ensure_receive_open()?;
             prune_closed(&mut d.pending_pair_source_confirm);
             if d.pending_pair_source_confirm.len() >= MAX_PENDING_OPS {
                 return Err(ClientError::Protocol(format!(
@@ -3307,6 +3372,7 @@ impl VeilClient {
         let request_id = self.writer.alloc_request_id();
         {
             let mut d = self.dispatch.lock().await;
+            d.ensure_receive_open()?;
             prune_closed(&mut d.pending_pair_target_consume);
             if d.pending_pair_target_consume.len() >= MAX_PENDING_OPS {
                 return Err(ClientError::Protocol(format!(
@@ -3335,6 +3401,7 @@ impl VeilClient {
         let request_id = self.writer.alloc_request_id();
         {
             let mut d = self.dispatch.lock().await;
+            d.ensure_receive_open()?;
             prune_closed(&mut d.pending_pair_target_cert);
             if d.pending_pair_target_cert.len() >= MAX_PENDING_OPS {
                 return Err(ClientError::Protocol(format!(
@@ -3365,6 +3432,7 @@ impl VeilClient {
         let request_id = self.writer.alloc_request_id();
         {
             let mut d = self.dispatch.lock().await;
+            d.ensure_receive_open()?;
             prune_closed(&mut d.pending_pair_target_confirm);
             if d.pending_pair_target_confirm.len() >= MAX_PENDING_OPS {
                 return Err(ClientError::Protocol(format!(
@@ -3764,27 +3832,24 @@ async fn reader_task(
                     let d = dispatch.lock().await;
                     // Keep the bounded drop-on-overflow semantics, but account
                     // for every result rather than calling refusal a handoff.
-                    d.dispatch_datagram(
-                        p.endpoint_id,
-                        crate::handle::IncomingMessage {
-                            src_node_id: p.src_node_id,
-                            // X/V-01: the trust level the daemon decided for
-                            // `src_node_id` rides the last wire byte. Dropping
-                            // it here is what left the SDK — and every app
-                            // above it — unable to tell a contact's message
-                            // from a stranger's frame that named the contact.
-                            // Unknown byte values already decoded to `Claimed`.
-                            provenance: p.provenance,
-                            src_app_id: p.src_app_id,
-                            // d: wire payload is `PooledShared` (refcounted
-                            // pool buffer); SDK boundary copies into owned `Vec<u8>`
-                            // so user-side ownership is unambiguous. The pool slot
-                            // returns when `p` drops at end of this arm.
-                            data: p.data.to_vec(),
-                            reply_id: p.reply_id,
-                            src_device: p.origin_device,
-                        },
-                    );
+                    d.dispatch_datagram(p.endpoint_id, || crate::handle::IncomingMessage {
+                        src_node_id: p.src_node_id,
+                        // X/V-01: the trust level the daemon decided for
+                        // `src_node_id` rides the last wire byte. Dropping
+                        // it here is what left the SDK — and every app
+                        // above it — unable to tell a contact's message
+                        // from a stranger's frame that named the contact.
+                        // Unknown byte values already decoded to `Claimed`.
+                        provenance: p.provenance,
+                        src_app_id: p.src_app_id,
+                        // d: wire payload is `PooledShared` (refcounted
+                        // pool buffer); SDK boundary copies into owned `Vec<u8>`
+                        // so user-side ownership is unambiguous. The pool slot
+                        // returns when `p` drops at end of this arm.
+                        data: p.data.to_vec(),
+                        reply_id: p.reply_id,
+                        src_device: p.origin_device,
+                    });
                 } else {
                     let d = dispatch.lock().await;
                     d.receive_status.send_modify(|s| {
@@ -3806,17 +3871,33 @@ async fn reader_task(
                     // and mis-delivering it to a different live waiter (which
                     // would connect that caller to the WRONG destination). The
                     // daemon GCs the orphaned stream via its own idle timeout.
-                    if let Some((tx, data_tx)) =
+                    let admitted = if let Some((tx, data_tx)) =
                         take_pending_slot(&mut d.pending_stream_opens, hdr.request_id)
                     {
                         if tx.is_closed() {
-                            // Waiter gone — drop the reply (and its data_tx) on
-                            // the floor; do NOT register d.streams[stream_id].
+                            false
                         } else {
-                            // Insert stream channel BEFORE resolving the oneshot
-                            // so StreamData frames arriving immediately are not lost.
                             d.streams.insert(ok.stream_id, StreamIngress::new(data_tx));
-                            let _ = tx.send(Ok(ok.stream_id));
+                            if tx.send(Ok(ok.stream_id)).is_ok() {
+                                true
+                            } else {
+                                d.streams.remove(&ok.stream_id);
+                                false
+                            }
+                        }
+                    } else {
+                        // A duplicate reply for a stream that was already
+                        // admitted must not close its live registration.
+                        d.streams.contains_key(&ok.stream_id)
+                    };
+                    drop(d);
+                    if !admitted {
+                        let close = veilcore::proto::StreamClosePayload {
+                            stream_id: ok.stream_id,
+                        };
+                        if !writer.try_send_frame(LocalAppMsg::StreamClose as u16, &close.encode())
+                        {
+                            break 6;
                         }
                     }
                 }
@@ -3862,15 +3943,22 @@ async fn reader_task(
                             let close = veilcore::proto::StreamClosePayload {
                                 stream_id: p.stream_id,
                             };
-                            let _ = writer
-                                .write_frame(LocalAppMsg::StreamClose as u16, &close.encode())
-                                .await;
+                            if !writer
+                                .try_send_frame(LocalAppMsg::StreamClose as u16, &close.encode())
+                            {
+                                break 6;
+                            }
+                        }
+                    } else {
+                        drop(d);
+                        let close = veilcore::proto::StreamClosePayload {
+                            stream_id: p.stream_id,
+                        };
+                        if !writer.try_send_frame(LocalAppMsg::StreamClose as u16, &close.encode())
+                        {
+                            break 6;
                         }
                     }
-                    // No matching endpoint — drop silently (matches the
-                    // existing pattern for AppDeliver to a closed
-                    // endpoint).  Reader task can't depend on `log`
-                    // because the SDK is `no-deps`-friendly.
                 }
             }
             LocalAppMsg::StreamOpenErr => {
@@ -4412,11 +4500,18 @@ async fn reader_task(
                 // any given client cares, so it always publishes.
                 use veilcore::proto::EventPayload;
                 if let Ok(p) = EventPayload::decode(&body) {
+                    if p.kind == veilcore::proto::event_kind::IPC_IDLE_END && p.payload.is_empty() {
+                        break 7;
+                    }
+                    let fatal_delivery = p.kind == veilcore::proto::event_kind::IPC_DELIVERY_STATUS
+                        && p.payload.len() == 17 && p.payload[0] == 1
+                        && p.payload[13..17] != [0; 4];
                     let event = VeilEvent {
                         kind: p.kind,
                         payload: p.payload,
                     };
                     dispatch.lock().await.dispatch_event(event);
+                    if fatal_delivery { break 8; }
                 }
             }
             LocalAppMsg::AppSendFailed => {
@@ -4438,6 +4533,7 @@ async fn reader_task(
         }
     };
 
+    writer.retire_receive();
     writer.close_all_stream_credits();
     dispatch.lock().await.finish_receive(end_reason);
     end_reason
@@ -4609,6 +4705,25 @@ mod tests {
     use super::*;
 
     #[tokio::test]
+    async fn terminal_dispatch_releases_pending_rpc_and_preserves_status() {
+        let mut dispatch = DispatchTable::new();
+        let status = dispatch.receive_status.subscribe();
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        dispatch.pending_peers_list.push_back((1, tx));
+        let (tx, seal) = tokio::sync::oneshot::channel();
+        dispatch.pending_mailbox_seal.push_back((2, tx));
+        dispatch.finish_receive(1);
+        assert!(rx.await.is_err());
+        assert!(seal.await.is_err());
+        assert!(matches!(
+            dispatch.ensure_receive_open(),
+            Err(ClientError::ConnectionClosed)
+        ));
+        assert_eq!(status.borrow().end_reason, 1);
+        assert_eq!(dispatch.receive_status.borrow().end_reason, 1);
+    }
+
+    #[tokio::test]
     async fn local_receive_accounting_keeps_every_queue_outcome() {
         let mut dispatch = DispatchTable::new();
         let (tx, mut rx) = mpsc::channel(1);
@@ -4621,12 +4736,12 @@ mod tests {
             reply_id: 0,
             src_device: None,
         };
-        dispatch.dispatch_datagram(1, message());
-        dispatch.dispatch_datagram(1, message());
+        dispatch.dispatch_datagram(1, message);
+        dispatch.dispatch_datagram(1, || panic!("full queue must not copy payload"));
         assert!(rx.recv().await.is_some());
         drop(rx);
-        dispatch.dispatch_datagram(1, message());
-        dispatch.dispatch_datagram(2, message());
+        dispatch.dispatch_datagram(1, message);
+        dispatch.dispatch_datagram(2, message);
         assert_eq!(
             *dispatch.receive_status.borrow(),
             ReceiveStatus {
@@ -4642,7 +4757,7 @@ mod tests {
 
         let (tx, mut rx) = mpsc::channel(1);
         dispatch.endpoints.insert(3, tx);
-        dispatch.dispatch_datagram(3, message());
+        dispatch.dispatch_datagram(3, message);
         dispatch.finish_receive(1);
         assert!(rx.recv().await.is_some());
         assert!(rx.recv().await.is_none());
@@ -5151,7 +5266,10 @@ mod tests {
             actual.extend(bytes);
         }
         assert_eq!(actual, expected);
-        assert!(matches!(rx.try_recv(), Err(mpsc::error::TryRecvError::Empty)));
+        assert!(matches!(
+            rx.try_recv(),
+            Err(mpsc::error::TryRecvError::Empty)
+        ));
     }
 
     #[test]
@@ -5180,7 +5298,10 @@ mod tests {
         let (tx, mut rx) = mpsc::channel(2);
         let mut ingress = StreamIngress::new(tx);
         assert_eq!(ingress.push_data(Vec::new()), Ok(()));
-        assert!(matches!(rx.try_recv(), Err(mpsc::error::TryRecvError::Empty)));
+        assert!(matches!(
+            rx.try_recv(),
+            Err(mpsc::error::TryRecvError::Empty)
+        ));
         let prefix = vec![7; 13];
         let large = vec![8; 4 * STREAM_INGRESS_BATCH_BYTES];
         assert_eq!(ingress.push_data(prefix.clone()), Ok(()));

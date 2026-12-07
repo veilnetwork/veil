@@ -6465,6 +6465,12 @@ pub mod event_kind {
     /// six big-endian u32 cumulative datagram counts: arrival, admitted,
     /// full, closed receiver, missing endpoint, malformed.
     pub const SDK_RECEIVE_STATUS: u8 = 14;
+    /// Local daemon delivery queue: v1 then full, closed, registry refusals,
+    /// reliable refusals (four big-endian u32 counters).
+    pub const IPC_DELIVERY_STATUS: u8 = 15;
+    /// Local daemon is closing this IPC connection after its idle policy.
+    /// Empty payload; not an overlay disconnect.
+    pub const IPC_IDLE_END: u8 = 16;
 }
 
 /// A lookup stage, never a peer identifier.

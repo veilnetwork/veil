@@ -76,6 +76,7 @@ pub struct AppHandle {
     /// reader-task dispatch when a remote peer opens a stream to
     /// this bound endpoint.
     pub(crate) inbound_streams_rx: mpsc::Receiver<IncomingStream>,
+    closed: std::sync::atomic::AtomicBool,
 }
 
 impl AppHandle {
@@ -94,6 +95,7 @@ impl AppHandle {
             dispatch,
             rx,
             inbound_streams_rx,
+            closed: std::sync::atomic::AtomicBool::new(false),
         }
     }
 
@@ -171,7 +173,7 @@ impl AppHandle {
             endpoint_id,
             writer,
             dispatch,
-            unbind_on_drop: true,
+            unbind_on_drop: !wrapped.closed.load(std::sync::atomic::Ordering::Acquire),
         };
         let receiver = AppReceiver {
             rx,
@@ -451,6 +453,7 @@ impl AppHandle {
             mpsc::channel::<StreamEvent>(crate::client::STREAM_EVENT_QUEUE_CAP);
         {
             let mut d = self.dispatch.lock().await;
+            d.ensure_receive_open()?;
             // audit cycle-6 (P3 review): do NOT prune abandoned waiters here —
             // they hold FIFO position for their still-pending reply (the daemon
             // replies in request order; removing a middle slot would misalign
@@ -512,24 +515,38 @@ impl AppHandle {
     /// Idempotent: a later `Drop` finds the endpoint already gone and the
     /// second `AppUnbind` is a no-op on the daemon side.
     pub async fn close(&self) {
-        {
-            let mut d = self.dispatch.lock().await;
-            d.endpoints.remove(&self.endpoint_id);
-            d.inbound_streams.remove(&self.endpoint_id);
+        if self.closed.swap(true, std::sync::atomic::Ordering::AcqRel) {
+            return;
         }
-        let payload = AppUnbindPayload {
-            app_id: self.app_id,
-            endpoint_id: self.endpoint_id,
-        };
-        let _ = self
-            .writer
-            .write_frame(LocalAppMsg::AppUnbind as u16, &payload.encode())
+        // Own cleanup independently of the caller waiting for close. A
+        // cancelled caller must not leave a half-retired endpoint behind.
+        let dispatch = Arc::clone(&self.dispatch);
+        let writer = self.writer.clone();
+        let app_id = self.app_id;
+        let endpoint_id = self.endpoint_id;
+        let _ = tokio::spawn(async move {
+            let payload = AppUnbindPayload {
+                app_id,
+                endpoint_id,
+            };
+            let _ = tokio::time::timeout(
+                APP_UNBIND_DEADLINE,
+                writer.write_frame(LocalAppMsg::AppUnbind as u16, &payload.encode()),
+            )
             .await;
+            let mut d = dispatch.lock().await;
+            d.endpoints.remove(&endpoint_id);
+            d.inbound_streams.remove(&endpoint_id);
+        })
+        .await;
     }
 }
 
 impl Drop for AppHandle {
     fn drop(&mut self) {
+        if self.closed.swap(true, std::sync::atomic::Ordering::AcqRel) {
+            return;
+        }
         // `tokio::spawn` from `Drop` panics
         // when no Tokio runtime is in TLS — most common when the host
         // app drops the handle from a non-tokio context (sync FFI
@@ -761,6 +778,9 @@ impl AppSender {
     /// frame write is a single `mpsc::send` of one already-encoded buffer, so a
     /// cancelled close can never leave a half-written frame on the wire.
     pub async fn close(mut self) {
+        if !self.unbind_on_drop {
+            return;
+        }
         self.unbind_on_drop = false;
         let payload = AppUnbindPayload {
             app_id: self.app_id,
@@ -1625,6 +1645,7 @@ impl AppSender {
             mpsc::channel::<StreamEvent>(crate::client::STREAM_EVENT_QUEUE_CAP);
         {
             let mut d = self.dispatch.lock().await;
+            d.ensure_receive_open()?;
             // audit cycle-6 (P3 review): do NOT prune abandoned waiters — they
             // hold FIFO position for their pending reply (see AppHandle::open_stream
             // and the StreamOpenOk/Err handlers). They self-drain when consumed.

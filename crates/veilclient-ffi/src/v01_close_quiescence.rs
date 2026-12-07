@@ -519,9 +519,14 @@ fn sdk_status_has_a_final_snapshot_outside_the_normal_event_queue() {
         cb: callback,
         user_addr: (&*seen as *const StdMutex<Vec<(u8, Vec<u8>)>>) as usize,
     })));
-    let (tx, rx) = mpsc::channel(1);
+    let (tx, rx) = tokio::sync::broadcast::channel(1);
     let (status, changes) = watch::channel(veilclient::client::ReceiveStatus::default());
-    tx.try_send(veilclient::VeilEvent {
+    tx.send(veilclient::VeilEvent {
+        kind: 0,
+        payload: vec![0, 0],
+    })
+    .unwrap();
+    tx.send(veilclient::VeilEvent {
         kind: 0,
         payload: vec![0, 1],
     })
@@ -535,13 +540,42 @@ fn sdk_status_has_a_final_snapshot_outside_the_normal_event_queue() {
     drop(tx);
     rt.block_on(run_event_dispatch_loop_with_status(rx, changes, cb_cell));
     let captured = seen.lock().unwrap();
-    assert_eq!(captured.len(), 2);
-    assert_eq!(captured[0], (0, vec![0, 1]));
+    assert_eq!(captured.len(), 3);
     assert_eq!(
-        captured[1],
+        captured[0],
+        (veil_proto::event_kind::EVENTS_LAGGED, Vec::new())
+    );
+    assert_eq!(captured[1], (0, vec![0, 1]));
+    assert_eq!(
+        captured[2],
         (
             veil_proto::event_kind::SDK_RECEIVE_STATUS,
             sdk_receive_event(*status.borrow()).payload
         )
     );
+}
+
+#[tokio::test]
+async fn app_retirement_releases_an_admitted_operation() {
+    let (stop, _) = watch::channel(false);
+    let gate = Arc::new(TokioMutex::new(()));
+    let waiting = Arc::clone(&gate);
+    let closed = stop.clone();
+    let task = tokio::spawn(async move {
+        app_operation_until_retired(&closed, async {
+            let _held = waiting.lock().await;
+            std::future::pending::<Result<(), ClientError>>().await
+        })
+        .await
+    });
+    tokio::task::yield_now().await;
+    stop.send_replace(true);
+    assert!(
+        tokio::time::timeout(Duration::from_secs(1), task)
+            .await
+            .unwrap()
+            .unwrap()
+            .is_err()
+    );
+    assert!(gate.try_lock().is_ok());
 }

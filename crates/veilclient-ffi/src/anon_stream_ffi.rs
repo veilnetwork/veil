@@ -136,7 +136,10 @@ pub unsafe extern "C" fn veil_anon_stream_accept(
             };
             HandleTable::insert(anon_stream_table(), ffi) as *mut VeilAnonStreamFfi
         }
-        Ok(None) => ptr::null_mut(),      // hub closed
+        Ok(None) => {
+            unsafe { write_err(err_out, "anon stream accept channel closed") };
+            ptr::null_mut()
+        }
         Err(_elapsed) => ptr::null_mut(), // timeout — caller polls again
     }
 }

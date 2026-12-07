@@ -609,6 +609,9 @@ pub struct VeilHandle {
 pub struct VeilApp {
     bundle: Arc<RuntimeBundle>,
     sender: Arc<TokioMutex<Option<AppSender>>>,
+    /// Cancellation fence for admitted endpoint operations; retirement wakes
+    /// lock waiters and releases any pending request before unbinding.
+    retired: watch::Sender<bool>,
     /// Raw inbound-DATAGRAM channel, drained by the single persistent recv
     /// task. Split out of the SDK [`AppReceiver`] (`into_parts`) so the
     /// inbound-STREAM channel can be drained independently — a `select!` over
@@ -632,6 +635,19 @@ pub struct VeilApp {
     /// Swappable recv callback the persistent recv task dispatches to. `None`
     /// means "no handler currently installed" → messages are dropped.
     recv_cb: Arc<StdMutex<Option<RecvCbSlot>>>,
+}
+
+async fn app_operation_until_retired<T>(
+    retired: &watch::Sender<bool>,
+    operation: impl std::future::Future<Output = Result<T, ClientError>>,
+) -> Result<T, ClientError> {
+    let mut stop = retired.subscribe();
+    tokio::select! {
+        biased;
+        _ = stop.wait_for(|closed| *closed) =>
+            Err(ClientError::Protocol("app already closed".into())),
+        result = operation => result,
+    }
 }
 
 /// Opaque veil stream — reliable ordered byte channel.
@@ -1266,6 +1282,7 @@ unsafe fn bind_internal(
     let app = VeilApp {
         bundle,
         sender: Arc::new(TokioMutex::new(Some(sender))),
+        retired: watch::Sender::new(false),
         msg_rx: TokioMutex::new(Some(msg_rx)),
         inbound_streams: TokioMutex::new(Some(inbound_streams)),
         recv_cb: Arc::new(StdMutex::new(None)),
@@ -1448,6 +1465,7 @@ pub unsafe extern "C" fn veil_app_close(app: *mut VeilApp) {
     };
     // Steps 1 + 2a — retire the callback slot, then abort the recv task, so a
     // datagram dequeued from here on is dropped instead of dispatched.
+    app_box.retired.send_replace(true);
     let task = retire_dispatch_callback(&app_box.recv_cb, &app_box.recv_task);
     // `AppSender::Drop` is deliberately best-effort when no Tokio runtime is
     // entered, which is exactly the normal Dart/FFI close context. Before this
@@ -1820,39 +1838,57 @@ unsafe fn send_reliable(
     // healthy send must stay silent.
     let call_started = std::time::Instant::now();
     let mut lock_micros: u128 = 0;
-    let send_res: Result<(), ClientError> = app_ref.bundle.runtime.block_on(async {
-        let entered = std::time::Instant::now();
-        let deadline = tokio::time::Instant::from_std(call_started)
-            + veil_proto::ipc::LOCAL_BOUNDED_RELIABLE_MAX_AGE;
-        let inner_guard = if bounded {
-            tokio::time::timeout_at(deadline, app_ref.sender.lock())
-                .await
-                .map_err(|_| ClientError::Protocol("bounded reliable send expired".into()))?
-        } else {
-            app_ref.sender.lock().await
-        };
-        lock_micros = entered.elapsed().as_micros();
-        let Some(sender) = inner_guard.as_ref() else {
-            return Err(ClientError::Protocol("app already closed".to_string()));
-        };
-        match mode {
-            ReliableSendMode::Ordinary => {
-                sender
-                    .send(dst_node, dst_app, dst_endpoint_id, &payload)
-                    .await
-            }
-            ReliableSendMode::Bounded => {
-                sender
-                    .send_bounded_reliable(dst_node, dst_app, dst_endpoint_id, &payload, deadline)
-                    .await
-            }
-            ReliableSendMode::RetryViaRelay => {
-                sender
-                    .send_retry_via_relay(dst_node, dst_app, dst_endpoint_id, &payload, deadline)
-                    .await
-            }
-        }
-    });
+    let send_res: Result<(), ClientError> =
+        app_ref
+            .bundle
+            .runtime
+            .block_on(app_operation_until_retired(&app_ref.retired, async {
+                let entered = std::time::Instant::now();
+                let deadline = tokio::time::Instant::from_std(call_started)
+                    + veil_proto::ipc::LOCAL_BOUNDED_RELIABLE_MAX_AGE;
+                let inner_guard = if bounded {
+                    tokio::time::timeout_at(deadline, app_ref.sender.lock())
+                        .await
+                        .map_err(|_| {
+                            ClientError::Protocol("bounded reliable send expired".into())
+                        })?
+                } else {
+                    app_ref.sender.lock().await
+                };
+                lock_micros = entered.elapsed().as_micros();
+                let Some(sender) = inner_guard.as_ref() else {
+                    return Err(ClientError::Protocol("app already closed".to_string()));
+                };
+                match mode {
+                    ReliableSendMode::Ordinary => {
+                        sender
+                            .send(dst_node, dst_app, dst_endpoint_id, &payload)
+                            .await
+                    }
+                    ReliableSendMode::Bounded => {
+                        sender
+                            .send_bounded_reliable(
+                                dst_node,
+                                dst_app,
+                                dst_endpoint_id,
+                                &payload,
+                                deadline,
+                            )
+                            .await
+                    }
+                    ReliableSendMode::RetryViaRelay => {
+                        sender
+                            .send_retry_via_relay(
+                                dst_node,
+                                dst_app,
+                                dst_endpoint_id,
+                                &payload,
+                                deadline,
+                            )
+                            .await
+                    }
+                }
+            }));
     let total_micros = call_started.elapsed().as_micros();
     if total_micros >= 50_000 {
         log::warn!(
@@ -1970,24 +2006,28 @@ pub unsafe extern "C" fn veil_send_on_local_lane(
     // healthy send must stay silent.
     let call_started = std::time::Instant::now();
     let mut lock_micros: u128 = 0;
-    let send_res: Result<(), ClientError> = app_ref.bundle.runtime.block_on(async {
-        let entered = std::time::Instant::now();
-        let inner_guard = app_ref.sender.lock().await;
-        lock_micros = entered.elapsed().as_micros();
-        let Some(sender) = inner_guard.as_ref() else {
-            return Err(ClientError::Protocol("app already closed".to_string()));
-        };
-        sender
-            .send_on_local_lane(
-                local_lane,
-                dst_node,
-                dst_app,
-                dst_endpoint_id,
-                &payload,
-                anonymous_authenticated != 0,
-            )
-            .await
-    });
+    let send_res: Result<(), ClientError> =
+        app_ref
+            .bundle
+            .runtime
+            .block_on(app_operation_until_retired(&app_ref.retired, async {
+                let entered = std::time::Instant::now();
+                let inner_guard = app_ref.sender.lock().await;
+                lock_micros = entered.elapsed().as_micros();
+                let Some(sender) = inner_guard.as_ref() else {
+                    return Err(ClientError::Protocol("app already closed".to_string()));
+                };
+                sender
+                    .send_on_local_lane(
+                        local_lane,
+                        dst_node,
+                        dst_app,
+                        dst_endpoint_id,
+                        &payload,
+                        anonymous_authenticated != 0,
+                    )
+                    .await
+            }));
     let total_micros = call_started.elapsed().as_micros();
     if total_micros >= 50_000 {
         log::warn!(
@@ -2081,15 +2121,19 @@ pub unsafe extern "C" fn veil_send_to_my_devices(
     } else {
         unsafe { std::slice::from_raw_parts(data, len) }.to_vec()
     };
-    let send_res: Result<(), ClientError> = app_ref.bundle.runtime.block_on(async {
-        let inner_guard = app_ref.sender.lock().await;
-        let Some(sender) = inner_guard.as_ref() else {
-            return Err(ClientError::Protocol("app already closed".to_string()));
-        };
-        sender
-            .send_to_my_devices_owned(mine, dst_app, dst_endpoint_id, payload)
-            .await
-    });
+    let send_res: Result<(), ClientError> =
+        app_ref
+            .bundle
+            .runtime
+            .block_on(app_operation_until_retired(&app_ref.retired, async {
+                let inner_guard = app_ref.sender.lock().await;
+                let Some(sender) = inner_guard.as_ref() else {
+                    return Err(ClientError::Protocol("app already closed".to_string()));
+                };
+                sender
+                    .send_to_my_devices_owned(mine, dst_app, dst_endpoint_id, payload)
+                    .await
+            }));
     match send_res {
         Ok(()) => VEIL_OK,
         Err(e) => {
@@ -2174,25 +2218,29 @@ pub unsafe extern "C" fn veil_send_realtime(
         .duration_since(std::time::UNIX_EPOCH)
         .unwrap_or_default()
         .as_micros() as u64;
-    let send_res: Result<(), ClientError> = app_ref.bundle.runtime.block_on(async {
-        let inner_guard = app_ref.sender.lock().await;
-        let Some(sender) = inner_guard.as_ref() else {
-            return Err(ClientError::Protocol("app already closed".to_string()));
-        };
-        sender
-            .send_rt_data_on_local_lane(
-                veil_proto::priority::INTERACTIVE,
-                dst_node,
-                dst_app,
-                dst_endpoint_id,
-                seq,
-                timestamp_us,
-                1,
-                u32::from_be_bytes(*b"XVSG"),
-                &payload,
-            )
-            .await
-    });
+    let send_res: Result<(), ClientError> =
+        app_ref
+            .bundle
+            .runtime
+            .block_on(app_operation_until_retired(&app_ref.retired, async {
+                let inner_guard = app_ref.sender.lock().await;
+                let Some(sender) = inner_guard.as_ref() else {
+                    return Err(ClientError::Protocol("app already closed".to_string()));
+                };
+                sender
+                    .send_rt_data_on_local_lane(
+                        veil_proto::priority::INTERACTIVE,
+                        dst_node,
+                        dst_app,
+                        dst_endpoint_id,
+                        seq,
+                        timestamp_us,
+                        1,
+                        u32::from_be_bytes(*b"XVSG"),
+                        &payload,
+                    )
+                    .await
+            }));
     match send_res {
         Ok(()) => VEIL_OK,
         Err(e) => {
@@ -2266,15 +2314,19 @@ pub unsafe extern "C" fn veil_send_relay_realtime(
     } else {
         unsafe { std::slice::from_raw_parts(data, len) }.to_vec()
     };
-    let send_res: Result<(), ClientError> = app_ref.bundle.runtime.block_on(async {
-        let inner_guard = app_ref.sender.lock().await;
-        let Some(sender) = inner_guard.as_ref() else {
-            return Err(ClientError::Protocol("app already closed".to_string()));
-        };
-        sender
-            .send_relay_control_owned(dst_node, dst_app, dst_endpoint_id, payload)
-            .await
-    });
+    let send_res: Result<(), ClientError> =
+        app_ref
+            .bundle
+            .runtime
+            .block_on(app_operation_until_retired(&app_ref.retired, async {
+                let inner_guard = app_ref.sender.lock().await;
+                let Some(sender) = inner_guard.as_ref() else {
+                    return Err(ClientError::Protocol("app already closed".to_string()));
+                };
+                sender
+                    .send_relay_control_owned(dst_node, dst_app, dst_endpoint_id, payload)
+                    .await
+            }));
     match send_res {
         Ok(()) => VEIL_OK,
         Err(e) => {
@@ -2361,15 +2413,19 @@ pub unsafe extern "C" fn veil_send_anonymous_authenticated(
     } else {
         unsafe { std::slice::from_raw_parts(data, len) }.to_vec()
     };
-    let send_res: Result<(), ClientError> = app_ref.bundle.runtime.block_on(async {
-        let inner_guard = app_ref.sender.lock().await;
-        let Some(sender) = inner_guard.as_ref() else {
-            return Err(ClientError::Protocol("app already closed".to_string()));
-        };
-        sender
-            .send_anonymous_authenticated(dst_node, dst_app, dst_endpoint_id, &payload)
-            .await
-    });
+    let send_res: Result<(), ClientError> =
+        app_ref
+            .bundle
+            .runtime
+            .block_on(app_operation_until_retired(&app_ref.retired, async {
+                let inner_guard = app_ref.sender.lock().await;
+                let Some(sender) = inner_guard.as_ref() else {
+                    return Err(ClientError::Protocol("app already closed".to_string()));
+                };
+                sender
+                    .send_anonymous_authenticated(dst_node, dst_app, dst_endpoint_id, &payload)
+                    .await
+            }));
     match send_res {
         Ok(()) => VEIL_OK,
         Err(e) => {
@@ -2449,21 +2505,25 @@ pub unsafe extern "C" fn veil_send_anonymous_authenticated_with_reply(
     } else {
         unsafe { std::slice::from_raw_parts(data, len) }.to_vec()
     };
-    let send_res: Result<(), ClientError> = app_ref.bundle.runtime.block_on(async {
-        let inner_guard = app_ref.sender.lock().await;
-        let Some(sender) = inner_guard.as_ref() else {
-            return Err(ClientError::Protocol("app already closed".to_string()));
-        };
-        sender
-            .send_anonymous_authenticated_with_reply(
-                dst_node,
-                dst_app,
-                dst_endpoint_id,
-                reply_endpoint_id,
-                &payload,
-            )
-            .await
-    });
+    let send_res: Result<(), ClientError> =
+        app_ref
+            .bundle
+            .runtime
+            .block_on(app_operation_until_retired(&app_ref.retired, async {
+                let inner_guard = app_ref.sender.lock().await;
+                let Some(sender) = inner_guard.as_ref() else {
+                    return Err(ClientError::Protocol("app already closed".to_string()));
+                };
+                sender
+                    .send_anonymous_authenticated_with_reply(
+                        dst_node,
+                        dst_app,
+                        dst_endpoint_id,
+                        reply_endpoint_id,
+                        &payload,
+                    )
+                    .await
+            }));
     match send_res {
         Ok(()) => VEIL_OK,
         Err(e) => {
@@ -2557,22 +2617,26 @@ pub unsafe extern "C" fn veil_send_anonymous_authenticated_direct_with_reply(
     } else {
         unsafe { std::slice::from_raw_parts(data, len) }.to_vec()
     };
-    let send_res: Result<(), ClientError> = app_ref.bundle.runtime.block_on(async {
-        let inner_guard = app_ref.sender.lock().await;
-        let Some(sender) = inner_guard.as_ref() else {
-            return Err(ClientError::Protocol("app already closed".to_string()));
-        };
-        sender
-            .send_anonymous_authenticated_direct_with_reply(
-                dst_node,
-                dst_x25519,
-                dst_app,
-                dst_endpoint_id,
-                reply_endpoint_id,
-                &payload,
-            )
-            .await
-    });
+    let send_res: Result<(), ClientError> =
+        app_ref
+            .bundle
+            .runtime
+            .block_on(app_operation_until_retired(&app_ref.retired, async {
+                let inner_guard = app_ref.sender.lock().await;
+                let Some(sender) = inner_guard.as_ref() else {
+                    return Err(ClientError::Protocol("app already closed".to_string()));
+                };
+                sender
+                    .send_anonymous_authenticated_direct_with_reply(
+                        dst_node,
+                        dst_x25519,
+                        dst_app,
+                        dst_endpoint_id,
+                        reply_endpoint_id,
+                        &payload,
+                    )
+                    .await
+            }));
     match send_res {
         Ok(()) => VEIL_OK,
         Err(e) => {
@@ -2648,13 +2712,17 @@ pub unsafe extern "C" fn veil_send_reply(
     } else {
         unsafe { std::slice::from_raw_parts(data, len) }.to_vec()
     };
-    let send_res: Result<(), ClientError> = app_ref.bundle.runtime.block_on(async {
-        let inner_guard = app_ref.sender.lock().await;
-        let Some(sender) = inner_guard.as_ref() else {
-            return Err(ClientError::Protocol("app already closed".to_string()));
-        };
-        sender.reply(reply_id, &payload).await
-    });
+    let send_res: Result<(), ClientError> =
+        app_ref
+            .bundle
+            .runtime
+            .block_on(app_operation_until_retired(&app_ref.retired, async {
+                let inner_guard = app_ref.sender.lock().await;
+                let Some(sender) = inner_guard.as_ref() else {
+                    return Err(ClientError::Protocol("app already closed".to_string()));
+                };
+                sender.reply(reply_id, &payload).await
+            }));
     match send_res {
         Ok(()) => VEIL_OK,
         Err(e) => {
@@ -3179,15 +3247,19 @@ pub unsafe extern "C" fn veil_stream_open(
         ptr::copy_nonoverlapping(dst_app_id, dst_app.as_mut_ptr(), 32);
     }
     // stream opens go through the persistent sender too.
-    let stream_res = app_ref.bundle.runtime.block_on(async {
-        let inner_guard = app_ref.sender.lock().await;
-        let Some(sender) = inner_guard.as_ref() else {
-            return Err(ClientError::Protocol("app already closed".to_string()));
-        };
-        sender
-            .open_stream(dst_node, dst_app, dst_endpoint_id, initial_window)
-            .await
-    });
+    let stream_res =
+        app_ref
+            .bundle
+            .runtime
+            .block_on(app_operation_until_retired(&app_ref.retired, async {
+                let inner_guard = app_ref.sender.lock().await;
+                let Some(sender) = inner_guard.as_ref() else {
+                    return Err(ClientError::Protocol("app already closed".to_string()));
+                };
+                sender
+                    .open_stream(dst_node, dst_app, dst_endpoint_id, initial_window)
+                    .await
+            }));
     let sdk_stream = match stream_res {
         Ok(s) => s,
         Err(e) => {
@@ -6058,7 +6130,10 @@ pub unsafe extern "C" fn veil_set_event_handler(
         // deterministic).
         let (events, status) = {
             let client = bundle.client.lock().await;
-            (client.events().await, client.receive_status().await)
+            (
+                client.events_with_lag().await,
+                client.receive_status().await,
+            )
         };
         run_event_dispatch_loop_with_status(events, status, cb_cell).await;
     });
@@ -6155,7 +6230,7 @@ fn sdk_receive_event(status: veilclient::client::ReceiveStatus) -> veilclient::V
 }
 
 async fn run_event_dispatch_loop_with_status(
-    mut events: mpsc::Receiver<veilclient::VeilEvent>,
+    mut events: tokio::sync::broadcast::Receiver<veilclient::VeilEvent>,
     mut status: watch::Receiver<veilclient::client::ReceiveStatus>,
     cb_cell: Arc<StdMutex<Option<EventCbSlot>>>,
 ) {
@@ -6168,8 +6243,14 @@ async fn run_event_dispatch_loop_with_status(
         tokio::select! {
             ev = events.recv() => {
                 match ev {
-                    Some(event) => dispatch_event_callback(event, &cb_cell),
-                    None => {
+                    Ok(event) => dispatch_event_callback(event, &cb_cell),
+                    Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {
+                        dispatch_event_callback(veilclient::VeilEvent {
+                            kind: veil_proto::event_kind::EVENTS_LAGGED,
+                            payload: Vec::new(),
+                        }, &cb_cell);
+                    }
+                    Err(tokio::sync::broadcast::error::RecvError::Closed) => {
                         // The dispatcher drops its event sender only after
                         // recording termination. Drain earlier events first,
                         // then hand off the exact final snapshot out-of-band.

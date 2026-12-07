@@ -291,7 +291,25 @@ impl AsyncRead for VeilStream {
                         self.read_buf.extend_from_slice(&data[n..]);
                     }
                 }
-                Poll::Ready(Some(StreamEvent::Close)) | Poll::Ready(None) => {
+                Poll::Ready(Some(StreamEvent::Close)) => {
+                    self.read_closed = true;
+                    break;
+                }
+                Poll::Ready(None) => {
+                    if self.writer.receive_ended() {
+                        // Return already-read bytes first, then report the
+                        // interrupted connection rather than a graceful EOF.
+                        let n = buf.filled().len() - before;
+                        self.credit_window(n);
+                        return Poll::Ready(if n > 0 {
+                            Ok(())
+                        } else {
+                            Err(io::Error::new(
+                                io::ErrorKind::NotConnected,
+                                "local IPC connection closed",
+                            ))
+                        });
+                    }
                     self.read_closed = true;
                     break;
                 }
