@@ -27,6 +27,7 @@ use tokio::sync::mpsc;
 use crate::frame_io::write_encoded_frame;
 use veil_abuse::rate_limiter::{RateLimiter, TokenBucket};
 use veil_app::registry::{AppEndpointRegistry, LocalDeliveryOutcome};
+use veil_proto::ipc::KeySendFailureKind;
 use veil_proto::{
     AppIpcRtSendPayload, AppIpcSendPayload, AppRtDataPayload, AppSendPayload, FrameFamily,
     FrameHeader, LocalAppMsg, codec, ipc_send_err,
@@ -2284,7 +2285,7 @@ async fn handle_ipc_send_inner(
         return app_send_error(sink, ipc_send_err::NO_ROUTE).await;
     }
     if delegated_device && sealed.is_none() {
-        return app_send_error(sink, ipc_send_err::NO_E2E_KEY).await;
+        return app_send_key_error(sink, ctx, KeySendFailureKind::DelegatedDevice).await;
     }
     // Ratchet associated data names the stable identity, not this transport
     // device. Carry the exact identity snapshot used by the seal: a cold peer
@@ -2752,15 +2753,12 @@ async fn handle_ipc_send_inner(
                                     payload
                                 }
                                 Err(_) => {
-                                    let mut hdr = FrameHeader::new(
-                                        FrameFamily::LocalApp as u8,
-                                        LocalAppMsg::AppSendFailed as u16,
-                                    );
-                                    hdr.body_len = 2;
-                                    let mut frame = veil_proto::codec::encode_header(&hdr).to_vec();
-                                    frame
-                                        .extend_from_slice(&ipc_send_err::NO_E2E_KEY.to_be_bytes());
-                                    return sink.write_all(&frame).await;
+                                    return app_send_key_error(
+                                        sink,
+                                        ctx,
+                                        KeySendFailureKind::EncryptionFailed,
+                                    )
+                                    .await;
                                 }
                             }
                         } else {
@@ -2784,28 +2782,23 @@ async fn handle_ipc_send_inner(
                                 }
                                 Err(_) => {
                                     // Encryption error — abort rather than send plaintext.
-                                    let mut hdr = FrameHeader::new(
-                                        FrameFamily::LocalApp as u8,
-                                        LocalAppMsg::AppSendFailed as u16,
-                                    );
-                                    hdr.body_len = 2;
-                                    let mut frame = veil_proto::codec::encode_header(&hdr).to_vec();
-                                    frame
-                                        .extend_from_slice(&ipc_send_err::NO_E2E_KEY.to_be_bytes());
-                                    return sink.write_all(&frame).await;
+                                    return app_send_key_error(
+                                        sink,
+                                        ctx,
+                                        KeySendFailureKind::EncryptionFailed,
+                                    )
+                                    .await;
                                 }
                             }
                         }
                     } else {
                         // No E2E key available — cannot send encrypted, abort.
-                        let mut hdr = FrameHeader::new(
-                            FrameFamily::LocalApp as u8,
-                            LocalAppMsg::AppSendFailed as u16,
-                        );
-                        hdr.body_len = 2;
-                        let mut frame = veil_proto::codec::encode_header(&hdr).to_vec();
-                        frame.extend_from_slice(&ipc_send_err::NO_E2E_KEY.to_be_bytes());
-                        return sink.write_all(&frame).await;
+                        let reason = if relay_control_compat {
+                            KeySendFailureKind::CachedControl
+                        } else {
+                            KeySendFailureKind::KeyUnavailable
+                        };
+                        return app_send_key_error(sink, ctx, reason).await;
                     }
                 } else {
                     // No E2E infrastructure — send plaintext. send.data is
@@ -3283,6 +3276,31 @@ async fn handle_ipc_send_inner(
 /// syscall count per send and frees enough budget to push pps higher.
 async fn app_send_error(sink: &mut SendReply<'_>, code: u16) -> std::io::Result<()> {
     let frame = crate::frame_io::encode_send_error(0, code);
+    sink.write_all(&frame).await
+}
+
+/// Preserve the original send refusal and append a local, identifier-free
+/// diagnostic. Resolver counts are cumulative, not attributed to this send.
+async fn app_send_key_error(
+    sink: &mut SendReply<'_>,
+    ctx: &IpcSendContext,
+    kind: KeySendFailureKind,
+) -> std::io::Result<()> {
+    app_send_error(sink, ipc_send_err::NO_E2E_KEY).await?;
+    let counters = ctx
+        .mlkem_ek_resolver
+        .as_deref()
+        .and_then(|resolver| resolver.key_lookup_failure_counts())
+        .map(|counts| counts.values());
+    let event = veil_proto::EventPayload {
+        kind: veil_proto::event_kind::KEY_LOOKUP_FAILURE,
+        payload: veil_proto::ipc::key_lookup_failure_payload(kind, counters),
+    };
+    let body = event.encode();
+    let mut header = FrameHeader::new(FrameFamily::LocalApp as u8, LocalAppMsg::Event as u16);
+    header.body_len = body.len() as u32;
+    let mut frame = codec::encode_header(&header).to_vec();
+    frame.extend_from_slice(&body);
     sink.write_all(&frame).await
 }
 
@@ -6959,6 +6977,40 @@ mod ratchet_send_tests {
         Box::leak(Box::new(b));
         let (_r, w) = a.into_split();
         veil_local_transport::LocalWriteHalf::Unix(w)
+    }
+
+    #[tokio::test]
+    async fn key_refusal_preserves_original_error_and_emits_separate_diagnostic() {
+        let ctx = fixture(vec![RELAY]).ctx(true);
+        let (tx, mut rx) = mpsc::channel(2);
+        app_send_key_error(
+            &mut SendReply::Offloop(tx),
+            &ctx,
+            KeySendFailureKind::DelegatedDevice,
+        )
+        .await
+        .unwrap();
+        let Some(crate::server::LoopReply::Frame(error)) = rx.recv().await else {
+            panic!("missing refusal");
+        };
+        assert_eq!(
+            error,
+            crate::frame_io::encode_send_error(0, ipc_send_err::NO_E2E_KEY)
+        );
+        let Some(crate::server::LoopReply::Frame(frame)) = rx.recv().await else {
+            panic!("missing diagnostic");
+        };
+        let (header, body) = frame.split_at(veil_proto::HEADER_SIZE);
+        let header = codec::decode_header(header).unwrap();
+        assert_eq!(header.msg_type, LocalAppMsg::Event as u16);
+        assert_eq!(header.body_len as usize, body.len());
+        let event = veil_proto::EventPayload::decode(body).unwrap();
+        assert_eq!(event.kind, veil_proto::event_kind::KEY_LOOKUP_FAILURE);
+        assert_eq!(
+            event.payload,
+            veil_proto::ipc::key_lookup_failure_payload(KeySendFailureKind::DelegatedDevice, None)
+        );
+        assert!(rx.recv().await.is_none());
     }
 
     #[tokio::test]

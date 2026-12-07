@@ -120,6 +120,9 @@ enum VeilEventKind {
   peerAuthorizationChanged(6),
   /// Empty local-IPC hint that an active session gained a TX registration.
   sessionAdmitted(7),
+
+  /// Identifier-free local diagnostics after a key-related send refusal.
+  keyLookupFailure(12),
   unknown(-1);
 
   const VeilEventKind(this.wireByte);
@@ -165,6 +168,23 @@ class VeilEvent {
   int? get sendFailureCode {
     if (kind != VeilEventKind.sendFailed || payload.length != 2) return null;
     return (payload[0] << 8) | payload[1];
+  }
+
+  /// The reason for a key-related refusal and optional cumulative resolver
+  /// counters. These are not a per-message delivery receipt.
+  ({int reason, List<int>? counters})? get keyLookupFailure {
+    if (kind != VeilEventKind.keyLookupFailure || payload.length != 27) {
+      return null;
+    }
+    final reason = payload[1];
+    final present = payload[2];
+    if (payload[0] != 1 || reason < 1 || reason > 4 || present > 1) {
+      return null;
+    }
+    final data = ByteData.sublistView(payload);
+    final counts = List<int>.generate(6, (i) => data.getUint32(3 + 4 * i));
+    if (present == 0 && counts.any((n) => n != 0)) return null;
+    return (reason: reason, counters: present == 1 ? counts : null);
   }
 
   /// Convenience: decode `MOBILE_TIER_CHANGED` payload as a tier byte.

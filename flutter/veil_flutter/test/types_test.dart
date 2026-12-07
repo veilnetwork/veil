@@ -42,6 +42,31 @@ void main() {
           isNull);
     });
 
+    test('key diagnostics accept only the fixed identifier-free layout', () {
+      VeilEvent event(List<int> payload) => VeilEvent(
+            kind: VeilEventKind.fromWire(12),
+            rawKind: 12,
+            payload: Uint8List.fromList(payload),
+          );
+      final bytes = [1, 3, 1, ...List<int>.filled(24, 0)];
+      bytes[6] = 7;
+      bytes.setRange(23, 27, [255, 255, 255, 255]);
+      expect(event(bytes).keyLookupFailure?.reason, 3);
+      expect(
+          event(bytes).keyLookupFailure?.counters, [7, 0, 0, 0, 0, 0xffffffff]);
+      expect(event([1, 1, 0, ...List.filled(24, 0)]).keyLookupFailure?.counters,
+          isNull);
+      for (final invalid in [
+        [...bytes, 0],
+        [2, ...bytes.skip(1)],
+        [1, 5, ...bytes.skip(2)],
+        [1, 3, 2, ...bytes.skip(3)],
+        [1, 3, 0, ...bytes.skip(3)],
+      ]) {
+        expect(event(invalid).keyLookupFailure, isNull);
+      }
+    });
+
     test('sessionCount decodes BE u16', () {
       final ev = VeilEvent(
         kind: VeilEventKind.sessionsChanged,

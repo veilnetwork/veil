@@ -415,7 +415,37 @@ pub type DeviceCertsFuture<'a> = std::pin::Pin<
     Box<dyn std::future::Future<Output = Vec<([u8; 32], VerifiedPeerCert)>> + Send + 'a>,
 >;
 
+/// Aggregate local resolver failure counters. No destination identifiers,
+/// timestamps, key material or per-peer state crosses this interface.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct KeyLookupFailureCounts {
+    pub document: u32,
+    pub registry: u32,
+    pub certificate: u32,
+    pub expired: u32,
+    pub authorization: u32,
+    pub negative_cache: u32,
+}
+
+impl KeyLookupFailureCounts {
+    pub fn values(self) -> [u32; 6] {
+        [
+            self.document,
+            self.registry,
+            self.certificate,
+            self.expired,
+            self.authorization,
+            self.negative_cache,
+        ]
+    }
+}
+
 pub trait MlKemEkResolver: Send + Sync {
+    /// Optional lifetime counters of this resolver, not the outcome of the
+    /// current send. Concurrent lookups may contribute to the snapshot.
+    fn key_lookup_failure_counts(&self) -> Option<KeyLookupFailureCounts> {
+        None
+    }
     /// A unique delegated identity hint from previously verified local documents.
     /// This alone grants no membership or encryption key: the caller must
     /// resolve current certificates and match the exact physical device.

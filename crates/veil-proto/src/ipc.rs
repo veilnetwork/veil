@@ -6452,6 +6452,53 @@ pub mod event_kind {
     /// Sent only to local clients that negotiated membership verification.
     /// Payload: `[u8; 32] peer_node_id`.
     pub const PNET_MEMBER_REVOKED: u8 = 11;
+    /// Local IPC-only diagnostic following a NO_E2E_KEY refusal. The original
+    /// refusal remains unchanged. Payload: version=1, reason, counters-present
+    /// flag, and six big-endian u32 resolver-lifetime failure counters:
+    /// document, registry, certificate, expired, authorization, negative cache.
+    /// Counters are aggregate, not a receipt or a per-message attribution.
+    pub const KEY_LOOKUP_FAILURE: u8 = 12;
+}
+
+/// Which local send branch refused encryption, without identifying a peer.
+#[repr(u8)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum KeySendFailureKind {
+    CachedControl = 1,
+    DelegatedDevice = 2,
+    KeyUnavailable = 3,
+    EncryptionFailed = 4,
+}
+
+pub fn key_lookup_failure_payload(kind: KeySendFailureKind, counters: Option<[u32; 6]>) -> Vec<u8> {
+    let mut payload = Vec::with_capacity(27);
+    payload.extend_from_slice(&[1, kind as u8, u8::from(counters.is_some())]);
+    for counter in counters.unwrap_or_default() {
+        payload.extend_from_slice(&counter.to_be_bytes());
+    }
+    payload
+}
+
+#[cfg(test)]
+#[test]
+fn key_lookup_failure_payload_is_fixed_and_versioned() {
+    for (kind, reason) in [
+        (KeySendFailureKind::CachedControl, 1),
+        (KeySendFailureKind::DelegatedDevice, 2),
+        (KeySendFailureKind::KeyUnavailable, 3),
+        (KeySendFailureKind::EncryptionFailed, 4),
+    ] {
+        let absent = key_lookup_failure_payload(kind, None);
+        assert_eq!(&absent[..3], &[1, reason, 0]);
+        assert_eq!(&absent[3..], &[0; 24]);
+        let counts = [0, 1, 256, u32::MAX, 4, 8];
+        let present = key_lookup_failure_payload(kind, Some(counts));
+        assert_eq!(&present[..3], &[1, reason, 1]);
+        assert_eq!(present.len(), 27);
+        for (chunk, expected) in present[3..].chunks_exact(4).zip(counts) {
+            assert_eq!(chunk, expected.to_be_bytes());
+        }
+    }
 }
 
 /// Payload [`crate::family::LocalAppMsg::Event`].

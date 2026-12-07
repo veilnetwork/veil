@@ -36,7 +36,7 @@
 //! `NodeLogger` (debug level) — operators turn it on via
 //! `[global] log_level = "debug"`.
 
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
 use std::time::Duration;
 
@@ -55,7 +55,9 @@ use veil_proto::mlkem_cert::MlKemKeyCert;
 use veil_proto::relay_key::RelayKeyRecord;
 use veil_proto::routing::{RecursiveQueryPayload, recursive_query_type};
 use veil_session::SessionTxRegistry;
-use veil_types::{MlKemEkResolver, NodeIdBytes, PeerLruCache, RelayKeyResolver};
+use veil_types::{
+    KeyLookupFailureCounts, MlKemEkResolver, NodeIdBytes, PeerLruCache, RelayKeyResolver,
+};
 use veil_util::{lock, rlock, wlock};
 
 use crate::mlkem_cert_store::{CertRecall, MlKemCertStore};
@@ -279,6 +281,8 @@ pub struct DhtMlKemEkResolver {
     instance_miss_ttl: Duration,
     /// Walks past both caches, for the tests that hold the gate to its word.
     instance_walks: Arc<std::sync::atomic::AtomicUsize>,
+    /// Per-resolver, fixed-size diagnostics. No destination-derived state.
+    key_lookup_failures: [AtomicU32; 6],
     /// Added to every instance walk. Zero outside tests; a test sets it so
     /// that concurrent callers really do overlap a walk, which an empty DHT —
     /// answering at once — would otherwise never let them do.
@@ -299,6 +303,16 @@ struct CheckedRegistry {
 /// device was named (`None` = the node's current certificate, whichever device).
 type InstanceKey = ([u8; 32], Option<[u8; 16]>);
 type InstanceWalkGates = std::collections::HashMap<InstanceKey, Arc<tokio::sync::Mutex<()>>>;
+
+#[repr(usize)]
+enum KeyLookupFailure {
+    Document,
+    Registry,
+    Certificate,
+    Expired,
+    Authorization,
+    NegativeCache,
+}
 
 const MAX_RECORD_WALKS: usize = 64;
 type RecordWalks = std::collections::HashMap<[u8; 32], Arc<RecordWalk>>;
@@ -464,6 +478,14 @@ fn miss_window(base: Duration, streak: u32) -> Duration {
 }
 
 impl DhtMlKemEkResolver {
+    fn count_key_lookup_failure(&self, stage: KeyLookupFailure) {
+        let _ = self.key_lookup_failures[stage as usize].fetch_update(
+            Ordering::Relaxed,
+            Ordering::Relaxed,
+            |count| Some(count.saturating_add(1)),
+        );
+    }
+
     fn trace_resolve_stage(
         &self,
         target: &[u8; 32],
@@ -673,6 +695,7 @@ impl DhtMlKemEkResolver {
             instance_walk_misses: Arc::new(RwLock::new(std::collections::HashMap::new())),
             instance_miss_ttl: INSTANCE_MISS_TTL,
             instance_walks: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+            key_lookup_failures: Default::default(),
             instance_walk_delay: Duration::ZERO,
         }
     }
@@ -1048,7 +1071,10 @@ impl DhtMlKemEkResolver {
         // ── Step 1: IdentityDocument ────────────────────────────────
         // ML-KEM resolves can target any third party (not necessarily a
         // connected peer), so keep the XOR-closest recursive walk.
-        let doc = self.fetch_verified_document(target_node_id, None).await?;
+        let Some(doc) = self.fetch_verified_document(target_node_id, None).await else {
+            self.count_key_lookup_failure(KeyLookupFailure::Document);
+            return None;
+        };
         let now_unix = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .ok()?
@@ -1075,6 +1101,7 @@ impl DhtMlKemEkResolver {
             Some(r) => r,
             None => {
                 self.log_dbg("mlkem_resolver.registry.dht_miss", &target_node_id, "");
+                self.count_key_lookup_failure(KeyLookupFailure::Registry);
                 return None;
             }
         };
@@ -1086,7 +1113,10 @@ impl DhtMlKemEkResolver {
         // peers this walk was built for, and it is why a caller that knows
         // which device it is talking to must use
         // [`Self::fetch_verified_cert_for_instance`] instead of this.
-        let instance = reg.instances.iter().max_by_key(|i| i.last_seen_unix_ms)?;
+        let Some(instance) = reg.instances.iter().max_by_key(|i| i.last_seen_unix_ms) else {
+            self.count_key_lookup_failure(KeyLookupFailure::Registry);
+            return None;
+        };
 
         // ── Step 3: MlKemKeyCert ────────────────────────────────────
         // Freshest-of-candidates by the cert's OWN supersede order:
@@ -1137,7 +1167,14 @@ impl DhtMlKemEkResolver {
             Some(verified) => verified,
             None => match self.recall_cert(target_node_id, instance.instance_id, &doc, now_unix) {
                 CertRecall::Verified(cert) => *cert,
-                CertRecall::Expired { .. } | CertRecall::Absent => return None,
+                CertRecall::Expired { .. } => {
+                    self.count_key_lookup_failure(KeyLookupFailure::Expired);
+                    return None;
+                }
+                CertRecall::Absent => {
+                    self.count_key_lookup_failure(KeyLookupFailure::Certificate);
+                    return None;
+                }
             },
         };
 
@@ -1150,6 +1187,7 @@ impl DhtMlKemEkResolver {
             .document_floor
             .allows_cert(&target_node_id, &verified, unix_now())
         {
+            self.count_key_lookup_failure(KeyLookupFailure::Authorization);
             return None;
         }
 
@@ -1227,6 +1265,7 @@ impl DhtMlKemEkResolver {
         F: std::future::Future<Output = Option<VerifiedMlkemCert>>,
     {
         if self.recently_missed(&key) {
+            self.count_key_lookup_failure(KeyLookupFailure::NegativeCache);
             return None;
         }
         let gate = InstanceWalkGate::new(&self.instance_walk_gates, key);
@@ -1234,6 +1273,7 @@ impl DhtMlKemEkResolver {
         let out = if let Some(cert) = cached() {
             Some(cert)
         } else if self.recently_missed(&key) {
+            self.count_key_lookup_failure(KeyLookupFailure::NegativeCache);
             None
         } else {
             let walk_started = std::time::Instant::now();
@@ -1367,7 +1407,7 @@ impl DhtMlKemEkResolver {
         // barrier below. A failed document cancels the other walk and its
         // pending-query guard. Keep querying all replicas, not first-wins.
         let cert_key = MlKemKeyCert::dht_key(&target_node_id, &instance_id);
-        let (doc, candidates) = tokio::try_join!(
+        let Ok((doc, candidates)) = tokio::try_join!(
             async {
                 self.fetch_verified_document(target_node_id, None)
                     .await
@@ -1381,8 +1421,10 @@ impl DhtMlKemEkResolver {
                     .await,
                 )
             },
-        )
-        .ok()?;
+        ) else {
+            self.count_key_lookup_failure(KeyLookupFailure::Document);
+            return None;
+        };
         let now_unix = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .ok()?
@@ -1465,7 +1507,14 @@ impl DhtMlKemEkResolver {
             Some(verified) => verified,
             None => match self.recall_cert(target_node_id, instance_id, &doc, now_unix) {
                 CertRecall::Verified(cert) => *cert,
-                CertRecall::Expired { .. } | CertRecall::Absent => return None,
+                CertRecall::Expired { .. } => {
+                    self.count_key_lookup_failure(KeyLookupFailure::Expired);
+                    return None;
+                }
+                CertRecall::Absent => {
+                    self.count_key_lookup_failure(KeyLookupFailure::Certificate);
+                    return None;
+                }
             },
         };
         if verified.instance_id != instance_id {
@@ -1474,6 +1523,7 @@ impl DhtMlKemEkResolver {
                 &target_node_id,
                 "cert slot returned a different device's certificate",
             );
+            self.count_key_lookup_failure(KeyLookupFailure::Certificate);
             return None;
         }
 
@@ -1486,6 +1536,7 @@ impl DhtMlKemEkResolver {
             .document_floor
             .allows_cert(&target_node_id, &verified, unix_now())
         {
+            self.count_key_lookup_failure(KeyLookupFailure::Authorization);
             return None;
         }
 
@@ -1593,6 +1644,7 @@ impl DhtMlKemEkResolver {
             }
         };
         let Ok((doc, (registry_started, mut registries, registry_wave))) = resolved else {
+            self.count_key_lookup_failure(KeyLookupFailure::Document);
             return ResolvedCerts::stopped_at(ResolveStage::DocumentUnresolved);
         };
         let Ok(now) = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH) else {
@@ -1625,6 +1677,7 @@ impl DhtMlKemEkResolver {
                 0,
             );
             self.log_dbg("mlkem_resolver.registry.dht_miss", &target_node_id, "");
+            self.count_key_lookup_failure(KeyLookupFailure::Registry);
             return ResolvedCerts::stopped_at(ResolveStage::RegistryUnresolved);
         };
         drop(registry_wave);
@@ -1640,6 +1693,14 @@ impl DhtMlKemEkResolver {
         let resolved = self
             .certs_for_instances(target_node_id, &doc, &reg.instances, now_unix)
             .await;
+        if resolved.certs.is_empty() {
+            if resolved.expired_devices > 0 {
+                self.count_key_lookup_failure(KeyLookupFailure::Expired);
+            }
+            if resolved.unknown_devices > 0 || resolved.expired_devices == 0 {
+                self.count_key_lookup_failure(KeyLookupFailure::Certificate);
+            }
+        }
         self.trace_resolve_stage(
             &target_node_id,
             "family_certificates",
@@ -2662,6 +2723,20 @@ fn to_peer_cert(cert: VerifiedMlkemCert) -> veil_types::VerifiedPeerCert {
 }
 
 impl MlKemEkResolver for DhtMlKemEkResolver {
+    fn key_lookup_failure_counts(&self) -> Option<KeyLookupFailureCounts> {
+        let get = |stage: KeyLookupFailure| {
+            self.key_lookup_failures[stage as usize].load(Ordering::Relaxed)
+        };
+        Some(KeyLookupFailureCounts {
+            document: get(KeyLookupFailure::Document),
+            registry: get(KeyLookupFailure::Registry),
+            certificate: get(KeyLookupFailure::Certificate),
+            expired: get(KeyLookupFailure::Expired),
+            authorization: get(KeyLookupFailure::Authorization),
+            negative_cache: get(KeyLookupFailure::NegativeCache),
+        })
+    }
+
     fn identity_hint_for_device(&self, device: &[u8; 32]) -> Option<[u8; 32]> {
         self.cert_store
             .document_floor
@@ -5839,6 +5914,12 @@ mod tests {
             lock!(resolver.instance_walk_gates).is_empty(),
             "a finished walk leaves no gate behind"
         );
+
+        let counts = resolver.key_lookup_failure_counts().unwrap();
+        assert_eq!(counts.document, 1);
+        assert_eq!(counts.negative_cache, 10);
+        assert_eq!(counts.registry, 0);
+        assert_eq!(counts.certificate, 0);
 
         resolver.invalidate_peer(&target);
         assert_eq!(
