@@ -21,7 +21,10 @@
 
 use std::{
     collections::HashMap,
-    sync::{Arc, Mutex},
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicU32, Ordering},
+    },
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 
@@ -207,6 +210,7 @@ pub struct AppEndpointRegistry {
     metrics: Option<std::sync::Arc<dyn AppMetrics>>,
     publisher: Option<Arc<AutoPublisher>>,
     peer_revocation_check: Option<Arc<PeerRevocationCheck>>,
+    delivery_diagnostics: Arc<[AtomicU32; veil_proto::ipc::DELIVERY_DIAGNOSTIC_COUNT]>,
 }
 
 type PeerRevocationCheck = dyn Fn(&[u8; 32]) -> bool + Send + Sync;
@@ -335,6 +339,29 @@ impl DeliveryFailureJournal {
 impl AppEndpointRegistry {
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// Fixed process-local counters; never keyed by an identity or message.
+    pub fn note_delivery_stage(
+        &self,
+        stage: veil_proto::ipc::DeliveryDiagnosticStage,
+        count: usize,
+    ) {
+        if count == 0 {
+            return;
+        }
+        let count = u32::try_from(count).unwrap_or(u32::MAX);
+        let _ = self.delivery_diagnostics[stage as usize].fetch_update(
+            Ordering::Relaxed,
+            Ordering::Relaxed,
+            |old| Some(old.saturating_add(count)),
+        );
+    }
+
+    pub fn delivery_diagnostic_snapshot(
+        &self,
+    ) -> [u32; veil_proto::ipc::DELIVERY_DIAGNOSTIC_COUNT] {
+        std::array::from_fn(|i| self.delivery_diagnostics[i].load(Ordering::Relaxed))
     }
 
     /// Attach a `NodeMetrics` instance so that silent channel drops are counted.
@@ -812,6 +839,15 @@ impl AppEndpointRegistry {
         kind: DeliveryFailureKind,
         sample: Option<DeliveryFailureSample>,
     ) {
+        use veil_proto::ipc::DeliveryDiagnosticStage as Stage;
+        self.note_delivery_stage(
+            match kind {
+                DeliveryFailureKind::Missing => Stage::EndpointMissing,
+                DeliveryFailureKind::Full => Stage::EndpointFull,
+                DeliveryFailureKind::Closed => Stage::EndpointClosed,
+            },
+            1,
+        );
         if let Some(metrics) = &self.metrics {
             match kind {
                 DeliveryFailureKind::Full => metrics.inc_app_msg_channel_full(),
@@ -1166,6 +1202,11 @@ mod tests {
         assert_eq!(guard.delivery_failures.missing.total, 2);
         assert_eq!(guard.delivery_failures.full.total, 2);
         assert_eq!(guard.delivery_failures.closed.total, 2);
+        use veil_proto::ipc::DeliveryDiagnosticStage as Stage;
+        let counts = registry.delivery_diagnostic_snapshot();
+        assert_eq!(counts[Stage::EndpointMissing as usize], 2);
+        assert_eq!(counts[Stage::EndpointFull as usize], 2);
+        assert_eq!(counts[Stage::EndpointClosed as usize], 2);
     }
 
     #[test]

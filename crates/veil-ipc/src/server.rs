@@ -2790,7 +2790,6 @@ async fn handle_ipc_client(
                     None => std::future::pending::<Result<Option<veil_proto::EventPayload>, tokio::sync::broadcast::error::RecvError>>().await,
                 }
             } => {
-                idle.as_mut().reset(bump());
                 let event = match event_recv {
                     Ok(event) => event,
                     Err(tokio::sync::broadcast::error::RecvError::Lagged(n)) => {
@@ -2810,6 +2809,11 @@ async fn handle_ipc_client(
                     }
                 };
                 if let Some(mut event) = event {
+                    // Diagnostic snapshots must not keep otherwise idle local
+                    // connections alive or change the existing idle policy.
+                    if event.kind != veil_proto::event_kind::DELIVERY_DIAGNOSTIC {
+                        idle.as_mut().reset(bump());
+                    }
                     if event.kind == veil_proto::event_kind::PNET_MEMBER_REVOKED
                         && !pnet_member_verification
                     {

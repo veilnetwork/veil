@@ -129,6 +129,7 @@ enum VeilEventKind {
   keyDiagnosticDetail(13),
   sdkReceiveStatus(14),
   ipcDeliveryStatus(15),
+  deliveryDiagnostic(17),
   unknown(-1);
 
   const VeilEventKind(this.wireByte);
@@ -247,6 +248,14 @@ class VeilEvent {
         payload.length != 17 || payload[0] != 1) return null;
     final bytes = ByteData.sublistView(payload);
     return List<int>.generate(4, (i) => bytes.getUint32(1 + 4 * i));
+  }
+
+  /// Node-wide aggregate routing/terminal delivery stages. No identifiers.
+  List<int>? get deliveryDiagnostic {
+    if (kind != VeilEventKind.deliveryDiagnostic ||
+        payload.length != 81 || payload[0] != 1) return null;
+    final bytes = ByteData.sublistView(payload);
+    return List<int>.generate(20, (i) => bytes.getUint32(1 + 4 * i));
   }
 
   /// Convenience: decode `MOBILE_TIER_CHANGED` payload as a tier byte.

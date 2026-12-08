@@ -6471,6 +6471,49 @@ pub mod event_kind {
     /// Local daemon is closing this IPC connection after its idle policy.
     /// Empty payload; not an overlay disconnect.
     pub const IPC_IDLE_END: u8 = 16;
+    /// Process-local aggregate delivery stages, v1 plus 20 u32 counters.
+    pub const DELIVERY_DIAGNOSTIC: u8 = 17;
+}
+
+/// Fixed counters for local delivery observations. A source/relay admission
+/// is a queue/hold acceptance, not proof of downstream delivery.
+#[repr(usize)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DeliveryDiagnosticStage {
+    FamilyCertificates,
+    FamilyNoHops,
+    FamilySealed,
+    FamilySourceAccepted,
+    FamilySourceRejected,
+    FamilySourceTimedOut,
+    SourceRelayAccepted,
+    SourceRelayRefused,
+    ForwardReceived,
+    ForwardExpired,
+    TerminalReceived,
+    TerminalOpenRefused,
+    TerminalAppAccepted,
+    TerminalAppRefused,
+    EndpointMissing,
+    EndpointFull,
+    EndpointClosed,
+    RelayAdmitted,
+    RelayRefused,
+    TerminalAdmissionDeferred,
+}
+pub const DELIVERY_DIAGNOSTIC_COUNT: usize =
+    DeliveryDiagnosticStage::TerminalAdmissionDeferred as usize + 1;
+
+pub fn delivery_diagnostic_event(counts: [u32; DELIVERY_DIAGNOSTIC_COUNT]) -> EventPayload {
+    let mut payload = Vec::with_capacity(1 + DELIVERY_DIAGNOSTIC_COUNT * 4);
+    payload.push(1);
+    for count in counts {
+        payload.extend_from_slice(&count.to_be_bytes());
+    }
+    EventPayload {
+        kind: event_kind::DELIVERY_DIAGNOSTIC,
+        payload,
+    }
 }
 
 /// A lookup stage, never a peer identifier.
@@ -9770,6 +9813,18 @@ mod tests {
     }
 
     // ── EventPayload ──────────────────────────
+
+    #[test]
+    fn delivery_diagnostic_event_has_fixed_numeric_layout() {
+        let counts = std::array::from_fn(|i| (i + 1) as u32);
+        let event = delivery_diagnostic_event(counts);
+        assert_eq!(event.kind, event_kind::DELIVERY_DIAGNOSTIC);
+        assert_eq!(event.payload.len(), 81);
+        assert_eq!(event.payload[0], 1);
+        for (i, field) in event.payload[1..].chunks_exact(4).enumerate() {
+            assert_eq!(u32::from_be_bytes(field.try_into().unwrap()), counts[i]);
+        }
+    }
 
     #[test]
     fn event_payload_roundtrip_typical() {

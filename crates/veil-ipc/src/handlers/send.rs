@@ -1014,6 +1014,20 @@ async fn send_family_relay_copies(
             }
         }
     }
+    use veil_proto::ipc::DeliveryDiagnosticStage as Stage;
+    for (stage, count) in [
+        (Stage::FamilyCertificates, timing.certificates),
+        (Stage::FamilyNoHops, timing.evidence.no_hops),
+        (Stage::FamilySealed, timing.evidence.sealed),
+        (Stage::FamilySourceAccepted, timing.evidence.source_accepted),
+        (Stage::FamilySourceRejected, timing.evidence.source_rejected),
+        (
+            Stage::FamilySourceTimedOut,
+            timing.evidence.source_timed_out,
+        ),
+    ] {
+        ctx.app_registry.note_delivery_stage(stage, count);
+    }
     FamilyRelayResult {
         accepted: any_sent,
         source_failed,
@@ -3152,6 +3166,14 @@ async fn handle_ipc_send_inner(
                     if let Some(trace) = trace {
                         trace.finish(relayed);
                     }
+                    ctx.app_registry.note_delivery_stage(
+                        if relayed {
+                            veil_proto::ipc::DeliveryDiagnosticStage::SourceRelayAccepted
+                        } else {
+                            veil_proto::ipc::DeliveryDiagnosticStage::SourceRelayRefused
+                        },
+                        1,
+                    );
                     if relayed {
                         timing.relay_status.set("accepted");
                     } else if timing.relay_status.get() != "accepted" {
@@ -6363,6 +6385,15 @@ mod ratchet_send_tests {
             assert_eq!(e.source_attempts, usize::from(mode == 0));
             assert_eq!(e.source_accepted, usize::from(mode == 0));
             assert_eq!(got.accepted, mode == 0);
+            use veil_proto::ipc::DeliveryDiagnosticStage as Stage;
+            let counts = ctx.app_registry.delivery_diagnostic_snapshot();
+            assert_eq!(counts[Stage::FamilyCertificates as usize], 2);
+            assert_eq!(counts[Stage::FamilyNoHops as usize], e.no_hops as u32);
+            assert_eq!(counts[Stage::FamilySealed as usize], e.sealed as u32);
+            assert_eq!(
+                counts[Stage::FamilySourceAccepted as usize],
+                e.source_accepted as u32
+            );
             let exported = format!("{e:?}");
             assert!(!exported.contains("private test body"));
             assert!(!exported.contains(&veil_util::bytes_to_hex(&two)));

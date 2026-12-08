@@ -1285,15 +1285,23 @@ impl FrameDispatcher {
                 Ok(pass) => pass,
                 Err(result) => return result,
             };
-        if !self.admit_relay_forward(
+        let admitted = self.admit_relay_forward(
             &payload,
             peer_id,
             traffic_class,
             carrier.as_ref(),
             relay_hops_out,
             !lossy_retry,
-        ) && may_retry
-        {
+        );
+        self.app_registry.note_delivery_stage(
+            if admitted {
+                veil_proto::ipc::DeliveryDiagnosticStage::RelayAdmitted
+            } else {
+                veil_proto::ipc::DeliveryDiagnosticStage::RelayRefused
+            },
+            1,
+        );
+        if !admitted && may_retry {
             let envelope_hash = blake3::hash(&payload.envelope.encode());
             lock!(self.lossy_forward_retries).0.insert(
                 payload.envelope.content_id,
@@ -1692,11 +1700,16 @@ impl FrameDispatcher {
         peer_id: NodeId,
         carrier: Option<veil_anonymity::circuit_carrier::Carrier>,
     ) -> DispatchResult {
+        use veil_proto::ipc::DeliveryDiagnosticStage as Stage;
+        self.app_registry
+            .note_delivery_stage(Stage::ForwardReceived, 1);
         // cheap TTL pre-check before full decode — drops stale
         // envelopes without the 1 MiB envelope-payload clone that `decode`
         // would perform.
         veil_session::frame_diag::note_chunk_body("receive", Some(&self.local_node_id), body);
         if self.forward_ttl_already_expired(body) {
+            self.app_registry
+                .note_delivery_stage(Stage::ForwardExpired, 1);
             return DispatchResult::NoResponse;
         }
 
@@ -1798,6 +1811,10 @@ impl FrameDispatcher {
             return TerminalAdmission::Complete;
         }
 
+        use veil_proto::ipc::DeliveryDiagnosticStage as Stage;
+        self.app_registry
+            .note_delivery_stage(Stage::TerminalReceived, 1);
+
         // Terminal replay guard: the same envelope can arrive here twice (a
         // captured-frame replay, or a multi-path delivery race). The relay
         // path already dedups on `content_id` (see `check_relay_preconditions`);
@@ -1823,6 +1840,8 @@ impl FrameDispatcher {
                 .app_registry
                 .reserve_delivery(envelope.app_id, envelope.endpoint_id)
             else {
+                self.app_registry
+                    .note_delivery_stage(Stage::TerminalAdmissionDeferred, 1);
                 return TerminalAdmission::RetryWhenReady;
             };
             Some(slot)
@@ -1911,6 +1930,8 @@ impl FrameDispatcher {
             &mut deliver_endpoint_id,
             peer_id,
         ) else {
+            self.app_registry
+                .note_delivery_stage(Stage::TerminalOpenRefused, 1);
             return TerminalAdmission::Complete; // decrypt failure is counted in the opener.
         };
         let decrypted_app_sender = decrypted.app_sender;
@@ -2001,6 +2022,15 @@ impl FrameDispatcher {
                 reply_id: 0,
             },
             reservation,
+        );
+
+        self.app_registry.note_delivery_stage(
+            if delivered {
+                Stage::TerminalAppAccepted
+            } else {
+                Stage::TerminalAppRefused
+            },
+            1,
         );
 
         // send E2E delivery ACK back to the original sender, MAC'd with the
@@ -4497,6 +4527,13 @@ mod tests {
         let (src, provenance, payload) = xv01_take_delivery(&mut rx);
         assert_eq!(src, sender);
         assert_eq!(payload, vec![0x09, 0x08]);
+        use veil_proto::ipc::DeliveryDiagnosticStage as Stage;
+        let counts = disp.app_registry.delivery_diagnostic_snapshot();
+        assert_eq!(counts[Stage::ForwardReceived as usize], 1);
+        assert_eq!(counts[Stage::TerminalReceived as usize], 1);
+        assert_eq!(counts[Stage::TerminalAppAccepted as usize], 1);
+        assert_eq!(counts[Stage::TerminalOpenRefused as usize], 0);
+
         assert_eq!(
             provenance,
             SenderProvenance::SessionPeer,

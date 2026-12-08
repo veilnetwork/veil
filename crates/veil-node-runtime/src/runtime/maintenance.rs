@@ -338,12 +338,20 @@ impl NodeRuntime {
             // misses exactly the low-power suspensions it exists for.
             let mut suspension_interval =
                 tokio::time::interval(super::suspension_watch::SUSPENSION_SAMPLE_INTERVAL);
+            // Reuse an always-running local tick, including on mobile. No
+            // extra timer, network message, logging or per-frame IPC event.
+            let mut last_delivery_snapshot = None;
             let mut suspension_watch = super::suspension_watch::SuspensionWatch::new(
                 super::suspension_watch::DEFAULT_SUSPENSION_GAP_THRESHOLD,
             );
             loop {
                 tokio::select! {
                     _ = suspension_interval.tick() => {
+                        let counts = dispatcher_for_gossip.app_registry.delivery_diagnostic_snapshot();
+                        if last_delivery_snapshot != Some(counts) {
+                            last_delivery_snapshot = Some(counts);
+                            event_bus_for_suspension.publish(veil_proto::ipc::delivery_diagnostic_event(counts));
+                        }
                         if let Some(gap) = suspension_watch.sample(
                             std::time::Instant::now(),
                             std::time::SystemTime::now(),
