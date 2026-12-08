@@ -6473,6 +6473,8 @@ pub mod event_kind {
     pub const IPC_IDLE_END: u8 = 16;
     /// Process-local aggregate delivery stages, v1 plus 20 u32 counters.
     pub const DELIVERY_DIAGNOSTIC: u8 = 17;
+    /// Local aggregate ratchet-open and authenticated recovery feedback stages.
+    pub const RATCHET_DIAGNOSTIC: u8 = 18;
 }
 
 /// Fixed counters for local delivery observations. A source/relay admission
@@ -6512,6 +6514,50 @@ pub fn delivery_diagnostic_event(counts: [u32; DELIVERY_DIAGNOSTIC_COUNT]) -> Ev
     }
     EventPayload {
         kind: event_kind::DELIVERY_DIAGNOSTIC,
+        payload,
+    }
+}
+
+/// Identifier-free local ratchet recovery observations. Overlapping counters
+/// are deliberate: a refused prologue may also be an authentication refusal.
+#[repr(usize)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RatchetDiagnosticStage {
+    NoLocalInstance,
+    WrongInstance,
+    NoSession,
+    SenderKeyChanged,
+    WedgedDropped,
+    PrologueRefused,
+    MessageKeyUnavailable,
+    AuthenticationFailed,
+    SkipLimit,
+    OpenBudgetRefused,
+    OtherOpenRefused,
+    FeedbackAttempted,
+    FeedbackSignUnavailable,
+    FeedbackAdmitted,
+    FeedbackAdmissionFailed,
+    FeedbackArrived,
+    FeedbackQueueRefused,
+    FeedbackDocumentUnavailable,
+    FeedbackSignatureRefused,
+    FeedbackAuthorizationRefused,
+    FeedbackReplayRefused,
+    FeedbackApplied,
+    FeedbackForgottenChains,
+    FeedbackSuppressed,
+}
+pub const RATCHET_DIAGNOSTIC_COUNT: usize = RatchetDiagnosticStage::FeedbackSuppressed as usize + 1;
+
+pub fn ratchet_diagnostic_event(counts: [u32; RATCHET_DIAGNOSTIC_COUNT]) -> EventPayload {
+    let mut payload = Vec::with_capacity(1 + RATCHET_DIAGNOSTIC_COUNT * 4);
+    payload.push(1);
+    for count in counts {
+        payload.extend_from_slice(&count.to_be_bytes());
+    }
+    EventPayload {
+        kind: event_kind::RATCHET_DIAGNOSTIC,
         payload,
     }
 }
@@ -9813,6 +9859,18 @@ mod tests {
     }
 
     // ── EventPayload ──────────────────────────
+
+    #[test]
+    fn ratchet_diagnostic_event_has_fixed_numeric_layout() {
+        let counts = std::array::from_fn(|i| (i + 1) as u32);
+        let event = ratchet_diagnostic_event(counts);
+        assert_eq!(event.kind, event_kind::RATCHET_DIAGNOSTIC);
+        assert_eq!(event.payload.len(), 97);
+        assert_eq!(event.payload[0], 1);
+        for (i, field) in event.payload[1..].chunks_exact(4).enumerate() {
+            assert_eq!(u32::from_be_bytes(field.try_into().unwrap()), counts[i]);
+        }
+    }
 
     #[test]
     fn delivery_diagnostic_event_has_fixed_numeric_layout() {

@@ -419,19 +419,25 @@ impl FrameDispatcher {
     /// the sender learns from an app-layer timeout, never a synchronous error —
     /// which would leak reachability).
     pub(crate) fn enqueue_auth_deliver(&self, inbound: AuthDeliverInbound) {
+        self.try_enqueue_auth_deliver(inbound);
+    }
+
+    pub(crate) fn try_enqueue_auth_deliver(&self, inbound: AuthDeliverInbound) -> bool {
         let Some(tx) = lock!(self.auth_deliver_tx).as_ref().cloned() else {
             self.logger.info(
                 "anonymity.relay_chain.auth.unwired",
                 "authenticated delivery received but no verify task wired; dropped",
             );
-            return;
+            return false;
         };
         if let Err(e) = tx.try_send(inbound) {
             self.logger.info(
                 "anonymity.relay_chain.auth.enqueue_dropped",
                 format!("auth-deliver verify queue unavailable; dropped: {e}"),
             );
+            return false;
         }
+        true
     }
 
     /// Final-hop kind=INTRODUCE: this node is a rendezvous; look up

@@ -2811,7 +2811,8 @@ async fn handle_ipc_client(
                 if let Some(mut event) = event {
                     // Diagnostic snapshots must not keep otherwise idle local
                     // connections alive or change the existing idle policy.
-                    if event.kind != veil_proto::event_kind::DELIVERY_DIAGNOSTIC {
+                    if !matches!(event.kind, veil_proto::event_kind::DELIVERY_DIAGNOSTIC |
+                        veil_proto::event_kind::RATCHET_DIAGNOSTIC) {
                         idle.as_mut().reset(bump());
                     }
                     if event.kind == veil_proto::event_kind::PNET_MEMBER_REVOKED

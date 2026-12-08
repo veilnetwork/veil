@@ -103,6 +103,13 @@ async fn process_auth_deliver(
     // detector). False for inbound via our rendezvous registration / session.
     via_reply_circuit: bool,
 ) {
+    use veil_proto::ipc::RatchetDiagnosticStage as Stage;
+    let recovery = auth.app_id == veil_proto::RATCHET_UNOPENABLE_APP_ID;
+    let note = |stage| {
+        if recovery {
+            access.dispatcher.app_registry.note_ratchet_stage(stage, 1);
+        }
+    };
     // 1. Resolve the sender's identity document (DHT), bound to EXACTLY the
     //    claimed sender_node_id — no migration follow: a migrated-away signer
     //    must fail closed.
@@ -112,6 +119,7 @@ async fn process_auth_deliver(
     {
         Ok((_, doc)) => doc,
         Err(e) => {
+            note(Stage::FeedbackDocumentUnavailable);
             logger.info(
                 "anonymity.auth_deliver.resolve_failed",
                 format!(
@@ -150,6 +158,7 @@ async fn process_auth_deliver(
     let sender_device_id = match verified {
         Ok(dev) => dev,
         Err(e) => {
+            note(Stage::FeedbackSignatureRefused);
             logger.info(
                 "anonymity.auth_deliver.verify_failed",
                 format!(
@@ -165,6 +174,7 @@ async fn process_auth_deliver(
     // learned by another consumer. Fence the exact signer again before its
     // proof may teach the host a device route or obtain any history response.
     if !access.peer_device_proof_allowed(&auth.sender_node_id, &sender_device_id, now_unix) {
+        note(Stage::FeedbackAuthorizationRefused);
         logger.info(
             "anonymity.auth_deliver.device_not_authorized",
             "authenticated delivery signer is no longer authorized",
@@ -175,6 +185,7 @@ async fn process_auth_deliver(
     // 3. Replay check AFTER signature verify, so a forger cannot poison the
     //    cache with bogus (sender, nonce) entries to suppress a real sender.
     if let Err(e) = replay_cache.check_and_record(&auth.sender_node_id, auth.nonce, now_unix) {
+        note(Stage::FeedbackReplayRefused);
         logger.info(
             "anonymity.auth_deliver.replay",
             format!(
@@ -188,13 +199,18 @@ async fn process_auth_deliver(
 
     // A relayed "cannot open" reply, now proven to come from a device of the
     // identity it names. It is for our ratchet, not for an app.
-    if auth.app_id == veil_proto::RATCHET_UNOPENABLE_APP_ID {
-        forget_after_signed_unopenable(
+    if recovery {
+        let dropped = forget_after_signed_unopenable(
             &access.dispatcher,
             logger,
             auth.sender_node_id,
             sender_device_id,
         );
+        note(Stage::FeedbackApplied);
+        access
+            .dispatcher
+            .app_registry
+            .note_ratchet_stage(Stage::FeedbackForgottenChains, dropped);
         return;
     }
 

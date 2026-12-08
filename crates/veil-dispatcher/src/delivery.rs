@@ -1207,30 +1207,61 @@ impl FrameDispatcher {
     /// like any other envelope. Best-effort: no signer, no identity or no
     /// session to `via` means no reply, the state before this existed.
     pub(crate) fn send_relayed_unopenable(&self, peer: [u8; 32], via: NodeId) {
+        use veil_proto::ipc::RatchetDiagnosticStage as Stage;
+        self.app_registry
+            .note_ratchet_stage(Stage::FeedbackAttempted, 1);
         let signer = self
             .unopenable_signer
             .lock()
             .unwrap_or_else(|p| p.into_inner())
             .clone();
         let Some(signer) = signer else {
+            self.app_registry
+                .note_ratchet_stage(Stage::FeedbackSignUnavailable, 1);
             return;
         };
         let Some(auth) = signer(&peer) else {
+            self.app_registry
+                .note_ratchet_stage(Stage::FeedbackSignUnavailable, 1);
             return;
         };
-        let frame = relayed_unopenable_frame(self.local_node_id, peer, *via.as_bytes(), &auth);
+        let mut candidates = vec![peer];
+        candidates.extend(rlock!(self.route_cache).lookup_all(&peer));
         let sent = self.session_tx_registry.as_ref().is_some_and(|reg| {
-            rlock!(reg).send_to(
-                via.as_bytes(),
-                veil_proto::header::priority::INTERACTIVE,
-                frame,
-            )
+            let guard = rlock!(reg);
+            let send = |hop: &[u8; 32]| {
+                guard.send_to(
+                    hop,
+                    veil_proto::header::priority::INTERACTIVE,
+                    relayed_unopenable_frame(self.local_node_id, peer, *hop, &auth),
+                )
+            };
+            if send(via.as_bytes()) {
+                return true;
+            }
+            // A local refusal on the inbound session does not mean the signed
+            // reply has reached anybody. Try at most one other already-live
+            // route; no extra copy after an acceptance, no discovery work,
+            // no new signature or change to the feedback rate limit.
+            candidates
+                .iter()
+                .find(|hop| {
+                    *hop != via.as_bytes() && **hop != self.local_node_id && guard.has_session(hop)
+                })
+                .is_some_and(send)
         });
+        self.app_registry.note_ratchet_stage(
+            if sent {
+                Stage::FeedbackAdmitted
+            } else {
+                Stage::FeedbackAdmissionFailed
+            },
+            1,
+        );
         self.logger.info(
             "delivery.ratchet.unopenable_reply",
             format!(
-                "told {} it cannot reach us under a conversation we do not hold, \
-                 signed, via {} (sent: {sent})",
+                "signed recovery reply for {}; initial hop {}, admitted={sent}",
                 veil_util::bytes_to_hex(&peer[..4]),
                 veil_util::bytes_to_hex(&via.as_bytes()[..4]),
             ),
@@ -1244,7 +1275,13 @@ impl FrameDispatcher {
     fn enqueue_relayed_unopenable(&self, payload: &[u8]) {
         match veil_proto::AuthAppDeliver::decode(payload) {
             Ok(auth) if auth.app_id == veil_proto::RATCHET_UNOPENABLE_APP_ID => {
-                self.enqueue_auth_deliver(crate::AuthDeliverInbound::Full(Box::new(auth)));
+                use veil_proto::ipc::RatchetDiagnosticStage as Stage;
+                self.app_registry
+                    .note_ratchet_stage(Stage::FeedbackArrived, 1);
+                if !self.try_enqueue_auth_deliver(crate::AuthDeliverInbound::Full(Box::new(auth))) {
+                    self.app_registry
+                        .note_ratchet_stage(Stage::FeedbackQueueRefused, 1);
+                }
             }
             Ok(_) => self.logger.info(
                 "delivery.ratchet.unopenable_reply_mislabelled",
@@ -2209,7 +2246,10 @@ impl FrameDispatcher {
         // because it is the only branch whose success means something the
         // others cannot: the two below establish confidentiality and stop.
         if first_byte == Some(veil_proto::RATCHET_E2E_MARKER) {
+            use veil_proto::ipc::RatchetDiagnosticStage as Stage;
             let Some(ratchet) = &self.crypto.ratchet else {
+                self.app_registry
+                    .note_ratchet_stage(Stage::NoLocalInstance, 1);
                 // No device identity, so no peer can have keyed a conversation
                 // to us and this cannot be for us.
                 if let Some(m) = &self.metrics {
@@ -2253,6 +2293,8 @@ impl FrameDispatcher {
                     bucket.allow_at(std::time::Instant::now())
                 };
                 if !admitted {
+                    self.app_registry
+                        .note_ratchet_stage(Stage::OpenBudgetRefused, 1);
                     self.logger.debug(
                         "delivery.ratchet.unproven_budget",
                         "refused a ratchet open from an unproven sender: the \
@@ -2290,7 +2332,11 @@ impl FrameDispatcher {
                     });
                 }
                 Err(e) => {
+                    self.app_registry
+                        .note_ratchet_stage(e.diagnostic_open_stage(), 1);
                     if matches!(&e, veil_e2e::RatchetSpliceError::PrologueRefused(_)) {
+                        self.app_registry
+                            .note_ratchet_stage(Stage::PrologueRefused, 1);
                         self.warm_ratchet_sender(ratchet_peer, &envelope.payload);
                     }
                     // Not a peer protocol violation: a conversation whose state
@@ -2308,10 +2354,13 @@ impl FrameDispatcher {
                     // relayed sender used to hear nothing at all, and kept
                     // sealing into a conversation this side no longer holds
                     // (owner's decision 3a, 2026-09-23).
-                    if crate::app::ratchet_failure_warrants_reply(&e)
-                        && self.unopenable_reply_due(envelope.sender_node_id)
-                    {
-                        self.send_relayed_unopenable(envelope.sender_node_id, arrived_from);
+                    if crate::app::ratchet_failure_warrants_reply(&e) {
+                        if self.unopenable_reply_due(envelope.sender_node_id) {
+                            self.send_relayed_unopenable(envelope.sender_node_id, arrived_from);
+                        } else {
+                            self.app_registry
+                                .note_ratchet_stage(Stage::FeedbackSuppressed, 1);
+                        }
                     }
                     return None;
                 }
@@ -7021,6 +7070,44 @@ mod ratchet_terminal_tests {
             "one reply per interval per peer"
         );
         assert_eq!(asked.lock().unwrap().len(), 1);
+    }
+
+    #[test]
+    fn signed_recovery_uses_one_live_alternative_after_incoming_session_closes() {
+        use veil_proto::delivery::ForwardPayload;
+        use veil_proto::ipc::RatchetDiagnosticStage as Stage;
+        use veil_session::SessionTxRegistry;
+
+        let bob = party(BOB, 0xB1);
+        let (mut disp, _handle, _rx) = dispatcher_for(&bob);
+        let reg = Arc::new(RwLock::new(SessionTxRegistry::new()));
+        // The relay that brought the original message is gone. A separate
+        // route to the contact is already present.
+        let alternate = [0xC7; 32];
+        let mut alternate_rx = reg.write().unwrap().register(alternate);
+        let mut other_rx = reg.write().unwrap().register([0xC8; 32]);
+        disp.session_tx_registry = Some(Arc::clone(&reg));
+        wlock!(disp.route_cache).insert(ALICE, alternate, 10, 1);
+        let asked = Arc::new(std::sync::Mutex::new(Vec::new()));
+        {
+            let asked = Arc::clone(&asked);
+            *disp.unopenable_signer.lock().unwrap() = Some(Arc::new(move |peer| {
+                asked.lock().unwrap().push(*peer);
+                Some(fake_reply(*peer))
+            }));
+        }
+        disp.send_relayed_unopenable(ALICE, NodeId::from(RELAY));
+        let (_, bytes) = alternate_rx.try_recv().expect("known alternate");
+        let forwarded = ForwardPayload::decode(&bytes[veil_proto::header::HEADER_SIZE..]).unwrap();
+        assert_eq!(forwarded.next_hop_node_id, alternate);
+        assert_eq!(forwarded.envelope.recipient_node_id(), ALICE);
+        assert!(alternate_rx.try_recv().is_err());
+        assert!(other_rx.try_recv().is_err());
+        assert_eq!(*asked.lock().unwrap(), vec![ALICE]);
+        let counts = disp.app_registry.ratchet_diagnostic_snapshot();
+        assert_eq!(counts[Stage::FeedbackAttempted as usize], 1);
+        assert_eq!(counts[Stage::FeedbackAdmitted as usize], 1);
+        assert_eq!(counts[Stage::FeedbackAdmissionFailed as usize], 0);
     }
 
     #[test]

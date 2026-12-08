@@ -341,6 +341,7 @@ impl NodeRuntime {
             // Reuse an always-running local tick, including on mobile. No
             // extra timer, network message, logging or per-frame IPC event.
             let mut last_delivery_snapshot = None;
+            let mut last_ratchet_snapshot = None;
             let mut suspension_watch = super::suspension_watch::SuspensionWatch::new(
                 super::suspension_watch::DEFAULT_SUSPENSION_GAP_THRESHOLD,
             );
@@ -351,6 +352,11 @@ impl NodeRuntime {
                         if last_delivery_snapshot != Some(counts) {
                             last_delivery_snapshot = Some(counts);
                             event_bus_for_suspension.publish(veil_proto::ipc::delivery_diagnostic_event(counts));
+                        }
+                        let ratchet_counts = dispatcher_for_gossip.app_registry.ratchet_diagnostic_snapshot();
+                        if last_ratchet_snapshot != Some(ratchet_counts) {
+                            last_ratchet_snapshot = Some(ratchet_counts);
+                            event_bus_for_suspension.publish(veil_proto::ipc::ratchet_diagnostic_event(ratchet_counts));
                         }
                         if let Some(gap) = suspension_watch.sample(
                             std::time::Instant::now(),

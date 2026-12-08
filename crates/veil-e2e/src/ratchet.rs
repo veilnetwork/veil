@@ -1671,6 +1671,32 @@ fn seal_inner(
         return Err(RatchetSpliceError::HostPublicationClosed);
     }
 
+    // An unanswered initiator root still depends on the exact published
+    // keys used in its prologue. It cannot be resumed with a changed
+    // recipient key, or when its first readable message is now farther
+    // ahead than a fresh recipient can accept. The latter can happen
+    // through durable send-floor recovery even without that many sends.
+    // Never retire a root with inbound evidence or an auxiliary crossed
+    // receive root here. Established conversations continue across rotation.
+    let restart_unanswered = g.entries.get(&key).is_some_and(|entry| {
+        entry.pending_prologue.is_some()
+            && entry.peer_sent_at == 0
+            && entry.crossed_receive.is_none()
+            && (entry.peer_ik != *peer.ratchet_pk
+                || entry
+                    .session
+                    .send_position()
+                    .is_some_and(|position| position.next as usize > veil_ratchet::MAX_SKIP))
+    });
+    if restart_unanswered {
+        // Respect the current host owner before changing durable state.
+        g.host_publication.check(key, None)?;
+        g.entries.remove(&key);
+        g.commit_change(key);
+        // The normal fresh-root path below still requires its own committed
+        // publication floor before any ciphertext is released.
+    }
+
     // Settle the conversation against the certificate BEFORE sealing anything
     // into it.
     //
@@ -1874,6 +1900,25 @@ impl RatchetSpliceError {
     #[must_use]
     pub fn is_unavailable_message_key(&self) -> bool {
         matches!(self, Self::Ratchet(RatchetError::MessageKeyUnavailable))
+    }
+
+    /// A fixed diagnostic category, without the underlying error's data.
+    pub fn diagnostic_open_stage(&self) -> veil_proto::ipc::RatchetDiagnosticStage {
+        use veil_proto::ipc::RatchetDiagnosticStage as Stage;
+        match self {
+            Self::NoLocalInstance => Stage::NoLocalInstance,
+            Self::NotForThisDevice => Stage::WrongInstance,
+            Self::NoSession => Stage::NoSession,
+            Self::SenderKeyChanged => Stage::SenderKeyChanged,
+            Self::WedgedConversationDropped => Stage::WedgedDropped,
+            Self::PrologueRefused(error) | Self::Ratchet(error) => match error {
+                RatchetError::MessageKeyUnavailable => Stage::MessageKeyUnavailable,
+                RatchetError::AuthFailed => Stage::AuthenticationFailed,
+                RatchetError::TooManySkipped(_) => Stage::SkipLimit,
+                _ => Stage::OtherOpenRefused,
+            },
+            _ => Stage::OtherOpenRefused,
+        }
     }
 }
 
@@ -6707,6 +6752,67 @@ mod tests {
         let reply = seal_at(&a, &b, b"joined too", NOW + 2);
         assert_eq!(reply[2], KIND_FRAME);
         open_at(&b, &a, &reply, NOW + 2).unwrap();
+    }
+
+    #[test]
+    fn an_unanswered_root_restarts_when_the_verified_recipient_key_changes() {
+        let (a, b) = (device(0x73), device(0x74));
+        let first = seal_at(&a, &b, b"waiting for a reply", NOW);
+        let key = a.store.keys()[0];
+        let old_chain = a.store.send_position(&key).unwrap().chain;
+        let (ek, _) = crate::keypair_from_dk_seed(&[0x75; DK_SEED_BYTES]).unwrap();
+        b.ring
+            .rotate(
+                NOW + 1,
+                1,
+                [0x75; DK_SEED_BYTES],
+                ek,
+                MLKEM_SEED_MIN_OVERLAP_SECS,
+            )
+            .unwrap();
+        let next = seal_at(&a, &b, b"retry with current verified key", NOW + 2);
+        assert_eq!(next[2], KIND_PROLOGUE);
+        assert_ne!(a.store.send_position(&key).unwrap().chain, old_chain);
+        assert_ne!(
+            &first[HEADER_LEN..HEADER_LEN + PQXDH_PROLOGUE_LEN],
+            &next[HEADER_LEN..HEADER_LEN + PQXDH_PROLOGUE_LEN]
+        );
+        assert_eq!(
+            open_at(&b, &a, &next, NOW + 2).unwrap().plaintext,
+            b"retry with current verified key"
+        );
+    }
+
+    #[test]
+    fn an_unanswered_root_beyond_the_fresh_window_restarts_with_a_durable_floor() {
+        let (a, b) = (device(0x77), device(0x78));
+        seal_at(&a, &b, b"unanswered", NOW);
+        let key = a.store.keys()[0];
+        let mut position = a.store.send_position(&key).unwrap();
+        position.next = veil_ratchet::MAX_SKIP as u32 + 1;
+        a.store.skip_send_to(&key, position).unwrap();
+        let epoch = a.store.begin_host_publication();
+        let (ek, pk) = (b.ek(), b.ratchet_pk());
+        assert!(matches!(
+            seal(&a.store, &a.me(), keys(&b, &ek, &pk), b"retry", NOW + 1),
+            Err(RatchetSpliceError::HostReservationRequired)
+        ));
+        let fresh = a.store.send_position(&key).unwrap();
+        assert_ne!(fresh.chain, position.chain);
+        assert!(fresh.next < position.next);
+        assert_eq!(a.store.host_publication_state().required, 1);
+        a.store
+            .allow_host_publication(
+                epoch,
+                &key,
+                &[veil_ratchet::SendPosition {
+                    chain: fresh.chain,
+                    next: fresh.next + 32,
+                }],
+            )
+            .unwrap();
+        let next = seal_at(&a, &b, b"retry", NOW + 2);
+        assert_eq!(open_at(&b, &a, &next, NOW + 2).unwrap().plaintext, b"retry");
     }
 
     #[test]

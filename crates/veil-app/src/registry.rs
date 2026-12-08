@@ -211,6 +211,7 @@ pub struct AppEndpointRegistry {
     publisher: Option<Arc<AutoPublisher>>,
     peer_revocation_check: Option<Arc<PeerRevocationCheck>>,
     delivery_diagnostics: Arc<[AtomicU32; veil_proto::ipc::DELIVERY_DIAGNOSTIC_COUNT]>,
+    ratchet_diagnostics: Arc<[AtomicU32; veil_proto::ipc::RATCHET_DIAGNOSTIC_COUNT]>,
 }
 
 type PeerRevocationCheck = dyn Fn(&[u8; 32]) -> bool + Send + Sync;
@@ -362,6 +363,22 @@ impl AppEndpointRegistry {
         &self,
     ) -> [u32; veil_proto::ipc::DELIVERY_DIAGNOSTIC_COUNT] {
         std::array::from_fn(|i| self.delivery_diagnostics[i].load(Ordering::Relaxed))
+    }
+
+    pub fn note_ratchet_stage(&self, stage: veil_proto::ipc::RatchetDiagnosticStage, count: usize) {
+        if count == 0 {
+            return;
+        }
+        let count = u32::try_from(count).unwrap_or(u32::MAX);
+        let _ = self.ratchet_diagnostics[stage as usize].fetch_update(
+            Ordering::Relaxed,
+            Ordering::Relaxed,
+            |old| Some(old.saturating_add(count)),
+        );
+    }
+
+    pub fn ratchet_diagnostic_snapshot(&self) -> [u32; veil_proto::ipc::RATCHET_DIAGNOSTIC_COUNT] {
+        std::array::from_fn(|i| self.ratchet_diagnostics[i].load(Ordering::Relaxed))
     }
 
     /// Attach a `NodeMetrics` instance so that silent channel drops are counted.
