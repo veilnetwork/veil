@@ -44,9 +44,9 @@ pub use model::{
     MeetingPointsPreset, MeetingPolicy, MembershipCert, MeshConfig, MetricsConfig, MobileConfig,
     NatConfig, NetworkConfig, NetworkMode, NodeCapacityConfig, NodeId, NodeRole,
     OnDemandListenConfig, PaddingMode, PaddingPolicy, PeerConfig, PeerId, PexConfig, PinnedRelay,
-    PowConfig, PriorityWeights, ProxyConfig, RoutingConfig, RuntimeFlavor, SessionConfig,
-    SignatureAlgorithm, Socks5Config, TlsClientConfig, TlsFingerprintConfig, TransportConfig,
-    TransportRotationConfig, UpdateConfig, Visibility, default_nonce_base64,
+    PowConfig, PriorityWeights, ProxyConfig, RendezvousConfig, RoutingConfig, RuntimeFlavor,
+    SessionConfig, SignatureAlgorithm, Socks5Config, TlsClientConfig, TlsFingerprintConfig,
+    TransportConfig, TransportRotationConfig, UpdateConfig, Visibility, default_nonce_base64,
 };
 pub use runtime::{RuntimeConfig, build_tokio_runtime};
 pub use store::{

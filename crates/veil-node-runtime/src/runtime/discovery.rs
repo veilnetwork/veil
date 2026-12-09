@@ -25,7 +25,16 @@
 
 use futures::{StreamExt, stream::FuturesUnordered};
 use std::sync::Arc;
+use veil_util::discovery_network::DiscoveryNetworkName;
 use veil_util::{lock, rlock};
+
+fn local_discovery_network_name() -> DiscoveryNetworkName<'static> {
+    if cfg!(feature = "testnet-seeds") {
+        DiscoveryNetworkName::TESTNET
+    } else {
+        DiscoveryNetworkName::PRODUCTION
+    }
+}
 
 use crate::types::{PeerConfigEntry, PeerId};
 
@@ -215,6 +224,15 @@ impl NodeRuntime {
         } else {
             veil_mainline::rendezvous::Network::Production
         };
+        let rendezvous = config.rendezvous.clone();
+        let default_name = local_discovery_network_name();
+        if rendezvous.network_name(default_name).is_none() {
+            self.logger.warn(
+                "mainline.invalid_network",
+                "invalid rendezvous network configuration",
+            );
+            return;
+        }
         let announce_self = config.global.bootstrap;
         let announce_schedule = config.global.announce_schedule;
         let policy = config.global.meeting_policy;
@@ -234,7 +252,10 @@ impl NodeRuntime {
         let handle = supervised_spawn(Arc::clone(&self.logger), "mainline_discovery", async move {
             use veil_mainline::client::{Client, PUBLIC_ROUTERS, random_node_id};
             use veil_mainline::lookup::{Limits, announce, find_peers};
-            use veil_mainline::rendezvous::current_infohashes;
+            use veil_mainline::rendezvous::discovery_points;
+            let Some(name) = rendezvous.network_name(default_name) else {
+                return;
+            };
 
             let client = match Client::bind(random_node_id()).await {
                 Ok(c) => c,
@@ -307,18 +328,15 @@ impl NodeRuntime {
                 let mut tried = 0usize;
                 let mut already_had = 0usize;
                 let mut target_met = false;
-                let now = std::time::SystemTime::now()
-                    .duration_since(std::time::UNIX_EPOCH)
-                    .map(|d| d.as_secs())
-                    .unwrap_or(0);
+                let legacy =
+                    (rendezvous.legacy && rendezvous.key.is_empty() && name == default_name)
+                        .then(|| (network, veil_util::unix_secs_now_u64()));
 
-                // Collected across BOTH infohashes before anything is
-                // dialled, because the order is drawn once for the pass and an
-                // order per infohash would leave the first epoch's addresses
-                // permanently ahead of the second's.
+                // Gather all selected points before dialing, preserving the
+                // shared candidate ordering and dial budget.
                 let mut candidates: Vec<String> = Vec::new();
                 let mut seen = std::collections::HashSet::new();
-                for info_hash in current_infohashes(network, now) {
+                for info_hash in discovery_points(name, &rendezvous.key, legacy) {
                     let found = find_peers(&net, info_hash, &seeds, Limits::default()).await;
                     logger.info(
                         "mainline.looked",
@@ -503,6 +521,15 @@ impl NodeRuntime {
         } else {
             veil_nostr::rendezvous::Network::Production
         };
+        let rendezvous = config.rendezvous.clone();
+        let default_name = local_discovery_network_name();
+        if rendezvous.network_name(default_name).is_none() {
+            self.logger.warn(
+                "nostr.invalid_network",
+                "invalid rendezvous network configuration",
+            );
+            return;
+        }
         let announce_self = config.global.bootstrap;
         let announce_schedule = config.global.announce_schedule;
         let policy = config.global.meeting_policy;
@@ -524,7 +551,10 @@ impl NodeRuntime {
         let handle = supervised_spawn(Arc::clone(&self.logger), "nostr_discovery", async move {
             use veil_nostr::client::{DEFAULT_TIMEOUT, PUBLIC_RELAYS, publish, query_labels};
             use veil_nostr::event::{KIND_APP_DATA, hex_lower, sign};
-            use veil_nostr::rendezvous::{current_labels, epoch_of, identity_from_seed};
+            use veil_nostr::rendezvous::{discovery_labels, epoch_of, identity_from_seed};
+            let Some(name) = rendezvous.network_name(default_name) else {
+                return;
+            };
 
             let mut ticker = tokio::time::interval(RENDEZVOUS_INTERVAL);
             ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
@@ -558,12 +588,14 @@ impl NodeRuntime {
                     .duration_since(std::time::UNIX_EPOCH)
                     .map(|d| d.as_secs())
                     .unwrap_or(0);
-                let labels = current_labels(network, now);
-                // One per label, because the previous epoch's record was signed
-                // by the previous epoch's key -- which is the whole point of
-                // rotating it, and the reason a single author would not match.
+                let legacy =
+                    (rendezvous.legacy && rendezvous.key.is_empty() && name == default_name)
+                        .then_some((network, now));
+                let labels = discovery_labels(name, &rendezvous.key, legacy);
+                // Filter our current and previous announcement authors;
+                // the named label is permanent but author rotation remains.
                 let epoch = epoch_of(now);
-                let my_authors: Vec<String> = (0..labels.len() as u64)
+                let my_authors: Vec<String> = (0..2u64)
                     .map(|back| {
                         hex_lower(
                             &identity_from_seed(secret.as_bytes(), epoch.saturating_sub(back))
@@ -582,38 +614,44 @@ impl NodeRuntime {
                         &access.local_node_id,
                     );
                 if announcing && let Some((ref host, port)) = my_address {
-                    // Under THIS epoch's label only. Re-posting under the
-                    // previous one would leave this node's address at a
-                    // rendezvous it has already left.
+                    // Publish the named point and, during migration, the
+                    // current legacy point. Never publish the previous one.
                     let key = identity_from_seed(secret.as_bytes(), epoch_of(now));
-                    let event = sign(
-                        &key,
-                        now as i64,
-                        KIND_APP_DATA,
-                        vec![vec!["d".to_owned(), labels[0].clone()]],
+                    let content =
                         // Through `SocketAddr`, so a v6 address keeps its
                         // brackets. `public_address_for` strips them, and
                         // `{host}:{port}` then produced `2001:db8::1:5556` —
                         // a string whose last colon is part of the address, so
                         // every receiver split it in the wrong place and the
                         // record was unusable (report21 V20-M3b).
-                        &match host.parse::<std::net::IpAddr>() {
+                        match host.parse::<std::net::IpAddr>() {
                             Ok(ip) => std::net::SocketAddr::new(ip, port).to_string(),
                             Err(_) => format!("{host}:{port}"),
-                        },
-                    );
+                        };
                     let mut stored = 0usize;
-                    for relay in PUBLIC_RELAYS {
-                        match publish(&ctx, relay, &event, DEFAULT_TIMEOUT).await {
-                            Ok(()) => stored += 1,
-                            Err(e) => logger.debug("nostr.publish_failed", format!("{relay}: {e}")),
+                    let mut offered = 0usize;
+                    for label in labels.iter().take(2) {
+                        let event = sign(
+                            &key,
+                            now as i64,
+                            KIND_APP_DATA,
+                            vec![vec!["d".to_owned(), label.clone()]],
+                            &content,
+                        );
+                        for relay in PUBLIC_RELAYS {
+                            offered += 1;
+                            match publish(&ctx, relay, &event, DEFAULT_TIMEOUT).await {
+                                Ok(()) => stored += 1,
+                                Err(e) => {
+                                    logger.debug("nostr.publish_failed", format!("{relay}: {e}"))
+                                }
+                            }
                         }
                     }
                     logger.info(
                         "nostr.announced",
                         format!(
-                            "this node is listed as {host}:{port} with {stored} of {} relay(s)",
-                            PUBLIC_RELAYS.len()
+                            "this node is listed as {host}:{port}: {stored} of {offered} publications accepted"
                         ),
                     );
                 }
@@ -624,7 +662,7 @@ impl NodeRuntime {
                 let mut already_had = 0usize;
                 let mut target_met = false;
                 let mut seen = std::collections::HashSet::new();
-                // Every relay and both labels, gathered before a single dial:
+                // Every relay and selected label, gathered before a single dial:
                 // the draw has to run over the whole rendezvous, not over
                 // whichever relay answered first.
                 let mut candidates: Vec<String> = Vec::new();

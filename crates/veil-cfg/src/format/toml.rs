@@ -200,6 +200,8 @@ fn update_document(document: &mut DocumentMut, config: &Config) -> Result<()> {
         "metrics",
         "bootstrap_peers",
     ];
+    // A reset to the default (empty key) must remove the previous table.
+    document.remove("rendezvous");
     let rendered = toml::to_string_pretty(config)?;
     let rendered_doc =
         rendered
@@ -980,6 +982,31 @@ mod tests {
         );
         assert!(rendered.contains("mode = \"pinned\""));
         assert!(rendered.contains("profile = \"firefox\""));
+    }
+
+    #[test]
+    fn rendezvous_key_survives_save_and_is_removed_on_reset() {
+        let mut document = DocumentMut::new();
+        let mut config = Config::default();
+        config.rendezvous.name = Some("lab-2026".into());
+        config.rendezvous.key = "local-rendezvous-key".into();
+        config.rendezvous.legacy = false;
+        update_document(&mut document, &config).unwrap();
+        assert_eq!(
+            crate::parse_toml_str(&document.to_string())
+                .unwrap()
+                .rendezvous,
+            config.rendezvous,
+        );
+        config.rendezvous = Default::default();
+        update_document(&mut document, &config).unwrap();
+        assert!(!document.to_string().contains("local-rendezvous-key"));
+        assert_eq!(
+            crate::parse_toml_str(&document.to_string())
+                .unwrap()
+                .rendezvous,
+            config.rendezvous,
+        );
     }
 
     #[test]

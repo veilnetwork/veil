@@ -53,6 +53,43 @@ pub fn permanent_infohash(network: DiscoveryNetworkName<'_>) -> NodeId {
     NodeId(id)
 }
 
+/// The optional key selects a different public rendezvous within a network.
+/// It is not an authentication credential. Empty preserves the named point.
+pub fn keyed_infohash(network: DiscoveryNetworkName<'_>, key: &str) -> NodeId {
+    if key.is_empty() {
+        return permanent_infohash(network);
+    }
+    let mut h = blake3::Hasher::new();
+    h.update(b"veil.bootstrap.mainline-rendezvous.keyed.v1");
+    h.update(&(network.as_str().len() as u64).to_be_bytes());
+    h.update(network.as_str().as_bytes());
+    h.update(key.as_bytes());
+    let mut id = [0u8; 20];
+    id.copy_from_slice(&h.finalize().as_bytes()[..20]);
+    NodeId(id)
+}
+
+/// Named point first. Legacy compatibility is only for the original empty-key
+/// network and can be explicitly disabled.
+pub fn discovery_points(
+    network: DiscoveryNetworkName<'_>,
+    key: &str,
+    legacy: Option<(Network, u64)>,
+) -> Vec<NodeId> {
+    let mut points = vec![keyed_infohash(network, key)];
+    if key.is_empty()
+        && let Some((old, now)) = legacy
+        && network.as_str().as_bytes() == old.label()
+    {
+        for point in current_infohashes(old, now) {
+            if !points.contains(&point) {
+                points.push(point);
+            }
+        }
+    }
+    points
+}
+
 /// Which network's rendezvous. Production and the testnet must never meet:
 /// they are separate networks, and a node that dials across the boundary
 /// wastes a handshake at best and mixes two node sets at worst.
@@ -120,6 +157,37 @@ mod tests {
         assert_ne!(testnet, permanent_infohash(lab));
         assert_eq!(permanent_infohash(lab), permanent_infohash(lab));
         assert_ne!(production, infohash(Network::Production, 0));
+    }
+
+    #[test]
+    fn keyed_and_named_only_points_never_fall_back_to_the_common_index() {
+        let name = DiscoveryNetworkName::PRODUCTION;
+        let other = DiscoveryNetworkName::TESTNET;
+        let offsets = [120, 3600, 86400, 365 * 86400, 3650 * 86400];
+        let reference = 1_800_000_000u64;
+        assert_eq!(keyed_infohash(name, ""), permanent_infohash(name));
+        assert_ne!(keyed_infohash(name, "a"), keyed_infohash(name, "b"));
+        assert_ne!(keyed_infohash(name, "a"), keyed_infohash(other, "a"));
+        for offset in offsets {
+            for now in [reference - offset, reference + offset] {
+                assert_eq!(
+                    discovery_points(name, "a", Some((Network::Production, now))),
+                    vec![keyed_infohash(name, "a")]
+                );
+                assert_eq!(
+                    discovery_points(name, "", None),
+                    vec![permanent_infohash(name)]
+                );
+                assert_eq!(
+                    discovery_points(name, "", Some((Network::Production, now)))[0],
+                    permanent_infohash(name)
+                );
+            }
+        }
+        assert_eq!(
+            discovery_points(other, "", Some((Network::Production, reference))),
+            vec![permanent_infohash(other)]
+        );
     }
 
     #[test]

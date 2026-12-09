@@ -28,6 +28,43 @@ pub fn permanent_label(network: DiscoveryNetworkName<'_>) -> String {
     out
 }
 
+/// The optional key selects a separate label, not an authorization
+/// credential. No calendar time participates in this derivation.
+pub fn keyed_label(network: DiscoveryNetworkName<'_>, key: &str) -> String {
+    if key.is_empty() {
+        return permanent_label(network);
+    }
+    let mut h = blake3::Hasher::new();
+    h.update(b"veil.bootstrap.nostr-rendezvous.keyed.v1");
+    h.update(&(network.as_str().len() as u64).to_be_bytes());
+    h.update(network.as_str().as_bytes());
+    h.update(key.as_bytes());
+    let mut out = String::with_capacity(32);
+    for b in &h.finalize().as_bytes()[..16] {
+        out.push_str(&format!("{b:02x}"));
+    }
+    out
+}
+
+pub fn discovery_labels(
+    network: DiscoveryNetworkName<'_>,
+    key: &str,
+    legacy: Option<(Network, u64)>,
+) -> Vec<String> {
+    let mut labels = vec![keyed_label(network, key)];
+    if key.is_empty()
+        && let Some((old, now)) = legacy
+        && network.as_str().as_bytes() == old.label()
+    {
+        for label in current_labels(old, now) {
+            if !labels.contains(&label) {
+                labels.push(label);
+            }
+        }
+    }
+    labels
+}
+
 /// Which network's rendezvous. Production and the testnet must never meet.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Network {
@@ -137,6 +174,36 @@ mod tests {
         assert_eq!(permanent_label(lab), permanent_label(lab));
         assert_ne!(production, label(Network::Production, 0));
         assert_eq!(production.len(), 32);
+    }
+
+    #[test]
+    fn keyed_and_named_only_labels_never_fall_back_to_the_common_index() {
+        let name = DiscoveryNetworkName::PRODUCTION;
+        let other = DiscoveryNetworkName::TESTNET;
+        let reference = 1_800_000_000u64;
+        assert_eq!(keyed_label(name, ""), permanent_label(name));
+        assert_ne!(keyed_label(name, "a"), keyed_label(name, "b"));
+        assert_ne!(keyed_label(name, "a"), keyed_label(other, "a"));
+        for offset in [120, 3600, 86400, 365 * 86400, 3650 * 86400] {
+            for now in [reference - offset, reference + offset] {
+                assert_eq!(
+                    discovery_labels(name, "a", Some((Network::Production, now))),
+                    vec![keyed_label(name, "a")]
+                );
+                assert_eq!(
+                    discovery_labels(name, "", None),
+                    vec![permanent_label(name)]
+                );
+                assert_eq!(
+                    discovery_labels(name, "", Some((Network::Production, now)))[0],
+                    permanent_label(name)
+                );
+            }
+        }
+        assert_eq!(
+            discovery_labels(other, "", Some((Network::Production, reference))),
+            vec![permanent_label(other)]
+        );
     }
 
     #[test]

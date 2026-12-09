@@ -21,6 +21,9 @@ pub struct Config {
     #[serde(default)]
     /// `global` — global.
     pub global: GlobalConfig,
+    /// Public discovery namespace, not the transport's authentication policy.
+    #[serde(default, skip_serializing_if = "RendezvousConfig::is_default")]
+    pub rendezvous: RendezvousConfig,
     /// `transport` — transport.  Always emitted (no
     /// `skip_serializing_if`) because the `[transport.rotation]`
     /// anti-DPI knob is meant to be discoverable by reading the file.
@@ -208,6 +211,7 @@ impl Default for Config {
     fn default() -> Self {
         Self {
             global: GlobalConfig::default(),
+            rendezvous: RendezvousConfig::default(),
             transport: TransportConfig::default(),
             peers: Vec::new(),
             listen: Vec::new(),
@@ -240,6 +244,126 @@ impl Default for Config {
             persist_enabled: true,
             ephemeral_identity: false,
         }
+    }
+}
+
+/// Separate public meeting points for otherwise compatible network members.
+/// The key is deliberately not included in Debug output.
+#[derive(Clone, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(default, deny_unknown_fields)]
+pub struct RendezvousConfig {
+    #[serde(
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "rendezvous_name"
+    )]
+    pub name: Option<String>,
+    #[serde(deserialize_with = "rendezvous_key")]
+    pub key: String,
+    /// Transitional compatibility for the original empty-key network only.
+    pub legacy: bool,
+}
+
+fn rendezvous_name<'de, D: Deserializer<'de>>(
+    d: D,
+) -> std::result::Result<Option<String>, D::Error> {
+    let name = Option::<String>::deserialize(d)?;
+    if name.as_deref().is_some_and(|name| {
+        veil_util::discovery_network::DiscoveryNetworkName::parse(name).is_none()
+    }) {
+        return Err(serde::de::Error::custom("invalid rendezvous network name"));
+    }
+    Ok(name)
+}
+
+fn rendezvous_key<'de, D: Deserializer<'de>>(d: D) -> std::result::Result<String, D::Error> {
+    let key = String::deserialize(d)?;
+    if key.len() > 256 {
+        return Err(serde::de::Error::custom("rendezvous key exceeds 256 bytes"));
+    }
+    Ok(key)
+}
+
+impl Default for RendezvousConfig {
+    fn default() -> Self {
+        Self {
+            name: None,
+            key: String::new(),
+            legacy: true,
+        }
+    }
+}
+
+impl fmt::Debug for RendezvousConfig {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("RendezvousConfig")
+            .field("name", &self.name)
+            .field("key_set", &!self.key.is_empty())
+            .field("legacy", &self.legacy)
+            .finish()
+    }
+}
+
+impl RendezvousConfig {
+    fn is_default(&self) -> bool {
+        self == &Self::default()
+    }
+
+    pub fn network_name<'a>(
+        &'a self,
+        fallback: veil_util::discovery_network::DiscoveryNetworkName<'static>,
+    ) -> Option<veil_util::discovery_network::DiscoveryNetworkName<'a>> {
+        use veil_util::discovery_network::DiscoveryNetworkName;
+        if self.key.len() > 256 {
+            return None;
+        }
+        let name = match self.name.as_deref() {
+            Some(name) => DiscoveryNetworkName::parse(name)?,
+            None => fallback,
+        };
+        // Never let a build accidentally discover the other reserved network.
+        if matches!(name.as_str(), "production" | "testnet") && name != fallback {
+            return None;
+        }
+        Some(name)
+    }
+}
+
+#[cfg(test)]
+mod rendezvous_config_tests {
+    use super::*;
+    use veil_util::discovery_network::DiscoveryNetworkName;
+
+    #[test]
+    fn rendezvous_config_defaults_and_roundtrip() {
+        let config = crate::parse_toml_str("").unwrap();
+        assert!(config.rendezvous.key.is_empty());
+        assert_eq!(
+            config
+                .rendezvous
+                .network_name(DiscoveryNetworkName::PRODUCTION),
+            Some(DiscoveryNetworkName::PRODUCTION),
+        );
+        let configured = crate::parse_toml_str(
+            "[rendezvous]\nname = \"lab-2026\"\nkey = \"example-local-key\"\nlegacy = false\n",
+        )
+        .unwrap();
+        assert_eq!(configured.rendezvous.key, "example-local-key");
+        assert!(!format!("{configured:?}").contains("example-local-key"));
+        let serialized = crate::render_config_to_string(&configured).unwrap();
+        assert_eq!(
+            crate::parse_toml_str(&serialized).unwrap().rendezvous,
+            configured.rendezvous,
+        );
+        assert!(crate::parse_toml_str("[rendezvous]\nname = \"Production\"").is_err());
+        let wrong = RendezvousConfig {
+            name: Some("testnet".into()),
+            ..Default::default()
+        };
+        assert!(
+            wrong
+                .network_name(DiscoveryNetworkName::PRODUCTION)
+                .is_none()
+        );
     }
 }
 

@@ -208,9 +208,14 @@ fn rendezvous_probe<I: CommandIo, O: ConfigOps>(
 ) -> veil_cfg::Result<()> {
     use veil_mainline::client::{Client, PUBLIC_ROUTERS, random_node_id};
     use veil_mainline::lookup::{Limits, announce, find_peers};
-    use veil_mainline::rendezvous::{current_infohashes, epoch_of};
+    use veil_mainline::rendezvous::{Network, discovery_points, epoch_of};
+    use veil_util::discovery_network::DiscoveryNetworkName;
 
     let network = parse_rendezvous_network(network)?;
+    let name = match network {
+        Network::Production => DiscoveryNetworkName::PRODUCTION,
+        Network::Testnet => DiscoveryNetworkName::TESTNET,
+    };
 
     let runtime = build_runtime(&veil_cfg::GlobalConfig::default())?;
     let report = runtime.block_on(async move {
@@ -251,9 +256,9 @@ fn rendezvous_probe<I: CommandIo, O: ConfigOps>(
         ));
 
         let net = (&client, std::time::Duration::from_secs(4));
-        for (which, info_hash) in ["this epoch", "the one before"]
+        for (which, info_hash) in ["named permanent point", "this epoch", "the one before"]
             .into_iter()
-            .zip(current_infohashes(network, now))
+            .zip(discovery_points(name, "", Some((network, now))))
         {
             let found = find_peers(&net, info_hash, &seeds, Limits::default()).await;
             out.push_str(&format!(
