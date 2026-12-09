@@ -3158,6 +3158,31 @@ int veil_identity_document_authorizes(const uint8_t *doc_ptr,
 
 #if defined(VEIL_FFI_NODE_EMBEDDED)
 /**
+ * Read the calendar bounds of this device's locally held, signed document.
+ * This is diagnostic metadata only, never an authorization verdict. It
+ * intersects the document, its signer and the named physical device, using
+ * the existing protocol lower-bound tolerance. All live operations must
+ * still perform the ordinary time-checked verification.
+ *
+ * Returns 0 on a verified local window, -1 if the document or bindings
+ * cannot be read. Outputs are Unix seconds.
+ *
+ * # Safety
+ * The document and both 32-byte inputs must be readable; both output
+ * pointers must be writable u64 slots.
+ */
+
+int veil_local_delegation_calendar_window(const uint8_t *doc_ptr,
+                                          size_t doc_len,
+                                          const uint8_t *node_id_32,
+                                          const uint8_t *pubkey_32,
+                                          uint64_t *out_not_before,
+                                          uint64_t *out_valid_until)
+;
+#endif
+
+#if defined(VEIL_FFI_NODE_EMBEDDED)
+/**
  * Does the current, verified document of `node_id_32` explicitly revoke
  * `device_id_32`? Returns 1 for a tombstone, 0 otherwise, and -1 for invalid
  * arguments or a document that cannot be verified for this identity.

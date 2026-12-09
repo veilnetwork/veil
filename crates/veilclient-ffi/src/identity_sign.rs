@@ -261,6 +261,76 @@ pub unsafe extern "C" fn veil_identity_document_authorizes(
     }
 }
 
+/// Read the calendar bounds of this device's locally held, signed document.
+/// This is diagnostic metadata only, never an authorization verdict. It
+/// intersects the document, its signer and the named physical device, using
+/// the existing protocol lower-bound tolerance. All live operations must
+/// still perform the ordinary time-checked verification.
+///
+/// Returns 0 on a verified local window, -1 if the document or bindings
+/// cannot be read. Outputs are Unix seconds.
+///
+/// # Safety
+/// The document and both 32-byte inputs must be readable; both output
+/// pointers must be writable u64 slots.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn veil_local_delegation_calendar_window(
+    doc_ptr: *const u8,
+    doc_len: size_t,
+    node_id_32: *const u8,
+    pubkey_32: *const u8,
+    out_not_before: *mut u64,
+    out_valid_until: *mut u64,
+) -> c_int {
+    if doc_ptr.is_null()
+        || node_id_32.is_null()
+        || pubkey_32.is_null()
+        || out_not_before.is_null()
+        || out_valid_until.is_null()
+        || doc_len > 16 * 1024
+    {
+        return SIGN_ERR;
+    }
+    let bytes = unsafe { std::slice::from_raw_parts(doc_ptr, doc_len) };
+    let node_id = unsafe { std::slice::from_raw_parts(node_id_32, 32) };
+    let pubkey = unsafe { std::slice::from_raw_parts(pubkey_32, 32) };
+    let Ok(doc) = veil_proto::identity_document::IdentityDocument::decode(bytes) else {
+        return SIGN_ERR;
+    };
+    // A broken document must not be reported as an ordinary clock problem.
+    // The existing local-only bindings check verifies every signature without
+    // making a live admission decision.
+    let Ok(verified) = veil_identity::verify::verify_identity_document_bindings(&doc) else {
+        return SIGN_ERR;
+    };
+    if verified.node_id != *node_id {
+        return SIGN_ERR;
+    }
+    let Some(own) = doc.identity_keys.iter().find(|key| key.pubkey == pubkey) else {
+        return SIGN_ERR;
+    };
+    let Some(active) = doc.identity_keys.get(verified.active_key_idx as usize) else {
+        return SIGN_ERR;
+    };
+    let not_before = doc
+        .issued_at_unix
+        .max(own.valid_from_unix)
+        .max(active.valid_from_unix)
+        .saturating_sub(veil_identity::verify::TIME_VALIDITY_SKEW_SECS);
+    let until = doc
+        .valid_until_unix
+        .min(own.valid_until_unix)
+        .min(active.valid_until_unix);
+    if until == 0 || not_before > until {
+        return SIGN_ERR;
+    }
+    unsafe {
+        *out_not_before = not_before;
+        *out_valid_until = until;
+    }
+    0
+}
+
 /// Does the current, verified document of `node_id_32` explicitly revoke
 /// `device_id_32`? Returns 1 for a tombstone, 0 otherwise, and -1 for invalid
 /// arguments or a document that cannot be verified for this identity.
@@ -413,6 +483,38 @@ mod tests {
                 pubkey.as_ptr(),
             )
         }
+    }
+
+    #[test]
+    fn local_calendar_window_reports_verified_device_bounds() {
+        let (bytes, identity, key) = standalone_document();
+        let doc = veil_proto::identity_document::IdentityDocument::decode(&bytes).unwrap();
+        let mut from = 0;
+        let mut until = 0;
+        let rc = unsafe {
+            veil_local_delegation_calendar_window(
+                bytes.as_ptr(),
+                bytes.len(),
+                identity.as_ptr(),
+                key.as_ptr(),
+                &mut from,
+                &mut until,
+            )
+        };
+        assert_eq!(rc, 0);
+        assert_eq!(
+            from,
+            doc.issued_at_unix
+                .max(doc.identity_keys[0].valid_from_unix)
+                .saturating_sub(veil_identity::verify::TIME_VALIDITY_SKEW_SECS)
+        );
+        assert_eq!(
+            until,
+            doc.valid_until_unix
+                .min(doc.identity_keys[0].valid_until_unix)
+        );
+        let now = veil_util::unix_secs_now_u64();
+        assert!(from <= now && now < until);
     }
 
     fn authorized_at(doc: &[u8], node_id: &[u8; 32], pubkey: &[u8; 32], at: u64) -> c_int {
