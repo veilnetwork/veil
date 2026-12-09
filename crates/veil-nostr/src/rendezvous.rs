@@ -6,11 +6,27 @@
 //! project publishes no address and operates nothing.
 
 use k256::schnorr::SigningKey;
+use veil_util::discovery_network::DiscoveryNetworkName;
 
 /// How long one rendezvous label lasts. A day, as on the DHT.
 pub const EPOCH: std::time::Duration = std::time::Duration::from_secs(24 * 60 * 60);
 
 const DOMAIN: &[u8] = b"veil.bootstrap.nostr-rendezvous.v1";
+const PERMANENT_DOMAIN: &[u8] = b"veil.bootstrap.nostr-rendezvous.named.v1";
+
+/// A permanent public label for a canonical network name. This does not
+/// remove Nostr event or TLS time requirements.
+pub fn permanent_label(network: DiscoveryNetworkName<'_>) -> String {
+    let mut h = blake3::Hasher::new();
+    h.update(PERMANENT_DOMAIN);
+    h.update(network.as_str().as_bytes());
+    let full = h.finalize();
+    let mut out = String::with_capacity(32);
+    for b in &full.as_bytes()[..16] {
+        out.push_str(&format!("{b:02x}"));
+    }
+    out
+}
 
 /// Which network's rendezvous. Production and the testnet must never meet.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -109,6 +125,19 @@ mod tests {
     use std::collections::HashSet;
 
     const DAY: u64 = 24 * 60 * 60;
+
+    #[test]
+    fn permanent_names_are_distinct_and_do_not_use_time() {
+        let lab = DiscoveryNetworkName::parse("lab-2026").unwrap();
+        let production = permanent_label(DiscoveryNetworkName::PRODUCTION);
+        let testnet = permanent_label(DiscoveryNetworkName::TESTNET);
+        assert_ne!(production, testnet);
+        assert_ne!(production, permanent_label(lab));
+        assert_ne!(testnet, permanent_label(lab));
+        assert_eq!(permanent_label(lab), permanent_label(lab));
+        assert_ne!(production, label(Network::Production, 0));
+        assert_eq!(production.len(), 32);
+    }
 
     #[test]
     fn the_author_moves_with_the_label_and_holds_still_inside_an_epoch() {

@@ -6,6 +6,7 @@ description = "A veil meeting point on Nostr relays: the one that survives a net
 license = "MIT OR Apache-2.0"
 
 [dependencies]
+veil-util = { path = "../veil-util" }
 veil-transport = { path = "../veil-transport" }
 
 futures = "0.3"

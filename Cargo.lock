@@ -5018,6 +5018,7 @@ dependencies = [
  "log",
  "rand_core 0.6.4",
  "tokio",
+ "veil-util",
 ]
 
 [[package]]
@@ -5157,6 +5158,7 @@ dependencies = [
  "tokio",
  "tokio-tungstenite",
  "veil-transport",
+ "veil-util",
 ]
 
 [[package]]

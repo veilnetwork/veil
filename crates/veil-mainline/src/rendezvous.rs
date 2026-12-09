@@ -34,11 +34,24 @@
 //! whole class.
 
 use crate::krpc::NodeId;
+use veil_util::discovery_network::DiscoveryNetworkName;
 
 /// How long one rendezvous point lasts.
 pub const EPOCH: std::time::Duration = std::time::Duration::from_secs(24 * 60 * 60);
 
 const DOMAIN: &[u8] = b"veil.bootstrap.mainline-rendezvous.v1";
+const PERMANENT_DOMAIN: &[u8] = b"veil.bootstrap.mainline-rendezvous.named.v1";
+
+/// Permanent public entry point for the canonical network name.
+/// Addresses obtained here are only discovery candidates.
+pub fn permanent_infohash(network: DiscoveryNetworkName<'_>) -> NodeId {
+    let mut h = blake3::Hasher::new();
+    h.update(PERMANENT_DOMAIN);
+    h.update(network.as_str().as_bytes());
+    let mut id = [0u8; 20];
+    id.copy_from_slice(&h.finalize().as_bytes()[..20]);
+    NodeId(id)
+}
 
 /// Which network's rendezvous. Production and the testnet must never meet:
 /// they are separate networks, and a node that dials across the boundary
@@ -96,6 +109,18 @@ mod tests {
     use std::collections::HashSet;
 
     const DAY: u64 = 24 * 60 * 60;
+
+    #[test]
+    fn permanent_names_are_distinct_and_do_not_use_time() {
+        let lab = DiscoveryNetworkName::parse("lab-2026").unwrap();
+        let production = permanent_infohash(DiscoveryNetworkName::PRODUCTION);
+        let testnet = permanent_infohash(DiscoveryNetworkName::TESTNET);
+        assert_ne!(production, testnet);
+        assert_ne!(production, permanent_infohash(lab));
+        assert_ne!(testnet, permanent_infohash(lab));
+        assert_eq!(permanent_infohash(lab), permanent_infohash(lab));
+        assert_ne!(production, infohash(Network::Production, 0));
+    }
 
     #[test]
     fn the_two_networks_never_meet() {
