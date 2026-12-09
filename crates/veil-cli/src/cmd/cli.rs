@@ -1545,10 +1545,12 @@ pub enum NodeCommand {
     /// and here it is spelled out on the command line so it cannot happen by
     /// accident.
     Rendezvous {
-        /// Which network's rendezvous. Production and the testnet are separate
-        /// points on purpose.
-        #[arg(long, default_value = "production")]
-        network: String,
+        /// Canonical network name. With --config, it must match the configured
+        /// rendezvous. An explicit name without --config is an empty-key
+        /// standalone probe. With no name, use the configured scope (or this
+        /// build's default if no config exists).
+        #[arg(long)]
+        network: Option<String>,
         /// Announce this machine at this port as well as looking.
         #[arg(long)]
         announce: Option<u16>,

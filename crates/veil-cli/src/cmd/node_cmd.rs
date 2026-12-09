@@ -122,7 +122,7 @@ pub fn handle_node_command<I: CommandIo, O: ConfigOps>(
             request_node_command(&mut context, node::AdminCommand::MeshStatus)
         }
         NodeCommand::Rendezvous { network, announce } => {
-            rendezvous_probe(&mut context, &network, announce)
+            rendezvous_probe(&mut context, network.as_deref(), announce)
         }
         NodeCommand::BootstrapStatus => {
             request_node_command(&mut context, node::AdminCommand::BootstrapStatus)
@@ -179,19 +179,72 @@ pub fn handle_node_command<I: CommandIo, O: ConfigOps>(
     }
 }
 
-/// Which network a `node rendezvous` argument names.
-///
-/// Its own function so the refusal is testable: a typo that silently fell
-/// through to production would put a testnet operator on the production
-/// rendezvous, which is the one mixing this project has paid for before.
-fn parse_rendezvous_network(name: &str) -> veil_cfg::Result<veil_mainline::rendezvous::Network> {
+/// Same permanent scope as the running node, or an explicitly selected
+/// standalone public namespace. Do not print or derive Debug for the key.
+struct RendezvousProbeScope {
+    name: String,
+    key: String,
+    legacy: Option<veil_mainline::rendezvous::Network>,
+}
+
+fn rendezvous_probe_scope(
+    config: Option<&veil_cfg::RendezvousConfig>,
+    requested: Option<&str>,
+    default: veil_util::discovery_network::DiscoveryNetworkName<'static>,
+) -> veil_cfg::Result<RendezvousProbeScope> {
     use veil_mainline::rendezvous::Network;
-    match name {
-        "production" => Ok(Network::Production),
-        "testnet" => Ok(Network::Testnet),
-        other => Err(veil_cfg::ConfigError::CommandFailed(format!(
-            "unknown network `{other}` — expected `production` or `testnet`"
-        ))),
+    use veil_util::discovery_network::DiscoveryNetworkName;
+
+    let (name, key, legacy_enabled) = if let Some(config) = config {
+        let name = config.network_name(default).ok_or_else(|| {
+            veil_cfg::ConfigError::CommandFailed("invalid configured rendezvous scope".into())
+        })?;
+        if requested.is_some_and(|requested| requested != name.as_str()) {
+            return Err(veil_cfg::ConfigError::CommandFailed(
+                "requested network does not match the configured rendezvous".into(),
+            ));
+        }
+        (name, config.key.clone(), config.legacy && name == default)
+    } else {
+        let name = requested
+            .map(DiscoveryNetworkName::parse)
+            .unwrap_or(Some(default))
+            .ok_or_else(|| {
+                veil_cfg::ConfigError::CommandFailed("invalid rendezvous network name".into())
+            })?;
+        (name, String::new(), true)
+    };
+    let legacy = if legacy_enabled && key.is_empty() {
+        match name.as_str() {
+            "production" => Some(Network::Production),
+            "testnet" => Some(Network::Testnet),
+            _ => None,
+        }
+    } else {
+        None
+    };
+    Ok(RendezvousProbeScope {
+        name: name.as_str().to_owned(),
+        key,
+        legacy,
+    })
+}
+
+impl RendezvousProbeScope {
+    fn points(&self, now: u64) -> Vec<(&'static str, veil_mainline::krpc::NodeId, bool)> {
+        use veil_mainline::rendezvous::discovery_points;
+        use veil_util::discovery_network::DiscoveryNetworkName;
+        let name = DiscoveryNetworkName::parse(&self.name).expect("validated scope");
+        ["named permanent point", "this epoch", "the one before"]
+            .into_iter()
+            .zip(discovery_points(
+                name,
+                &self.key,
+                self.legacy.map(|network| (network, now)),
+            ))
+            .enumerate()
+            .map(|(index, (label, point))| (label, point, index < 2))
+            .collect()
     }
 }
 
@@ -203,19 +256,32 @@ fn parse_rendezvous_network(name: &str) -> veil_cfg::Result<veil_mainline::rende
 /// layer would find anybody before trusting it to.
 fn rendezvous_probe<I: CommandIo, O: ConfigOps>(
     context: &mut CommandContext<'_, I, O>,
-    network: &str,
+    network: Option<&str>,
     announce_port: Option<u16>,
 ) -> veil_cfg::Result<()> {
     use veil_mainline::client::{Client, PUBLIC_ROUTERS, random_node_id};
     use veil_mainline::lookup::{Limits, announce, find_peers};
-    use veil_mainline::rendezvous::{Network, discovery_points, epoch_of};
+    use veil_mainline::rendezvous::epoch_of;
     use veil_util::discovery_network::DiscoveryNetworkName;
 
-    let network = parse_rendezvous_network(network)?;
-    let name = match network {
-        Network::Production => DiscoveryNetworkName::PRODUCTION,
-        Network::Testnet => DiscoveryNetworkName::TESTNET,
+    let default = if cfg!(feature = "testnet-seeds") {
+        DiscoveryNetworkName::TESTNET
+    } else {
+        DiscoveryNetworkName::PRODUCTION
     };
+    // An explicit standalone name retains the old config-free probe. When
+    // using a configured scope, never downgrade a failed read to the public
+    // default or attach the configured key to a different network.
+    let config = if context.config_arg.is_some() || network.is_none() {
+        match context.config().locate() {
+            Ok(path) => Some(context.config().load(&path)?),
+            Err(veil_cfg::ConfigError::NotFound) if context.config_arg.is_none() => None,
+            Err(error) => return Err(error),
+        }
+    } else {
+        None
+    };
+    let scope = rendezvous_probe_scope(config.as_ref().map(|c| &c.rendezvous), network, default)?;
 
     let runtime = build_runtime(&veil_cfg::GlobalConfig::default())?;
     let report = runtime.block_on(async move {
@@ -238,28 +304,24 @@ fn rendezvous_probe<I: CommandIo, O: ConfigOps>(
             );
         }
 
-        let now = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map(|d| d.as_secs())
-            .unwrap_or(0);
+        let now = scope.legacy.map(|_| veil_util::unix_secs_now_u64());
+        let epoch = now.map_or_else(|| "not used".to_owned(), |now| epoch_of(now).to_string());
         out.push_str(&format!(
             "RENDEZVOUS ON THE MAINLINE DHT\n\n\
-             network : {network:?}\n\
+             network : {}\n\
              epoch   : {}\n\
              routers : {} address(es)\n\n\
              An address here is a CLAIM, not a veil node. The DHT stores what \n\
              it is told, some of its nodes answer any question with addresses, \n\
              and the only thing that makes one of these real is a handshake \n\
              that succeeds.\n\n",
-            epoch_of(now),
+            scope.name,
+            epoch,
             seeds.len(),
         ));
 
         let net = (&client, std::time::Duration::from_secs(4));
-        for (which, info_hash) in ["named permanent point", "this epoch", "the one before"]
-            .into_iter()
-            .zip(discovery_points(name, "", Some((network, now))))
-        {
+        for (which, info_hash, publish) in scope.points(now.unwrap_or(0)) {
             let found = find_peers(&net, info_hash, &seeds, Limits::default()).await;
             out.push_str(&format!(
                 "{which}: {} quer(ies), {} DHT node(s) answered, {} address(es) at this point\n",
@@ -271,7 +333,7 @@ fn rendezvous_probe<I: CommandIo, O: ConfigOps>(
                 out.push_str(&format!("  {peer}\n"));
             }
             if let Some(port) = announce_port
-                && which == "this epoch"
+                && publish
             {
                 let accepted = announce(&net, info_hash, port, &found.closest).await;
                 out.push_str(&format!(
@@ -1231,6 +1293,109 @@ mod tests {
         Config, GlobalConfig, IdentityConfig, ListenConfig, ListenId, LogsConfig, NodeId,
         PeerConfig, PeerId,
     };
+
+    #[test]
+    fn rendezvous_probe_uses_permanent_named_and_keyed_points_at_all_clocks() {
+        use veil_mainline::rendezvous::{discovery_points, keyed_infohash};
+        use veil_util::discovery_network::DiscoveryNetworkName;
+        let config = veil_cfg::RendezvousConfig {
+            name: Some("lab-2026".into()),
+            key: "local test key".into(),
+            legacy: true,
+        };
+        let scope =
+            rendezvous_probe_scope(Some(&config), None, DiscoveryNetworkName::PRODUCTION).unwrap();
+        let name = DiscoveryNetworkName::parse("lab-2026").unwrap();
+        let expected = keyed_infohash(name, &config.key);
+        let base = 1_800_000_000_i64;
+        for magnitude in [120, 300, 1800, 3600, 86400, 365 * 86400, 3650 * 86400] {
+            for sign in [-1, 1] {
+                let now = (base + sign * magnitude) as u64;
+                assert_eq!(
+                    scope.points(now),
+                    [("named permanent point", expected, true)]
+                );
+                assert_eq!(discovery_points(name, &config.key, None), [expected]);
+            }
+        }
+        assert_ne!(expected, keyed_infohash(name, ""));
+        assert_ne!(
+            expected,
+            keyed_infohash(
+                DiscoveryNetworkName::parse("lab-other").unwrap(),
+                &config.key
+            )
+        );
+    }
+
+    #[test]
+    fn rendezvous_probe_announce_plan_includes_permanent_point() {
+        use veil_mainline::rendezvous::{Network, current_infohashes, keyed_infohash};
+        use veil_util::discovery_network::DiscoveryNetworkName;
+        let base = 1_800_000_000;
+        for (name, legacy) in [
+            (DiscoveryNetworkName::PRODUCTION, Network::Production),
+            (DiscoveryNetworkName::TESTNET, Network::Testnet),
+        ] {
+            let config = veil_cfg::RendezvousConfig::default();
+            let scope = rendezvous_probe_scope(Some(&config), None, name).unwrap();
+            let old = current_infohashes(legacy, base);
+            assert_eq!(
+                scope.points(base),
+                [
+                    ("named permanent point", keyed_infohash(name, ""), true),
+                    ("this epoch", old[0], true),
+                    ("the one before", old[1], false),
+                ]
+            );
+            let permanent_only = veil_cfg::RendezvousConfig {
+                legacy: false,
+                ..config
+            };
+            let scope = rendezvous_probe_scope(Some(&permanent_only), None, name).unwrap();
+            assert_eq!(
+                scope.points(base),
+                [("named permanent point", keyed_infohash(name, ""), true),]
+            );
+        }
+    }
+
+    #[test]
+    fn rendezvous_probe_refuses_invalid_or_mismatched_config_scope() {
+        use veil_util::discovery_network::DiscoveryNetworkName;
+        let production = DiscoveryNetworkName::PRODUCTION;
+        let config = veil_cfg::RendezvousConfig {
+            name: Some("lab-2026".into()),
+            key: "test key".into(),
+            legacy: false,
+        };
+        assert!(rendezvous_probe_scope(Some(&config), Some("production"), production).is_err());
+        assert!(rendezvous_probe_scope(Some(&config), Some("lab-2026"), production).is_ok());
+        assert!(rendezvous_probe_scope(None, Some("Production"), production).is_err());
+        assert!(rendezvous_probe_scope(None, Some("lab-2026"), production).is_ok());
+        let wrong_reserved = veil_cfg::RendezvousConfig {
+            name: Some("testnet".into()),
+            ..config
+        };
+        assert!(rendezvous_probe_scope(Some(&wrong_reserved), None, production).is_err());
+    }
+
+    #[test]
+    fn rendezvous_probe_checks_explicit_config_before_any_network_io() {
+        let mut config = Config::default();
+        config.rendezvous.name = Some("lab-2026".into());
+        config.rendezvous.key = "local fixture".into();
+        let mut context = CommandContext {
+            config_arg: Some(Path::new("config.toml")),
+            io: BufferIo::default(),
+            ops: MockConfigOps {
+                loaded_config: config,
+                ..MockConfigOps::default()
+            },
+        };
+        assert!(rendezvous_probe(&mut context, Some("production"), None).is_err());
+        assert!(context.io.output.is_empty());
+    }
 
     // ── bootstrap-status renderer ─────────────────────────
 
