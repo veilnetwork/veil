@@ -850,10 +850,6 @@ impl NodeServices {
         //    ordered by XOR distance to R — approximating R's OWN deterministic
         //    relay pick, so if R is live-registered at a relay whose fresh ad
         //    simply hasn't propagated to us, the introduce still lands there.
-        let stall_now_unix = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map(|d| d.as_secs())
-            .unwrap_or(0);
         // Only reply-expecting sends DRIVE the stall accounting: their
         // delivery-ACK comes back over OUR ephemeral reply circuit, so its
         // absence is a true me→R signal. Beacons / acks / content chunks carry
@@ -862,13 +858,9 @@ impl NodeServices {
         // They still ride an ACTIVE widen (peek) so a stalled route widens
         // every outgoing frame, not just the messages.
         let stall = if reply.is_some() {
-            self.anonymity
-                .send_stall
-                .note_send(receiver_node_id, stall_now_unix)
+            self.anonymity.send_stall.note_send(receiver_node_id)
         } else {
-            self.anonymity
-                .send_stall
-                .peek(&receiver_node_id, stall_now_unix)
+            self.anonymity.send_stall.peek(&receiver_node_id)
         };
         if stall.invalidate_cache {
             self.anonymity
@@ -907,17 +899,23 @@ impl NodeServices {
                 .await
             }
         };
+        // Document/certificate validity remains in the protocol clock
+        // domain, independent of the local stall tracker.
+        let authorization_now_unix = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_secs())
+            .unwrap_or(0);
         let identity = authorized_identity
             .or_else(|| {
                 self.identity.sovereign_identity.get().and_then(|sov| {
-                    own_chat_identity(&sov.document, &receiver_node_id, stall_now_unix)
+                    own_chat_identity(&sov.document, &receiver_node_id, authorization_now_unix)
                 })
             })
             .or_else(|| {
                 self.identity
                     .peer_mlkem_cert_store
                     .document_floor
-                    .identity_hint_for_device(&receiver_node_id, stall_now_unix)
+                    .identity_hint_for_device(&receiver_node_id, authorization_now_unix)
             });
         let mut chosen = chat_rendezvous_ads(ads, &receiver_node_id, identity.as_ref(), 3);
         if chosen.is_empty() {

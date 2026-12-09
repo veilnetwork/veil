@@ -25,6 +25,7 @@
 
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex, Weak};
+use std::time::Instant;
 
 type DirectoryLookupWaves = Mutex<HashMap<[u8; 32], Weak<DirectoryLookupWave>>>;
 
@@ -450,7 +451,7 @@ pub struct StallVerdict {
 #[derive(Default, Clone, Copy)]
 struct StallEntry {
     unanswered: u32,
-    first_unix: u64,
+    first_elapsed_secs: u64,
     widen_until: u64,
     /// Widen windows opened since the last reply-circuit answer.
     widen_windows: u32,
@@ -469,24 +470,32 @@ struct StallEntry {
 /// verified `AuthAppDeliver`s. Tracked per receiver; a verified inbound clears
 /// the streak ([`note_answer`], hooked into the auth-deliver verify task).
 pub struct AnonSendStallTracker {
+    started: Instant,
     inner: Mutex<std::collections::HashMap<[u8; 32], StallEntry>>,
 }
 
 impl AnonSendStallTracker {
     pub fn new() -> Self {
         Self {
+            started: Instant::now(),
             inner: Mutex::new(std::collections::HashMap::new()),
         }
     }
 
     /// Record one more anonymous send toward `receiver` and judge the route.
-    pub fn note_send(&self, receiver: [u8; 32], now_unix: u64) -> StallVerdict {
+    pub fn note_send(&self, receiver: [u8; 32]) -> StallVerdict {
+        self.note_send_at(receiver, self.started.elapsed().as_secs())
+    }
+
+    // All stamps here are process elapsed seconds, never protocol/calendar
+    // timestamps. Only the tests exercise explicit elapsed values.
+    fn note_send_at(&self, receiver: [u8; 32], now_elapsed_secs: u64) -> StallVerdict {
         let mut m = self.inner.lock().unwrap_or_else(|p| p.into_inner());
         if m.len() >= MAX_STALL_ENTRIES
             && !m.contains_key(&receiver)
             && let Some(stalest) = m
                 .iter()
-                .min_by_key(|(_, e)| e.first_unix)
+                .min_by_key(|(_, e)| e.first_elapsed_secs)
                 .map(|(id, _)| *id)
         {
             m.remove(&stalest);
@@ -495,9 +504,9 @@ impl AnonSendStallTracker {
         // Gave up on this peer recently — rest (no widen) so a genuinely-dead
         // live path doesn't keep loading the node. Still count the send so the
         // streak is warm when the rest period ends.
-        if e.dormant_until > now_unix {
+        if e.dormant_until > now_elapsed_secs {
             if e.unanswered == 0 {
-                e.first_unix = now_unix;
+                e.first_elapsed_secs = now_elapsed_secs;
             }
             e.unanswered = e.unanswered.saturating_add(1);
             // Bounded RESOLVE PROBE while dormant (one cache invalidate per
@@ -512,9 +521,9 @@ impl AnonSendStallTracker {
             // widened onion bursts. `widen_until` is dead state inside
             // dormant (peek gates widen on `dormant_until <= now`), so it is
             // reused as the probe timer.
-            let probe = e.widen_until <= now_unix;
+            let probe = e.widen_until <= now_elapsed_secs;
             if probe {
-                e.widen_until = now_unix + ANON_SEND_WIDEN_SECS;
+                e.widen_until = now_elapsed_secs + ANON_SEND_WIDEN_SECS;
             }
             return StallVerdict {
                 widen: false,
@@ -529,10 +538,10 @@ impl AnonSendStallTracker {
             e.widen_until = 0;
         }
         if e.unanswered == 0 {
-            e.first_unix = now_unix;
+            e.first_elapsed_secs = now_elapsed_secs;
         }
         e.unanswered = e.unanswered.saturating_add(1);
-        if e.widen_until > now_unix {
+        if e.widen_until > now_elapsed_secs {
             // Already stalled this window: keep widening, no fresh invalidate.
             return StallVerdict {
                 widen: true,
@@ -540,14 +549,14 @@ impl AnonSendStallTracker {
             };
         }
         if e.unanswered >= ANON_SEND_STALL_THRESHOLD
-            && now_unix.saturating_sub(e.first_unix) >= ANON_SEND_STALL_MIN_SECS
+            && now_elapsed_secs.saturating_sub(e.first_elapsed_secs) >= ANON_SEND_STALL_MIN_SECS
         {
             e.widen_windows = e.widen_windows.saturating_add(1);
             if e.widen_windows > ANON_SEND_MAX_WIDEN_WINDOWS {
                 // Widened this many windows and still no reply-circuit answer —
                 // the live path is dead here, not flappy. Back off: the mailbox
                 // + wake path carries delivery without loading the node.
-                e.dormant_until = now_unix + ANON_SEND_DORMANT_SECS;
+                e.dormant_until = now_elapsed_secs + ANON_SEND_DORMANT_SECS;
                 e.widen_windows = 0;
                 e.widen_until = 0;
                 e.unanswered = 0;
@@ -556,7 +565,7 @@ impl AnonSendStallTracker {
                     invalidate_cache: false,
                 };
             }
-            e.widen_until = now_unix + ANON_SEND_WIDEN_SECS;
+            e.widen_until = now_elapsed_secs + ANON_SEND_WIDEN_SECS;
             return StallVerdict {
                 widen: true,
                 invalidate_cache: true,
@@ -576,7 +585,11 @@ impl AnonSendStallTracker {
     /// They still RIDE an active widen window — only reply-expecting sends
     /// drive the accounting, because their delivery-ACK returns over the
     /// sender's own reply circuit and is therefore a true me→R health probe.
-    pub fn peek(&self, receiver: &[u8; 32], now_unix: u64) -> StallVerdict {
+    pub fn peek(&self, receiver: &[u8; 32]) -> StallVerdict {
+        self.peek_at(receiver, self.started.elapsed().as_secs())
+    }
+
+    fn peek_at(&self, receiver: &[u8; 32], now_elapsed_secs: u64) -> StallVerdict {
         let m = self.inner.lock().unwrap_or_else(|p| p.into_inner());
         StallVerdict {
             // `dormant_until == 0` (never dormant, or cleared by the first
@@ -585,7 +598,7 @@ impl AnonSendStallTracker {
             // resolve-probe deadline, not a widen window.
             widen: m
                 .get(receiver)
-                .is_some_and(|e| e.dormant_until == 0 && e.widen_until > now_unix),
+                .is_some_and(|e| e.dormant_until == 0 && e.widen_until > now_elapsed_secs),
             invalidate_cache: false,
         }
     }
@@ -1379,24 +1392,46 @@ mod tests {
     }
 
     #[test]
+    fn stall_tracker_uses_elapsed_origin_zero() {
+        let t = AnonSendStallTracker::new();
+        let r = [6u8; 32];
+        assert!(!t.note_send_at(r, 0).widen);
+        assert!(!t.note_send_at(r, 1).widen);
+        assert!(!t.note_send_at(r, ANON_SEND_STALL_MIN_SECS - 1).widen);
+        let first = t.note_send_at(r, ANON_SEND_STALL_MIN_SECS);
+        assert!(first.widen && first.invalidate_cache);
+        assert!(
+            t.peek_at(&r, ANON_SEND_STALL_MIN_SECS + ANON_SEND_WIDEN_SECS - 1)
+                .widen
+        );
+        assert!(
+            !t.peek_at(&r, ANON_SEND_STALL_MIN_SECS + ANON_SEND_WIDEN_SECS)
+                .widen
+        );
+        t.note_answer(&r);
+        assert!(!t.peek(&r).widen);
+        assert!(!t.note_send(r).widen);
+    }
+
+    #[test]
     fn stall_tracker_trips_after_threshold_and_min_age() {
         let t = AnonSendStallTracker::new();
         let r = [7u8; 32];
         // Two quick sends: below the count threshold.
-        assert!(!t.note_send(r, 100).widen);
-        assert!(!t.note_send(r, 101).widen);
+        assert!(!t.note_send_at(r, 100).widen);
+        assert!(!t.note_send_at(r, 101).widen);
         // Third send but still inside the min-age window: not yet.
-        assert!(!t.note_send(r, 102).widen);
+        assert!(!t.note_send_at(r, 102).widen);
         // Past the min age with the streak intact: trips, invalidates once.
-        let v = t.note_send(r, 100 + ANON_SEND_STALL_MIN_SECS);
+        let v = t.note_send_at(r, 100 + ANON_SEND_STALL_MIN_SECS);
         assert!(v.widen && v.invalidate_cache);
         // Subsequent sends inside the window keep widening WITHOUT another
         // cache invalidation (bounds forced re-resolves).
-        let v2 = t.note_send(r, 101 + ANON_SEND_STALL_MIN_SECS);
+        let v2 = t.note_send_at(r, 101 + ANON_SEND_STALL_MIN_SECS);
         assert!(v2.widen && !v2.invalidate_cache);
         // After the widen window lapses and the streak persists, it re-trips
         // with a fresh invalidation.
-        let v3 = t.note_send(r, 102 + ANON_SEND_STALL_MIN_SECS + ANON_SEND_WIDEN_SECS);
+        let v3 = t.note_send_at(r, 102 + ANON_SEND_STALL_MIN_SECS + ANON_SEND_WIDEN_SECS);
         assert!(v3.widen && v3.invalidate_cache);
     }
 
@@ -1405,12 +1440,12 @@ mod tests {
         let t = AnonSendStallTracker::new();
         let r = [8u8; 32];
         for i in 0..5 {
-            t.note_send(r, 100 + i);
+            t.note_send_at(r, 100 + i);
         }
-        assert!(t.note_send(r, 100 + ANON_SEND_STALL_MIN_SECS + 5).widen);
+        assert!(t.note_send_at(r, 100 + ANON_SEND_STALL_MIN_SECS + 5).widen);
         // A verified inbound from the peer resets everything.
         t.note_answer(&r);
-        assert!(!t.note_send(r, 200 + ANON_SEND_STALL_MIN_SECS).widen);
+        assert!(!t.note_send_at(r, 200 + ANON_SEND_STALL_MIN_SECS).widen);
     }
 
     #[test]
@@ -1422,13 +1457,13 @@ mod tests {
         // gives up (dormant), so widen goes false.
         let mut now = 100u64;
         // Prime the streak past threshold + min-age so the first note_send trips.
-        t.note_send(r, now);
-        t.note_send(r, now + 1);
+        t.note_send_at(r, now);
+        t.note_send_at(r, now + 1);
         now += ANON_SEND_STALL_MIN_SECS;
         let mut widened = 0;
         let mut gave_up = false;
         for _ in 0..(ANON_SEND_MAX_WIDEN_WINDOWS + 2) {
-            let v = t.note_send(r, now);
+            let v = t.note_send_at(r, now);
             if v.widen {
                 widened += 1;
             } else {
@@ -1441,12 +1476,12 @@ mod tests {
         assert!(gave_up, "must stop widening after the window cap");
         // During the rest period peek does NOT widen even though a stale
         // widen_until might linger.
-        assert!(!t.peek(&r, now).widen);
+        assert!(!t.peek_at(&r, now).widen);
         // A reply-circuit answer clears the give-up state — widening can resume.
         t.note_answer(&r);
-        t.note_send(r, now);
-        t.note_send(r, now + 1);
-        let v = t.note_send(r, now + ANON_SEND_STALL_MIN_SECS);
+        t.note_send_at(r, now);
+        t.note_send_at(r, now + 1);
+        let v = t.note_send_at(r, now + ANON_SEND_STALL_MIN_SECS);
         assert!(v.widen, "a reply-circuit answer must re-enable widening");
     }
 
@@ -1457,20 +1492,20 @@ mod tests {
         // Any number of reply-less sends must never trip the verdict on their
         // own (a sync beacon every ~20s is legitimately unanswered).
         for i in 0..50 {
-            assert!(!t.peek(&r, 100 + i).widen);
+            assert!(!t.peek_at(&r, 100 + i).widen);
         }
         // Reply-expecting sends drive the accounting as before…
         for i in 0..3 {
-            t.note_send(r, 200 + i);
+            t.note_send_at(r, 200 + i);
         }
-        assert!(t.note_send(r, 200 + ANON_SEND_STALL_MIN_SECS).widen);
+        assert!(t.note_send_at(r, 200 + ANON_SEND_STALL_MIN_SECS).widen);
         // …and once tripped, reply-less sends RIDE the widen window via peek.
-        let v = t.peek(&r, 201 + ANON_SEND_STALL_MIN_SECS);
+        let v = t.peek_at(&r, 201 + ANON_SEND_STALL_MIN_SECS);
         assert!(v.widen && !v.invalidate_cache);
         // After the window lapses with no further reply-expecting sends, peek
         // returns to normal (no self-re-tripping).
         assert!(
-            !t.peek(
+            !t.peek_at(
                 &r,
                 200 + ANON_SEND_STALL_MIN_SECS + ANON_SEND_WIDEN_SECS + 1
             )
@@ -1484,40 +1519,40 @@ mod tests {
         let r = [12u8; 32];
         // Drive into dormant: prime + exhaust the widen-window cap.
         let mut now = 100u64;
-        t.note_send(r, now);
-        t.note_send(r, now + 1);
+        t.note_send_at(r, now);
+        t.note_send_at(r, now + 1);
         now += ANON_SEND_STALL_MIN_SECS;
         for _ in 0..=ANON_SEND_MAX_WIDEN_WINDOWS {
-            t.note_send(r, now);
+            t.note_send_at(r, now);
             now += ANON_SEND_WIDEN_SECS + 1;
         }
         // We are dormant. The FIRST dormant send probes (cache invalidate, so
         // the next send re-compares fresh replicas — a receiver that came back
         // republishes within seconds and the route heals immediately) but
         // never widens.
-        let v = t.note_send(r, now);
+        let v = t.note_send_at(r, now);
         assert!(!v.widen && v.invalidate_cache, "first dormant send probes");
         // Further sends inside the same probe window stay fully quiet.
-        let v = t.note_send(r, now + 1);
+        let v = t.note_send_at(r, now + 1);
         assert!(!v.widen && !v.invalidate_cache);
-        let v = t.note_send(r, now + ANON_SEND_WIDEN_SECS - 1);
+        let v = t.note_send_at(r, now + ANON_SEND_WIDEN_SECS - 1);
         assert!(!v.widen && !v.invalidate_cache);
         // Next window → next probe. Bounded: one resolve per window, not one
         // per send.
-        let v = t.note_send(r, now + ANON_SEND_WIDEN_SECS + 1);
+        let v = t.note_send_at(r, now + ANON_SEND_WIDEN_SECS + 1);
         assert!(!v.widen && v.invalidate_cache, "one probe per window");
         // peek during dormant must not mistake the borrowed probe timer for an
         // active widen window.
-        assert!(!t.peek(&r, now + ANON_SEND_WIDEN_SECS + 2).widen);
+        assert!(!t.peek_at(&r, now + ANON_SEND_WIDEN_SECS + 2).widen);
         // After dormant expires, the leftover probe deadline must not
         // masquerade as a widen window for reply-LESS sends (peek).
         let after = now + ANON_SEND_DORMANT_SECS + 1;
-        assert!(!t.peek(&r, after).widen);
+        assert!(!t.peek_at(&r, after).widen);
         // The dormant-counted streak is deliberately kept WARM: the first
         // reply-expecting send after the rest period trips a fresh widen
         // window immediately (with a fresh re-resolve), instead of waiting
         // out threshold + min-age again.
-        let v = t.note_send(r, after);
+        let v = t.note_send_at(r, after);
         assert!(
             v.widen && v.invalidate_cache,
             "post-dormant send retries promptly on a warm streak"
