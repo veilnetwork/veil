@@ -19,15 +19,13 @@
 //! Doze with the app "foregrounded", screen-off freezes, anything where the OS
 //! stopped the process without a lifecycle transition.
 //!
-//! The suspension signal is the divergence itself: sample `(Instant,
-//! SystemTime)` as a pair on a short cadence, and compare how far each clock
-//! moved since the previous pair. Awake, Δwall ≈ Δmono within NTP-slew noise.
-//! Across a suspension Δwall runs AHEAD of Δmono by exactly the sleep length —
-//! there is no other mechanism that moves the two clocks apart by tens of
-//! seconds. Wall-clock going BACKWARD (operator set the clock, NTP step) is
-//! not a suspension and is ignored; forward steps big enough to trip the
-//! threshold fire a spurious recovery, which is safe — every consumer of the
-//! recovery is an idempotent "run your next tick now" nudge.
+//! The suspension signal is the difference between OS awake-only and
+//! sleep-inclusive elapsed clocks. Linux/Android, Apple platforms and Windows
+//! supply both; their deltas are independent of user/NTP calendar changes.
+//! On other platforms the former Instant/wall heuristic remains a best-effort
+//! fallback, but a forward wall step there is only a suspected suspension.
+//! A failed read on a supported platform retains the native baseline rather
+//! than switching to a different clock domain mid-interval.
 //!
 //! Recovery fans out to the mechanisms the runtime already owns:
 //! * a synthetic `SESSIONS_CHANGED` on the event bus — the rendezvous-recipient
@@ -51,6 +49,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime};
 
 use veil_observability::NodeLogger;
+use veil_util::suspend_clock::{self, SuspendClockSample};
 
 /// How often the maintenance loop samples the clock pair. Short enough that a
 /// resume is noticed within one office-elevator ride; long enough to be free.
@@ -58,15 +57,13 @@ use veil_observability::NodeLogger;
 /// (seeds) to minutes, and the detector's latency should not ride along.
 pub(crate) const SUSPENSION_SAMPLE_INTERVAL: Duration = Duration::from_secs(15);
 
-/// Minimum wall-ahead-of-monotonic divergence that counts as a suspension.
-/// NTP slew moves the wall clock by milliseconds per sample; scheduler delay
-/// on a loaded device by tens more. 30 s is orders of magnitude above both,
-/// and a sleep shorter than that expires nothing the next periodic tick
-/// wouldn't refresh anyway.
+/// Minimum sleep-inclusive versus awake elapsed divergence that counts as suspension.
+/// Thirty seconds is far above the sampling resolution and the maximum
+/// bracketed read span. A shorter sleep expires nothing the next periodic
+/// tick wouldn't refresh anyway.
 pub(crate) const DEFAULT_SUSPENSION_GAP_THRESHOLD: Duration = Duration::from_secs(30);
 
-/// Pure detection core: given how far each clock moved since the previous
-/// sample, was there a suspension?
+/// Fallback detection core for platforms without the OS elapsed clock pair.
 ///
 /// `delta_wall_ms` is signed because the wall clock is allowed to move
 /// backward (operator, NTP step); that is never a suspension. Returns the gap
@@ -88,44 +85,93 @@ pub(crate) fn detect(
     }
 }
 
-/// Thin stateful wrapper over [`detect`]: holds the last sampled clock pair
-/// and rebaselines on EVERY sample, so one suspension fires exactly once —
-/// the sample that detects it is also the baseline the next sample is judged
-/// against. No I/O, no globals; the caller supplies both clocks.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum SuspensionSource {
+    OsElapsed,
+    WallFallback,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct SuspensionGap {
+    pub duration: Duration,
+    pub source: SuspensionSource,
+}
+
+/// Local read-only timing state, never shared with certificate or signed
+/// record timestamps. Each source has its own baseline.
 pub(crate) struct SuspensionWatch {
     threshold: Duration,
-    last: Option<(Instant, SystemTime)>,
+    last_native: Option<SuspendClockSample>,
+    last_fallback: Option<(Instant, SystemTime)>,
 }
 
 impl SuspensionWatch {
     pub(crate) fn new(threshold: Duration) -> Self {
         Self {
             threshold,
-            last: None,
+            last_native: None,
+            last_fallback: None,
         }
     }
 
-    /// Feed one clock-pair sample. `Some(gap)` when a suspension of at least
-    /// the threshold happened since the PREVIOUS sample; `None` on the first
-    /// sample (no baseline yet), on ordinary passage of time, and on a
-    /// backward wall step.
-    pub(crate) fn sample(&mut self, now_mono: Instant, now_wall: SystemTime) -> Option<Duration> {
-        let (prev_mono, prev_wall) = self.last.replace((now_mono, now_wall))?;
+    /// Supported platforms never read the calendar for this decision. Skip
+    /// a failed native sample and keep the previous good baseline.
+    pub(crate) fn sample_now(&mut self) -> Option<SuspensionGap> {
+        self.sample_from(suspend_clock::SUPPORTED, suspend_clock::sample, || {
+            (Instant::now(), SystemTime::now())
+        })
+    }
+
+    fn sample_from(
+        &mut self,
+        native_supported: bool,
+        native: impl FnOnce() -> Option<SuspendClockSample>,
+        fallback: impl FnOnce() -> (Instant, SystemTime),
+    ) -> Option<SuspensionGap> {
+        if native_supported {
+            self.sample_native(native()?)
+        } else {
+            let (mono, wall) = fallback();
+            self.sample_fallback(mono, wall)
+        }
+    }
+
+    fn sample_native(&mut self, now: SuspendClockSample) -> Option<SuspensionGap> {
+        let previous = self.last_native.replace(now)?;
+        let awake = now.awake.checked_sub(previous.awake)?;
+        let total = now
+            .including_suspend
+            .checked_sub(previous.including_suspend)?;
+        let duration = total.checked_sub(awake)?;
+        (duration >= self.threshold).then_some(SuspensionGap {
+            duration,
+            source: SuspensionSource::OsElapsed,
+        })
+    }
+
+    fn sample_fallback(
+        &mut self,
+        now_mono: Instant,
+        now_wall: SystemTime,
+    ) -> Option<SuspensionGap> {
+        let (prev_mono, prev_wall) = self.last_fallback.replace((now_mono, now_wall))?;
         let delta_mono = now_mono.saturating_duration_since(prev_mono);
         let delta_wall_ms = match now_wall.duration_since(prev_wall) {
             Ok(d) => d.as_millis().min(i64::MAX as u128) as i64,
-            // Wall clock moved backward by `e.duration()`.
             Err(e) => -(e.duration().as_millis().min(i64::MAX as u128) as i64),
         };
-        detect(delta_mono, delta_wall_ms, self.threshold)
+        detect(delta_mono, delta_wall_ms, self.threshold).map(|duration| SuspensionGap {
+            duration,
+            source: SuspensionSource::WallFallback,
+        })
     }
 }
 
 /// Fan a detected suspension out to the runtime's existing recovery levers.
 ///
 /// Everything here is a "run your next tick now" nudge to a loop that already
-/// exists, so firing spuriously (laptop sleep, a big forward NTP step) costs
-/// one round of work each loop was going to do anyway:
+/// exists, so even a spurious wall-fallback observation costs one round of
+/// work each loop was going to do anyway:
 ///
 /// * The synthetic `SESSIONS_CHANGED` mirrors the one `SessionGuard::drop`
 ///   publishes (same `u16` live-count payload) — the rendezvous-recipient
@@ -141,7 +187,7 @@ impl SuspensionWatch {
 ///   `connectivity_gain.rs`).
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn fire_suspension_recovery(
-    gap: Duration,
+    gap: SuspensionGap,
     live_session_count: usize,
     event_bus: &veil_ipc::EventBus,
     mlkem_republish_now: &tokio::sync::Notify,
@@ -152,10 +198,13 @@ pub(crate) fn fire_suspension_recovery(
     logger.info(
         "runtime.suspension.detected",
         format!(
-            "gap={}s — wall clock ran ahead of CLOCK_MONOTONIC since the last \
-             sample; the network has been expiring us the whole time. Forcing \
-             rendezvous re-registration + identity/DHT republish + redial wake",
-            gap.as_secs(),
+            "gap={}s source={} — forcing rendezvous re-registration + \
+             identity/DHT republish + redial wake",
+            gap.duration.as_secs(),
+            match gap.source {
+                SuspensionSource::OsElapsed => "os-elapsed",
+                SuspensionSource::WallFallback => "wall-fallback",
+            },
         ),
     );
     // (a) Rendezvous re-registration: the recipient task's event arm calls
@@ -220,19 +269,103 @@ mod tests {
         let mut watch = SuspensionWatch::new(THRESHOLD);
 
         // First sample: nothing to compare against.
-        assert_eq!(watch.sample(t0, w0), None);
+        assert_eq!(watch.sample_fallback(t0, w0), None);
 
         // 15 s of honest time, then a 10-minute sleep: the next sample sees
         // wall 10 min ahead of monotonic.
         let t1 = t0 + Duration::from_secs(15);
         let w1 = w0 + Duration::from_secs(15 + 600);
-        assert_eq!(watch.sample(t1, w1), Some(Duration::from_secs(600)));
+        assert_eq!(
+            watch.sample_fallback(t1, w1),
+            Some(SuspensionGap {
+                duration: Duration::from_secs(600),
+                source: SuspensionSource::WallFallback
+            })
+        );
 
         // The detecting sample became the new baseline: the very next sample
         // sees only its own 15 s of honest time and must NOT re-fire.
         let t2 = t1 + Duration::from_secs(15);
         let w2 = w1 + Duration::from_secs(15);
-        assert_eq!(watch.sample(t2, w2), None);
+        assert_eq!(watch.sample_fallback(t2, w2), None);
+    }
+
+    fn elapsed_sample(awake: u64, total: u64) -> SuspendClockSample {
+        SuspendClockSample {
+            awake: Duration::from_secs(awake),
+            including_suspend: Duration::from_secs(total),
+        }
+    }
+
+    #[test]
+    fn native_sleep_detection_ignores_calendar_steps_and_detects_real_sleep() {
+        let start = Instant::now();
+        let calendar = SystemTime::UNIX_EPOCH + Duration::from_secs(1_800_000_000);
+        for magnitude in [120, 300, 1800, 3600, 86400, 365 * 86400, 3650 * 86400] {
+            for forward in [false, true] {
+                let mut watch = SuspensionWatch::new(THRESHOLD);
+                let mut wall_reads = 0;
+                let mut observe = |awake: u64, total: u64, elapsed: u64, corrected: bool| {
+                    watch.sample_from(
+                        true,
+                        || Some(elapsed_sample(awake, total)),
+                        || {
+                            wall_reads += 1;
+                            let wall = calendar + Duration::from_secs(elapsed);
+                            let wall = if !corrected {
+                                wall
+                            } else if forward {
+                                wall + Duration::from_secs(magnitude)
+                            } else {
+                                wall - Duration::from_secs(magnitude)
+                            };
+                            (start + Duration::from_secs(elapsed), wall)
+                        },
+                    )
+                };
+                assert_eq!(observe(10_000, 19_000, 0, false), None);
+                // Merely changing the clock must not trigger network recovery.
+                assert_eq!(observe(10_015, 19_015, 15, true), None);
+                // Reverse correction while actually sleeping cannot conceal it.
+                assert_eq!(
+                    observe(10_030, 19_630, 30, false),
+                    Some(SuspensionGap {
+                        duration: Duration::from_secs(600),
+                        source: SuspensionSource::OsElapsed,
+                    }),
+                );
+                assert_eq!(observe(10_045, 19_645, 45, false), None);
+                assert_eq!(wall_reads, 0);
+            }
+        }
+    }
+
+    #[test]
+    fn native_clock_read_failure_retains_baseline_without_wall_fallback() {
+        let mut watch = SuspensionWatch::new(THRESHOLD);
+        let fallback = || panic!("must not use calendar on a supported platform");
+        assert_eq!(
+            watch.sample_from(true, || Some(elapsed_sample(100, 200)), fallback),
+            None
+        );
+        assert_eq!(watch.sample_from(true, || None, fallback), None);
+        assert_eq!(
+            watch.sample_from(true, || Some(elapsed_sample(130, 330)), fallback),
+            Some(SuspensionGap {
+                duration: Duration::from_secs(100),
+                source: SuspensionSource::OsElapsed,
+            }),
+        );
+        // A reset rebaselines; the next ordinary sample does not inherit age.
+        assert_eq!(watch.sample_native(elapsed_sample(1, 1)), None);
+        assert_eq!(watch.sample_native(elapsed_sample(16, 16)), None);
+        assert_eq!(
+            watch.sample_native(elapsed_sample(31, 61)),
+            Some(SuspensionGap {
+                duration: THRESHOLD,
+                source: SuspensionSource::OsElapsed,
+            }),
+        );
     }
 
     #[tokio::test]
@@ -253,7 +386,10 @@ mod tests {
         tokio::task::yield_now().await;
 
         fire_suspension_recovery(
-            Duration::from_secs(120),
+            SuspensionGap {
+                duration: Duration::from_secs(120),
+                source: SuspensionSource::OsElapsed,
+            },
             3,
             &event_bus,
             &mlkem,

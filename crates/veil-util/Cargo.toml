@@ -44,6 +44,9 @@ windows-sys = { version = "0.59", features = [
     "Win32_Security_Authorization",
     "Win32_Storage_FileSystem",
     "Win32_System_Threading",
+    # Independent awake/sleep-inclusive elapsed clocks.
+    "Win32_System_SystemInformation",
+    "Win32_System_WindowsProgramming",
 ] }
 
 [dev-dependencies]

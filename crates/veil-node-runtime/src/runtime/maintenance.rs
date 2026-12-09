@@ -358,10 +358,7 @@ impl NodeRuntime {
                             last_ratchet_snapshot = Some(ratchet_counts);
                             event_bus_for_suspension.publish(veil_proto::ipc::ratchet_diagnostic_event(ratchet_counts));
                         }
-                        if let Some(gap) = suspension_watch.sample(
-                            std::time::Instant::now(),
-                            std::time::SystemTime::now(),
-                        ) {
+                        if let Some(gap) = suspension_watch.sample_now() {
                             let live_count = lock!(live_sessions).len();
                             super::suspension_watch::fire_suspension_recovery(
                                 gap,

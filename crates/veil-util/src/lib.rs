@@ -8,6 +8,7 @@ pub mod diagnostic_clock;
 pub mod discovery_network;
 pub mod operator_trace;
 pub mod sealed_trace;
+pub mod suspend_clock;
 
 /// Cross-platform mlocked-bytes primitive for secret-key allocations.
 /// See [`mlock::MlockedBytes`].
