@@ -72,12 +72,9 @@ use veil_proto::{
     header::FrameHeader,
 };
 
-/// Unix seconds for circuit install/touch/GC timestamps (best-effort clock).
-fn circuit_now_unix() -> u64 {
-    std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|d| d.as_secs())
-        .unwrap_or(0)
+/// Process-local elapsed seconds for circuit lifecycle timestamps.
+fn circuit_now_tick() -> u64 {
+    veil_anonymity::circuit_clock::now_secs()
 }
 
 #[derive(Default)]
@@ -995,7 +992,7 @@ impl FrameDispatcher {
             Ok(p) => p,
             Err(_) => return DispatchResult::NoResponse, // bad/foreign setup — drop
         };
-        let now = circuit_now_unix();
+        let now = circuit_now_tick();
         let prev_link = *node_id.as_bytes();
         match peeled {
             veil_anonymity::circuit_setup::SetupPeelResult::Forward {
@@ -1208,7 +1205,7 @@ impl FrameDispatcher {
         };
         circuit_data_diag(|d| d.rx = d.rx.saturating_add(1));
         let link = *node_id.as_bytes();
-        let now = circuit_now_unix();
+        let now = circuit_now_tick();
 
         // Relay paths — only if this node carries others' circuits (a receive-
         // only service has no relay table but still ORIGINATES below). Layers are
@@ -1490,7 +1487,7 @@ impl FrameDispatcher {
                     circuit_data_diag(|d| d.origin_open_ok = d.origin_open_ok.saturating_add(1));
                     // Only a cell that OPENED counts: it is what starts a reply
                     // circuit's served linger, after which we tear it down.
-                    origin.mark_returned(circuit_now_unix());
+                    origin.mark_returned(circuit_now_tick());
                     // onion-stream Phase 1c: a return cell on a REGISTERED stream
                     // circuit is delivered to its channel; any other id is a sealed
                     // introduce R forwarded down the circuit (path unchanged — no
@@ -1692,7 +1689,7 @@ impl FrameDispatcher {
                 .unwrap_or_else(|p| p.into_inner())
                 .accept(keepalive.seq)
         {
-            state.touch(circuit_now_unix());
+            state.touch(circuit_now_tick());
         }
         DispatchResult::NoResponse
     }
@@ -1868,7 +1865,7 @@ impl FrameDispatcher {
                     // under pressure, the rendezvous registry keeps its own
                     // Arc to this state and return-forwarding never consults
                     // the table, so its introduces keep flowing.
-                    circuit.mark_served(circuit_now_unix());
+                    circuit.mark_served(circuit_now_tick());
                     self.logger.debug(
                         "anonymity.relay_chain.introduce.circuit_forwarded",
                         format!(
@@ -3125,7 +3122,7 @@ mod tests {
         let registry = std::sync::Arc::new(CircuitRendezvousRegistry::new());
         d.circuit_table = Some(table.clone());
         d.circuit_rendezvous = Some(registry.clone());
-        let now = super::circuit_now_unix();
+        let now = super::circuit_now_tick();
         let old = now - DEFAULT_SUBSCRIPTION_TTL_SECS - 1;
         let prev = [0xEE; 32];
         let state = table
@@ -3185,7 +3182,7 @@ mod tests {
             forged[8] ^= 1;
             d.dispatch_relay_chain(&header, &forged, NodeId::from(prev));
             d.dispatch_relay_chain(&header, &body, NodeId::from([0x33; 32]));
-            assert_eq!(*state.last_seen_unix.lock().unwrap(), old);
+            assert_eq!(*state.last_seen_tick.lock().unwrap(), old);
         }
         d.dispatch_relay_chain(&header, &body, NodeId::from(prev));
         assert_eq!(table.gc(now), 0, "the owning circuit is still live");
@@ -3340,11 +3337,11 @@ mod tests {
                 circuit_keys: vec![r_key],
                 first_hop: r_id,
                 origin_circuit_id: origin_cid,
-                created_unix: 0,
-                last_sent_unix: Default::default(),
+                created_tick: 0,
+                last_sent_tick: Default::default(),
                 confirmed: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
                 is_reply: false,
-                last_return_unix: std::sync::Arc::default(),
+                last_return_tick: std::sync::Arc::default(),
             }));
 
         // The sealed introduce the sender produced (sealed to OUR anonymity key).
@@ -3411,7 +3408,7 @@ mod tests {
             .unwrap();
         assert_ne!(
             origin
-                .last_return_unix
+                .last_return_tick
                 .load(std::sync::atomic::Ordering::Relaxed),
             0
         );
@@ -3451,11 +3448,11 @@ mod tests {
                 circuit_keys: vec![r_key],
                 first_hop: r_id,
                 origin_circuit_id: origin_cid,
-                created_unix: 0,
-                last_sent_unix: Default::default(),
+                created_tick: 0,
+                last_sent_tick: Default::default(),
                 confirmed: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
                 is_reply: false,
-                last_return_unix: std::sync::Arc::default(),
+                last_return_tick: std::sync::Arc::default(),
             }));
 
         // Register a byte-stream sink for this circuit (what open_data_circuit does).
@@ -3532,11 +3529,11 @@ mod tests {
                 circuit_keys: vec![r_key],
                 first_hop: r_id,
                 origin_circuit_id: origin_cid,
-                created_unix: 0,
-                last_sent_unix: Default::default(),
+                created_tick: 0,
+                last_sent_tick: Default::default(),
                 confirmed: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
                 is_reply: false,
-                last_return_unix: std::sync::Arc::default(),
+                last_return_tick: std::sync::Arc::default(),
             }));
         let (tx, mut rx) = tokio::sync::mpsc::channel::<Vec<u8>>(16);
         d.stream_recv.lock().unwrap().insert(origin_cid, tx);
@@ -3921,7 +3918,7 @@ mod tests {
         let state = table
             .lookup_forward(&recv_hop, recv_cid)
             .expect("binding installed");
-        assert_eq!(state.last_served_unix(), 0, "not served before any forward");
+        assert_eq!(state.last_served_tick(), 0, "not served before any forward");
 
         // Slice 1: a forwarded introduce marks the binding served.
         let intro1 = IntroducePayload {
@@ -3933,7 +3930,7 @@ mod tests {
             d.try_forward_introduce_via_circuit(&intro1),
             CircuitIntroduceForward::Forwarded
         ));
-        let served1 = state.last_served_unix();
+        let served1 = state.last_served_tick();
         assert!(
             served1 > 0,
             "forwarded introduce must mark the binding served"
@@ -3953,7 +3950,7 @@ mod tests {
         ));
         recv_rx.try_recv().expect("slice 2 sent down the circuit");
         assert!(
-            state.last_served_unix() >= served1,
+            state.last_served_tick() >= served1,
             "forward re-arms the clock"
         );
 
@@ -3971,7 +3968,7 @@ mod tests {
                 &pressure,
                 recv_hop,
                 None,
-                state.last_served_unix() + SERVED_LINGER_SECS,
+                state.last_served_tick() + SERVED_LINGER_SECS,
             )
             .expect("served slot must yield to a new install under pressure");
         assert!(
@@ -4015,11 +4012,11 @@ mod tests {
                 circuit_keys: vec![[0x33u8; 32]],
                 first_hop: r_id,
                 origin_circuit_id: origin_cid,
-                created_unix: 0,
-                last_sent_unix: Default::default(),
+                created_tick: 0,
+                last_sent_tick: Default::default(),
                 confirmed: std::sync::Arc::clone(&confirmed),
                 is_reply: false,
-                last_return_unix: std::sync::Arc::default(),
+                last_return_tick: std::sync::Arc::default(),
             }));
         assert!(!confirmed.load(std::sync::atomic::Ordering::Relaxed));
 
@@ -4077,11 +4074,11 @@ mod tests {
                     circuit_keys: vec![terminus_key],
                     first_hop: r_id,
                     origin_circuit_id: origin_cid,
-                    created_unix: 0,
-                    last_sent_unix: Default::default(),
+                    created_tick: 0,
+                    last_sent_tick: Default::default(),
                     confirmed: std::sync::Arc::clone(&confirmed),
                     is_reply: false,
-                    last_return_unix: std::sync::Arc::default(),
+                    last_return_tick: std::sync::Arc::default(),
                 }));
 
             let body = CircuitBuiltPayload {

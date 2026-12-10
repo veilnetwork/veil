@@ -39,12 +39,12 @@ pub struct OriginCircuit {
     pub first_hop: Link,
     /// Circuit id on the originator↔first-hop link — return cells carry it.
     pub origin_circuit_id: CircuitId,
-    /// Build time (unix secs) for idle GC / rotation.
-    pub created_unix: u64,
+    /// Build time (local elapsed seconds) for idle GC / rotation.
+    pub created_tick: u64,
     /// Last successful local DATA/keepalive handoff. Shared with the data
     /// handle, so idle GC does not discard a busy persistent circuit. Remote
     /// return traffic cannot renew this clock; replies retain their hard cap.
-    pub last_sent_unix: Arc<std::sync::atomic::AtomicU64>,
+    pub last_sent_tick: Arc<std::sync::atomic::AtomicU64>,
     /// Establishment confirmation (diff-audit Δ2-d): set when the terminus's
     /// `CircuitBuilt` ACK reaches the originator, proving the whole path is up.
     /// `Arc<AtomicBool>` so it survives the table's `Arc<OriginCircuit>` sharing.
@@ -58,10 +58,10 @@ pub struct OriginCircuit {
     /// verified inbound only proves them→us). The sender-side stall detector
     /// keys off this. False for hosted-service / data circuits.
     pub is_reply: bool,
-    /// When the last return cell came down this circuit (unix secs), 0 if none
+    /// When the last return cell came down this circuit (local elapsed seconds), 0 if none
     /// has. Drives when a reply circuit is torn down: see
     /// [`reply_circuit_teardown_due`].
-    pub last_return_unix: std::sync::Arc<std::sync::atomic::AtomicU64>,
+    pub last_return_tick: std::sync::Arc<std::sync::atomic::AtomicU64>,
     /// Size of every data cell on this circuit — the number the originator
     /// chose and put in the setup, so every send down it pads to the same
     /// quantum the hops are enforcing.
@@ -94,20 +94,20 @@ impl OriginCircuit {
         self.confirmed.load(std::sync::atomic::Ordering::Relaxed)
     }
 
-    /// Record that a return cell came down this circuit at `now_unix`.
-    pub fn mark_returned(&self, now_unix: u64) {
-        self.last_return_unix
-            .fetch_max(now_unix, std::sync::atomic::Ordering::Relaxed);
+    /// Record that a return cell came down this circuit at `now_tick`.
+    pub fn mark_returned(&self, now_tick: u64) {
+        self.last_return_tick
+            .fetch_max(now_tick, std::sync::atomic::Ordering::Relaxed);
     }
 
     /// Whether this is a reply circuit its originator should now tear down.
-    pub fn teardown_due(&self, now_unix: u64) -> bool {
+    pub fn teardown_due(&self, now_tick: u64) -> bool {
         self.is_reply
             && reply_circuit_teardown_due(
-                self.created_unix,
-                self.last_return_unix
+                self.created_tick,
+                self.last_return_tick
                     .load(std::sync::atomic::Ordering::Relaxed),
-                now_unix,
+                now_tick,
             )
     }
 
@@ -194,7 +194,7 @@ pub fn build_origin_circuit(
     hops: &[OriginHop],
     cell: CircuitCellBytes,
     terminus_payload: &[u8],
-    now_unix: u64,
+    now_tick: u64,
 ) -> Result<(Vec<u8>, OriginCircuit), CircuitError> {
     if hops.is_empty() {
         return Err(CircuitError::NoHops);
@@ -225,11 +225,11 @@ pub fn build_origin_circuit(
         circuit_keys: keys,
         first_hop: hops[0].node_id,
         origin_circuit_id: cids[0],
-        created_unix: now_unix,
-        last_sent_unix: Default::default(),
+        created_tick: now_tick,
+        last_sent_tick: Default::default(),
         confirmed: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
         is_reply: false, // callers building a REPLY circuit set this afterwards
-        last_return_unix: std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0)),
+        last_return_tick: std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0)),
         cell_bytes: cell,
     };
     Ok((setup, origin))
@@ -251,9 +251,9 @@ pub const REPLY_CIRCUIT_SERVED_LINGER_SECS: u64 = crate::circuit_table::SERVED_L
 /// path instead of the reply block.
 pub const REPLY_CIRCUIT_UNSERVED_LIFETIME_SECS: u64 = 120;
 
-/// Whether a reply circuit built at `created_unix`, whose last return cell
-/// came at `last_return_unix` (0 = none), is due to be torn down at
-/// `now_unix`.
+/// Whether a reply circuit built at `created_tick`, whose last return cell
+/// came at `last_return_tick` (0 = none), is due to be torn down at
+/// `now_tick`.
 ///
 /// Why the originator tears them down at all: one reply circuit is built per
 /// reply-expecting send, and nobody else ends it. The terminus reclaims a
@@ -269,11 +269,11 @@ pub const REPLY_CIRCUIT_UNSERVED_LIFETIME_SECS: u64 = 120;
 /// originator frees every hop on the path.
 ///
 /// [`SERVED_LINGER_SECS`]: crate::circuit_table::SERVED_LINGER_SECS
-pub fn reply_circuit_teardown_due(created_unix: u64, last_return_unix: u64, now_unix: u64) -> bool {
-    if last_return_unix != 0 {
-        now_unix.saturating_sub(last_return_unix) >= REPLY_CIRCUIT_SERVED_LINGER_SECS
+pub fn reply_circuit_teardown_due(created_tick: u64, last_return_tick: u64, now_tick: u64) -> bool {
+    if last_return_tick != 0 {
+        now_tick.saturating_sub(last_return_tick) >= REPLY_CIRCUIT_SERVED_LINGER_SECS
     } else {
-        now_unix.saturating_sub(created_unix) >= REPLY_CIRCUIT_UNSERVED_LIFETIME_SECS
+        now_tick.saturating_sub(created_tick) >= REPLY_CIRCUIT_UNSERVED_LIFETIME_SECS
     }
 }
 
@@ -324,7 +324,7 @@ impl OriginCircuitTable {
             let victim = g
                 .iter()
                 .filter(|(_, c)| c.is_reply)
-                .min_by_key(|(_, c)| c.created_unix)
+                .min_by_key(|(_, c)| c.created_tick)
                 .map(|(k, _)| *k);
             match victim {
                 Some(k) => {
@@ -353,18 +353,18 @@ impl OriginCircuitTable {
             .remove(&(*first_hop, circuit_id));
     }
 
-    pub fn gc(&self, now_unix: u64) -> usize {
+    pub fn gc(&self, now_tick: u64) -> usize {
         let mut g = self.inner.lock().unwrap_or_else(|p| p.into_inner());
         let ttl = self.ttl_secs;
         let before = g.len();
         g.retain(|_, c| {
             let last_used = if c.is_reply {
-                c.created_unix
+                c.created_tick
             } else {
-                c.created_unix
-                    .max(c.last_sent_unix.load(std::sync::atomic::Ordering::Relaxed))
+                c.created_tick
+                    .max(c.last_sent_tick.load(std::sync::atomic::Ordering::Relaxed))
             };
-            let keep = now_unix.saturating_sub(last_used) < ttl;
+            let keep = now_tick.saturating_sub(last_used) < ttl;
             if !keep {
                 // A retained data handle must repair instead of continuing to
                 // send on a path whose return keys are no longer in the table.
@@ -545,7 +545,7 @@ mod tests {
         // This clock belongs to persistent DATA, not the lifetime of a
         // one-shot reply, even if a future caller happens to share it.
         origin
-            .last_sent_unix
+            .last_sent_tick
             .store(1000, std::sync::atomic::Ordering::Relaxed);
         assert!(table.insert(Arc::new(origin)));
         assert_eq!(table.gc(400), 1);

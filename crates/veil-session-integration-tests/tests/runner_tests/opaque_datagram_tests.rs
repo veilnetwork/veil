@@ -942,11 +942,11 @@ async fn runner_circuit_datagrams_over_real_quic(
                     circuit_keys: vec![circuit_key],
                     first_hop: [1; 32],
                     origin_circuit_id: id,
-                    created_unix: 0,
-                    last_sent_unix: Default::default(),
+                    created_tick: 0,
+                    last_sent_tick: Default::default(),
                     confirmed: Arc::default(),
                     is_reply: false,
-                    last_return_unix: Arc::default(),
+                    last_return_tick: Arc::default(),
                 }));
             let (recv_tx, recv_rx) = mpsc::channel(32);
             dispatcher.stream_recv.lock().unwrap().insert(id, recv_tx);
@@ -1150,11 +1150,11 @@ async fn duplex_children_through_neutral_relay(rotate: bool) {
                     }],
                     first_hop: relay_id,
                     origin_circuit_id: cid,
-                    created_unix: 0,
-                    last_sent_unix: Default::default(),
+                    created_tick: 0,
+                    last_sent_tick: Default::default(),
                     confirmed: Arc::default(),
                     is_reply: false,
-                    last_return_unix: Arc::default(),
+                    last_return_tick: Arc::default(),
                 }));
             let (tx, rx) = mpsc::channel(32);
             endpoint.stream_recv.lock().unwrap().insert(cid, tx);

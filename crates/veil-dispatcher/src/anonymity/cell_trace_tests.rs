@@ -88,7 +88,7 @@ fn exercise(dir: &Path) {
     .into();
     let rt = CircuitTable::new();
     let r_state = rt
-        .install(&install(33, 0, [2; 32]), middle, None, circuit_now_unix())
+        .install(&install(33, 0, [2; 32]), middle, None, circuit_now_tick())
         .unwrap();
     let mut r_tx = SessionTxRegistry::new();
     let mut to_middle = r_tx.register(NodeId::from(middle));
@@ -108,7 +108,7 @@ fn exercise(dir: &Path) {
         &install(11, 33, [1; 32]),
         phone,
         Some(rendezvous),
-        circuit_now_unix(),
+        circuit_now_tick(),
     )
     .unwrap();
     m.circuit_table = Some(mt);

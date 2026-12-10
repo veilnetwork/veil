@@ -7431,10 +7431,7 @@ async fn building_a_reply_circuit_schedules_its_teardown() {
     let circuit_id = circuit_id.expect("the reply circuit is in the origin table");
 
     // Its answer came long enough ago that the first poll finds it due.
-    let now = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .unwrap()
-        .as_secs();
+    let now = veil_anonymity::circuit_clock::now_secs();
     origin_table.for_each(|c| c.mark_returned(now - REPLY_CIRCUIT_SERVED_LINGER_SECS - 1));
 
     let teardown = tokio::time::timeout(

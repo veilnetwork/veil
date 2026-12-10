@@ -909,8 +909,8 @@ pub struct OnionServiceEntry {
     /// `register_onion_circuit_with_identity`; a rebuild re-keys the entry in
     /// place and keeps it.
     pub registration: u64,
-    /// Unix secs of the last (re)build, for the refresh cadence.
-    pub built_unix: u64,
+    /// Local elapsed tick of the last (re)build, for the refresh cadence.
+    pub built_tick: u64,
     /// STABLE Ed25519 registration keypair for this service (diff-audit L1).
     /// Generated ONCE at register time and reused on every rebuild: R's cookie
     /// registry is first-wins anti-squat, so a fresh reg_pk per rebuild would

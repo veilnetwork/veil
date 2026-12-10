@@ -217,7 +217,7 @@ pub enum RegisterError {
 struct Subscription {
     reg_pk: [u8; REG_PK_LEN],
     circuit: Arc<CircuitState>,
-    registered_unix: u64,
+    registered_tick: u64,
     /// Last accepted registration epoch (M2 replay guard).
     epoch: u64,
 }
@@ -332,7 +332,7 @@ impl CircuitRendezvousRegistry {
         &self,
         payload: &CircuitRegisterPayload,
         circuit: Arc<CircuitState>,
-        now_unix: u64,
+        now_tick: u64,
     ) -> Result<(), RegisterError> {
         if !payload.verify() {
             return Err(RegisterError::BadSignature);
@@ -376,7 +376,7 @@ impl CircuitRendezvousRegistry {
             Subscription {
                 reg_pk: payload.reg_pk,
                 circuit,
-                registered_unix: now_unix,
+                registered_tick: now_tick,
                 epoch: payload.epoch,
             },
         );
@@ -393,7 +393,7 @@ impl CircuitRendezvousRegistry {
     /// reply circuit is minted per send and per mailbox poll.
     ///
     /// The victim is the binding that has ALREADY forwarded a reply and did so
-    /// longest ago: `last_served_unix` is re-armed on every forward, so the
+    /// longest ago: `last_served_tick` is re-armed on every forward, so the
     /// minimum over served entries is the one whose reply finished furthest in
     /// the past and therefore the least likely to still owe a slice. Only if
     /// this link has served nothing at all does the oldest registration go —
@@ -411,16 +411,16 @@ impl CircuitRendezvousRegistry {
         let served_first = |c: &&[u8; COOKIE_LEN]| {
             g.subs
                 .get(*c)
-                .is_some_and(|s| s.circuit.last_served_unix() != 0)
+                .is_some_and(|s| s.circuit.last_served_tick() != 0)
         };
         let victim = bucket
             .iter()
             .filter(served_first)
-            .min_by_key(|c| g.subs.get(*c).map_or(0, |s| s.circuit.last_served_unix()))
+            .min_by_key(|c| g.subs.get(*c).map_or(0, |s| s.circuit.last_served_tick()))
             .or_else(|| {
                 bucket
                     .iter()
-                    .min_by_key(|c| g.subs.get(*c).map_or(0, |s| s.registered_unix))
+                    .min_by_key(|c| g.subs.get(*c).map_or(0, |s| s.registered_tick))
             })
             .copied();
         match victim {
@@ -463,12 +463,12 @@ impl CircuitRendezvousRegistry {
     }
 
     /// Evict subscriptions whose receiver has been idle for the TTL.
-    /// At a terminus, `last_seen_unix` is touched only by replay-admitted
+    /// At a terminus, `last_seen_tick` is touched only by replay-admitted
     /// forward cells from the circuit owner (including existing heartbeats).
     /// Splicing third-party traffic DOWN the circuit does not touch that clock,
     /// so senders cannot retain an abandoned subscription by knowing its cookie.
     /// Returns the count removed.
-    pub fn gc(&self, now_unix: u64) -> usize {
+    pub fn gc(&self, now_tick: u64) -> usize {
         let mut g = self.inner.lock().unwrap_or_else(|p| p.into_inner());
         let ttl = self.ttl_secs;
         let expired: Vec<[u8; COOKIE_LEN]> = g
@@ -477,10 +477,10 @@ impl CircuitRendezvousRegistry {
             .filter(|(_, s)| {
                 let owner_seen = *s
                     .circuit
-                    .last_seen_unix
+                    .last_seen_tick
                     .lock()
                     .unwrap_or_else(|p| p.into_inner());
-                now_unix.saturating_sub(s.registered_unix.max(owner_seen)) >= ttl
+                now_tick.saturating_sub(s.registered_tick.max(owner_seen)) >= ttl
             })
             .map(|(c, _)| *c)
             .collect();

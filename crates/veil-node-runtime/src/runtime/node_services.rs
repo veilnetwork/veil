@@ -1595,7 +1595,7 @@ impl NodeServices {
             &hops,
             veil_anonymity::circuit_origin::choose_cell_bytes(),
             &reg.encode(),
-            now,
+            veil_anonymity::circuit_clock::now_secs(),
         ) {
             Ok(v) => v,
             Err(e) => {
@@ -1661,12 +1661,7 @@ impl NodeServices {
             first_hop,
             circuit_id,
             REPLY_TEARDOWN_POLL,
-            || {
-                std::time::SystemTime::now()
-                    .duration_since(std::time::UNIX_EPOCH)
-                    .map(|d| d.as_secs())
-                    .unwrap_or(0)
-            },
+            veil_anonymity::circuit_clock::now_secs,
         ));
     }
 
@@ -1716,10 +1711,7 @@ impl NodeServices {
                 pubkey: entry.x25519_pk,
             });
         }
-        let now = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map(|d| d.as_secs())
-            .unwrap_or(0);
+        let now = veil_anonymity::circuit_clock::now_secs();
         let (setup, origin) = build_origin_circuit(
             &hops,
             veil_anonymity::circuit_origin::choose_cell_bytes(),
@@ -1738,7 +1730,7 @@ impl NodeServices {
             keys: origin.circuit_keys.clone(),
             next_seq: std::sync::atomic::AtomicU32::new(0),
             confirmed: std::sync::Arc::clone(&origin.confirmed),
-            last_sent_unix: std::sync::Arc::clone(&origin.last_sent_unix),
+            last_sent_tick: std::sync::Arc::clone(&origin.last_sent_tick),
             cell_bytes: origin.cell_bytes,
         };
         // Register the stream return-cell sink keyed by origin_circuit_id BEFORE
@@ -3517,10 +3509,7 @@ impl NodeServices {
             &registration_epoch,
             false, // hosted service, not a reply circuit
         )?;
-        let now = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map(|d| d.as_secs())
-            .unwrap_or(0);
+        let now = veil_anonymity::circuit_clock::now_secs();
         let registration = next_onion_registration();
         let mut svcs = lock!(self.anonymity.onion_services);
         // Replace any prior entry for the same cookie (re-register), else push.
@@ -3554,7 +3543,7 @@ impl NodeServices {
             relay_path: relay_path.to_vec(),
             cookie,
             registration,
-            built_unix: now,
+            built_tick: now,
             reg_keypair,
             confirmed: std::sync::Arc::clone(&confirmed),
             registration_epoch,
@@ -3600,21 +3589,22 @@ impl NodeServices {
         // unbounded — the origin table (cap 256) filled in ~10 h as each 150 s
         // rebuild leaked an entry, after which builds failed and the service went
         // dark. Run them here so idle/expired entries are reclaimed.
+        let now_tick = veil_anonymity::circuit_clock::now_secs();
         let gc_relay = self
             .dispatcher
             .circuit_table
             .as_ref()
-            .map_or(0, |t| t.gc(now_unix));
+            .map_or(0, |t| t.gc(now_tick));
         let gc_rendezvous = self
             .dispatcher
             .circuit_rendezvous
             .as_ref()
-            .map_or(0, |r| r.gc(now_unix));
+            .map_or(0, |r| r.gc(now_tick));
         let gc_origin = self
             .dispatcher
             .circuit_origin
             .as_ref()
-            .map_or(0, |o| o.gc(now_unix));
+            .map_or(0, |o| o.gc(now_tick));
         // Not a GC result: bindings the per-link ceiling dropped at register
         // time, drained here so they ride the same line. A neighbour holding
         // registry state past its table quota shows up as a non-zero count
@@ -3652,7 +3642,7 @@ impl NodeServices {
         let due: Vec<DueEntry> = {
             let svcs = lock!(self.anonymity.onion_services);
             svcs.iter()
-                .filter(|e| now_unix.saturating_sub(e.built_unix) >= REFRESH_SECS)
+                .filter(|e| now_tick.saturating_sub(e.built_tick) >= REFRESH_SECS)
                 .map(|e| {
                     (
                         e.registration,
@@ -3749,7 +3739,7 @@ impl NodeServices {
                 // current period.
                 if let Some(e) = svcs.iter_mut().find(|e| e.registration == registration) {
                     let was = e.relay_path.last().map(|r| (*r, e.cookie));
-                    e.built_unix = now_unix;
+                    e.built_tick = veil_anonymity::circuit_clock::now_secs();
                     e.relay_path = path.clone();
                     e.confirmed = std::sync::Arc::clone(new_confirmed);
                     e.cookie = cookie_now;
@@ -3842,7 +3832,7 @@ pub(crate) async fn tear_down_reply_circuit_when_due(
     first_hop: [u8; 32],
     circuit_id: veil_anonymity::circuit_wire::CircuitId,
     poll: std::time::Duration,
-    now_unix: impl Fn() -> u64,
+    now_tick: impl Fn() -> u64,
 ) {
     loop {
         tokio::time::sleep(poll).await;
@@ -3852,7 +3842,7 @@ pub(crate) async fn tear_down_reply_circuit_when_due(
         let Some(origin) = table.lookup(&first_hop, circuit_id) else {
             return;
         };
-        if !origin.teardown_due(now_unix()) {
+        if !origin.teardown_due(now_tick()) {
             continue;
         }
         table.remove(&first_hop, circuit_id);
@@ -3872,7 +3862,7 @@ pub(crate) async fn tear_down_reply_circuit_when_due(
              served={} sent={sent}",
             veil_util::hex_short(&first_hop),
             origin
-                .last_return_unix
+                .last_return_tick
                 .load(std::sync::atomic::Ordering::Relaxed)
                 != 0,
         );

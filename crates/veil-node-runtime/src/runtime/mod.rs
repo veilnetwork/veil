@@ -4215,7 +4215,7 @@ pub struct DataCircuit {
     next_seq: std::sync::atomic::AtomicU32,
     confirmed: std::sync::Arc<std::sync::atomic::AtomicBool>,
     /// Shared with the origin table; only admitted local sends renew idle GC.
-    last_sent_unix: std::sync::Arc<std::sync::atomic::AtomicU64>,
+    last_sent_tick: std::sync::Arc<std::sync::atomic::AtomicU64>,
     /// Size of every cell on this circuit — the number its setup negotiated.
     cell_bytes: veil_anonymity::circuit_data::CircuitCellBytes,
 }
@@ -4247,11 +4247,8 @@ impl From<DataCircuitSendError> for veil_types::AnonOnionSendError {
 
 impl DataCircuit {
     fn note_local_handoff(&self) {
-        let now = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map(|d| d.as_secs())
-            .unwrap_or(0);
-        self.last_sent_unix
+        let now = veil_anonymity::circuit_clock::now_secs();
+        self.last_sent_tick
             .fetch_max(now, std::sync::atomic::Ordering::Relaxed);
     }
 
@@ -4501,7 +4498,7 @@ mod deferred_publish_tests {
             relay_path: vec![RELAY],
             cookie,
             registration,
-            built_unix: 0,
+            built_tick: 0,
             reg_keypair: veil_crypto::GeneratedKeyPair {
                 public_key: String::new(),
                 private_key: String::new(),

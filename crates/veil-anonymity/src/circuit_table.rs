@@ -86,8 +86,8 @@ pub struct CircuitState {
     /// relay enforces it on both directions: uniformity has to hold against the
     /// hop that sees every cell, and that hop is this one.
     pub cell_bytes: CircuitCellBytes,
-    /// Last-activity timestamp (unix secs) for idle GC.
-    pub last_seen_unix: Mutex<u64>,
+    /// Last-activity timestamp (local elapsed seconds) for idle GC.
+    pub last_seen_tick: Mutex<u64>,
     /// Anti-replay window for forward-direction cells.
     pub replay_fwd: Mutex<ReplayWindow>,
     /// Anti-replay window for return-direction cells.
@@ -101,14 +101,14 @@ pub struct CircuitState {
     /// subscription instead of waiting for its TTL. `None` until a registration
     /// binds it (b4a `register`).
     registered_cookie: Mutex<Option<[u8; 16]>>,
-    /// Unix secs of the LAST introduce forwarded DOWN this (terminus) circuit;
+    /// Local elapsed tick of the LAST introduce forwarded DOWN this (terminus) circuit;
     /// 0 = never served. Set by the dispatcher when
     /// `try_forward_introduce_via_circuit` sends a reply cell, re-armed on every
     /// forward so a multi-part reply keeps its binding. A served binding past
     /// [`SERVED_LINGER_SECS`] is reclaimable under install pressure — the
     /// escape valve for one-shot reply circuits that otherwise squat their
     /// bucket slot for the whole idle TTL (see the const's funnel arithmetic).
-    last_served_unix: AtomicU64,
+    last_served_tick: AtomicU64,
 }
 
 impl Drop for CircuitState {
@@ -182,19 +182,19 @@ impl CircuitState {
             next_link,
             circuit_id_out: install.circuit_id_out,
             cell_bytes: install.cell_bytes,
-            last_seen_unix: Mutex::new(now),
+            last_seen_tick: Mutex::new(now),
             replay_fwd: Mutex::new(ReplayWindow::new()),
             replay_ret: Mutex::new(ReplayWindow::new()),
             next_return_seq: AtomicU32::new(1),
             registered_cookie: Mutex::new(None),
-            last_served_unix: AtomicU64::new(0),
+            last_served_tick: AtomicU64::new(0),
         }
     }
 
     /// Bump the idle-GC clock; call on every accepted cell.
     pub fn touch(&self, now: u64) {
         *self
-            .last_seen_unix
+            .last_seen_tick
             .lock()
             .unwrap_or_else(|p| p.into_inner()) = now;
     }
@@ -222,12 +222,12 @@ impl CircuitState {
     /// binding, and only the LAST one starts the [`SERVED_LINGER_SECS`]
     /// clock. `fetch_max` so a stale clock can't rewind the marker.
     pub fn mark_served(&self, now: u64) {
-        self.last_served_unix.fetch_max(now, Ordering::Relaxed);
+        self.last_served_tick.fetch_max(now, Ordering::Relaxed);
     }
 
-    /// Unix secs of the last forwarded introduce; 0 = never served.
-    pub fn last_served_unix(&self) -> u64 {
-        self.last_served_unix.load(Ordering::Relaxed)
+    /// Local elapsed tick of the last forwarded introduce; 0 = never served.
+    pub fn last_served_tick(&self) -> u64 {
+        self.last_served_tick.load(Ordering::Relaxed)
     }
 
     /// Allocate the next return-direction seq for a cell this node originates.
@@ -443,7 +443,7 @@ impl CircuitTable {
             .iter()
             .filter(|cid| {
                 g.fwd.get(&(*prev_link, **cid)).is_some_and(|s| {
-                    let last = *s.last_seen_unix.lock().unwrap_or_else(|p| p.into_inner());
+                    let last = *s.last_seen_tick.lock().unwrap_or_else(|p| p.into_inner());
                     now.saturating_sub(last) >= ttl
                 })
             })
@@ -462,7 +462,7 @@ impl CircuitTable {
             .iter()
             .filter(|cid| {
                 g.fwd.get(&(*prev_link, **cid)).is_some_and(|s| {
-                    let served = s.last_served_unix();
+                    let served = s.last_served_tick();
                     served != 0 && now.saturating_sub(served) >= SERVED_LINGER_SECS
                 })
             })
@@ -482,7 +482,7 @@ impl CircuitTable {
             .fwd
             .iter()
             .filter(|(_, s)| {
-                let last = *s.last_seen_unix.lock().unwrap_or_else(|p| p.into_inner());
+                let last = *s.last_seen_tick.lock().unwrap_or_else(|p| p.into_inner());
                 now.saturating_sub(last) >= ttl
             })
             .map(|(k, _)| *k)
@@ -497,7 +497,7 @@ impl CircuitTable {
             .fwd
             .iter()
             .filter(|(_, s)| {
-                let served = s.last_served_unix();
+                let served = s.last_served_tick();
                 served != 0 && now.saturating_sub(served) >= SERVED_LINGER_SECS
             })
             .map(|(k, _)| *k)
@@ -541,7 +541,7 @@ impl CircuitTable {
             .fwd
             .iter()
             .filter(|(_, s)| {
-                let last = *s.last_seen_unix.lock().unwrap_or_else(|p| p.into_inner());
+                let last = *s.last_seen_tick.lock().unwrap_or_else(|p| p.into_inner());
                 now.saturating_sub(last) >= ttl
             })
             .map(|(k, _)| *k)

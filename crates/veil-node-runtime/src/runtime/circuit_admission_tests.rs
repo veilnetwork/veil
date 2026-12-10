@@ -21,7 +21,7 @@ fn circuit(last: u32) -> DataCircuit {
         keys: vec![[0x25; 32]],
         next_seq: AtomicU32::new(last),
         confirmed: Arc::new(AtomicBool::new(true)),
-        last_sent_unix: Default::default(),
+        last_sent_tick: Default::default(),
         cell_bytes: CircuitCellBytes::new(2048).unwrap(),
     }
 }
@@ -159,15 +159,15 @@ async fn rejected_recoverable_cells_do_not_push_fresh_cells_out_of_replay_window
     };
     assert_eq!(send(), Ok(()));
     assert_eq!(send(), Ok(()));
-    circuit.last_sent_unix.store(7, Ordering::Relaxed);
+    circuit.last_sent_tick.store(7, Ordering::Relaxed);
     for _ in 0..ReplayWindow::WINDOW + 2 {
         assert_eq!(send(), Err(DataCircuitSendError::QueueFull));
     }
-    assert_eq!(circuit.last_sent_unix.load(Ordering::Relaxed), 7);
+    assert_eq!(circuit.last_sent_tick.load(Ordering::Relaxed), 7);
     let first = receive_seq(&mut rx);
     let second = receive_seq(&mut rx);
     assert_eq!(send(), Ok(()));
-    assert!(circuit.last_sent_unix.load(Ordering::Relaxed) > 7);
+    assert!(circuit.last_sent_tick.load(Ordering::Relaxed) > 7);
     let third = receive_seq(&mut rx);
     runtime.stop().await.unwrap();
     let mut replay = ReplayWindow::new();
@@ -198,14 +198,14 @@ async fn invalid_circuit_payload_does_not_consume_a_sequence_on_a_full_queue() {
             .unwrap();
     }
     let before = circuit.next_seq.load(Ordering::Relaxed);
-    circuit.last_sent_unix.store(7, Ordering::Relaxed);
+    circuit.last_sent_tick.store(7, Ordering::Relaxed);
     let error = services.send_circuit_datagram_on_local_lane_detailed(
         &circuit,
         &vec![0; 2048],
         veil_proto::ipc::LOCAL_RECOVERABLE_DATA_LANE,
     );
     let after = circuit.next_seq.load(Ordering::Relaxed);
-    assert_eq!(circuit.last_sent_unix.load(Ordering::Relaxed), 7);
+    assert_eq!(circuit.last_sent_tick.load(Ordering::Relaxed), 7);
     runtime.stop().await.unwrap();
     assert_eq!(error, Err(DataCircuitSendError::PayloadTooLarge));
     assert_eq!(
@@ -243,7 +243,7 @@ async fn exhausted_circuit_requests_rotation_even_when_recoverable_ingress_is_fu
 async fn expired_or_unroutable_cells_do_not_renew_the_origin_idle_clock() {
     let (_dir, mut runtime, circuit, mut rx) = fixture().await;
     let services = runtime.access();
-    circuit.last_sent_unix.store(7, Ordering::Relaxed);
+    circuit.last_sent_tick.store(7, Ordering::Relaxed);
     assert_eq!(
         services.send_circuit_datagram_on_local_lane_before(
             &circuit,
@@ -257,7 +257,7 @@ async fn expired_or_unroutable_cells_do_not_renew_the_origin_idle_clock() {
         rx.try_recv().is_err(),
         "expired cell entered the source queue"
     );
-    assert_eq!(circuit.last_sent_unix.load(Ordering::Relaxed), 7);
+    assert_eq!(circuit.last_sent_tick.load(Ordering::Relaxed), 7);
     services
         .session_tx_registry
         .write()
@@ -267,7 +267,7 @@ async fn expired_or_unroutable_cells_do_not_renew_the_origin_idle_clock() {
         services.send_circuit_cell_detailed(&circuit, b"unroutable"),
         Err(DataCircuitSendError::NoRelays)
     );
-    assert_eq!(circuit.last_sent_unix.load(Ordering::Relaxed), 7);
+    assert_eq!(circuit.last_sent_tick.load(Ordering::Relaxed), 7);
     runtime.stop().await.unwrap();
 }
 
@@ -314,6 +314,33 @@ async fn originated_fixture() -> (
 }
 
 #[tokio::test]
+async fn local_circuit_maintenance_preserves_fresh_path_across_calendar_offsets() {
+    use veil_anonymity::circuit_origin::OriginCircuitTable;
+    let (_dir, mut runtime, hop, _key, mut outbox) = originated_fixture().await;
+    let services = runtime.access();
+    let (circuit, _inbound) = services.open_data_circuit(&[hop], b"live path").unwrap();
+    outbox
+        .try_recv()
+        .expect("build reached the first-hop queue");
+    let table = services.dispatcher.circuit_origin.as_ref().unwrap();
+    let origin = table.lookup(&hop, circuit.origin_circuit_id()).unwrap();
+    origin.mark_confirmed();
+    let calendar = 1_800_000_000u64;
+    for offset in [120, 3600, 86400, 365 * 86400, 10 * 365 * 86400] {
+        for wall in [calendar - offset, calendar + offset] {
+            services.maintain_onion_circuits(wall);
+            assert!(table.lookup(&hop, circuit.origin_circuit_id()).is_some());
+            assert!(circuit.confirmed.load(Ordering::Acquire));
+        }
+    }
+    // Ordinary local idle expiry still applies.
+    let now = veil_anonymity::circuit_clock::now_secs();
+    assert_eq!(table.gc(now + OriginCircuitTable::DEFAULT_TTL_SECS + 1), 1);
+    assert!(!circuit.confirmed.load(Ordering::Acquire));
+    runtime.stop().await.unwrap();
+}
+
+#[tokio::test]
 async fn active_origin_survives_creation_age_after_real_local_handoff() {
     use veil_anonymity::circuit_origin::OriginCircuitTable;
     for recoverable in [false, true] {
@@ -328,12 +355,9 @@ async fn active_origin_survives_creation_age_after_real_local_handoff() {
         original.mark_confirmed();
         // Change only the build clock. The real handle and origin retain any
         // shared activity witness installed by the production builder.
-        let now = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap()
-            .as_secs();
+        let now = veil_anonymity::circuit_clock::now_secs();
         let mut aged = (*original).clone();
-        aged.created_unix = now - OriginCircuitTable::DEFAULT_TTL_SECS - 1;
+        aged.created_tick = now - OriginCircuitTable::DEFAULT_TTL_SECS - 1;
         assert!(table.insert(Arc::new(aged)));
         let sent = if recoverable {
             services.send_circuit_datagram_on_local_lane_detailed(
@@ -524,7 +548,7 @@ async fn reconnected_session_rejects_old_circuit_before_local_handoff() {
             .unwrap()
             .insert(hop, 1);
         let mut replacement = services.session_tx_registry.write().unwrap().register(hop);
-        old.last_sent_unix.store(7, Ordering::Relaxed);
+        old.last_sent_tick.store(7, Ordering::Relaxed);
         let send = |c: &DataCircuit| {
             if recoverable {
                 services.send_circuit_datagram_on_local_lane_detailed(
@@ -543,7 +567,7 @@ async fn reconnected_session_rejects_old_circuit_before_local_handoff() {
         let stale = send(&old);
         let stale_enqueued = replacement.try_recv().is_ok();
         let stale_seq = old.next_seq.load(Ordering::Relaxed);
-        let stale_activity = old.last_sent_unix.load(Ordering::Relaxed);
+        let stale_activity = old.last_sent_tick.load(Ordering::Relaxed);
         let (fresh, _fresh_rx) = services.open_data_circuit(&[hop], b"replacement").unwrap();
         replacement.try_recv().unwrap();
         assert_eq!(fresh.first_hop_close_generation(), 1);
