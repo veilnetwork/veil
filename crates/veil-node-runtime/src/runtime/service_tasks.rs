@@ -1518,7 +1518,7 @@ impl NodeRuntime {
                                             frag.chunk.len(),
                                         ),
                                     );
-                                    match reassembler.push(frag, now_unix) {
+                                    match reassembler.push(frag, std::time::Instant::now()) {
                                         ReassembleOutcome::Complete(bytes) => {
                                             match veil_proto::AuthAppDeliver::decode(&bytes) {
                                                 Ok(a) => Some(a),
@@ -1543,7 +1543,7 @@ impl NodeRuntime {
                                 },
                                 veil_dispatcher::AuthDeliverInbound::AnonymousFragment { frag } => {
                                     use veil_identity::auth_deliver::ReassembleOutcome;
-                                    match anonymous_reassembler.push(frag, now_unix) {
+                                    match anonymous_reassembler.push(frag, std::time::Instant::now()) {
                                         ReassembleOutcome::Complete(bytes) => {
                                             process_anonymous_deliver(&bytes, &access, &logger);
                                         }

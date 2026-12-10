@@ -17,6 +17,7 @@
 //! it is stateful and lives at the dispatcher final-hop (next brick).
 
 use base64::Engine as _;
+use std::time::{Duration, Instant};
 use veil_crypto::verify_message;
 use veil_proto::AuthAppDeliver;
 use veil_proto::identity_document::{ALGO_ED25519, ALGO_FALCON512, IdentityDocument};
@@ -170,7 +171,7 @@ struct Partial {
     received: Vec<Option<Vec<u8>>>,
     received_count: u16,
     bytes: usize,
-    started_at: u64,
+    started_at: Instant,
 }
 
 /// Bounded reassembler for fragmented authenticated rendezvous messages
@@ -191,7 +192,7 @@ pub struct AuthDeliverReassembler {
     total_bytes: usize,
     max_messages: usize,
     max_total_bytes: usize,
-    timeout_secs: u64,
+    timeout: Duration,
 }
 
 impl AuthDeliverReassembler {
@@ -222,7 +223,7 @@ impl AuthDeliverReassembler {
             // default; this only rescues a too-small custom cap. (`max_messages`
             // is floored at 1 for the same robustness reason.)
             max_total_bytes: max_total_bytes.max(veil_proto::MAX_AUTH_DELIVER_MSG_BYTES),
-            timeout_secs,
+            timeout: Duration::from_secs(timeout_secs),
         }
     }
 
@@ -256,11 +257,11 @@ impl AuthDeliverReassembler {
         }
     }
 
-    /// GC partials older than `timeout_secs` (FIFO → front is oldest).
-    fn gc(&mut self, now_unix: u64) {
+    /// GC partials at the local elapsed timeout (FIFO → front is oldest).
+    fn gc(&mut self, now: Instant) {
         while let Some(front) = self.order.front().copied() {
             match self.messages.get(&front) {
-                Some(p) if now_unix.saturating_sub(p.started_at) >= self.timeout_secs => {
+                Some(p) if now.saturating_duration_since(p.started_at) >= self.timeout => {
                     self.remove(&front);
                 }
                 Some(_) => break,
@@ -276,9 +277,9 @@ impl AuthDeliverReassembler {
     pub fn push(
         &mut self,
         frag: veil_proto::AuthDeliverFragment,
-        now_unix: u64,
+        now: Instant,
     ) -> ReassembleOutcome {
-        self.gc(now_unix);
+        self.gc(now);
         let idx = frag.frag_idx as usize;
         let count = frag.frag_count;
 
@@ -353,7 +354,7 @@ impl AuthDeliverReassembler {
                 received,
                 received_count: 1,
                 bytes: chunk_len,
-                started_at: now_unix,
+                started_at: now,
             },
         );
         self.order.push_back(frag.msg_id);
@@ -680,6 +681,7 @@ mod tests {
 
     #[test]
     fn reassembler_single_fragment_completes_immediately() {
+        let now = Instant::now();
         let mut r = AuthDeliverReassembler::new();
         let f = AuthDeliverFragment {
             msg_id: [1; 16],
@@ -688,13 +690,14 @@ mod tests {
             chunk: b"whole signed AuthAppDeliver".to_vec(),
         };
         assert_eq!(
-            r.push(f, NOW),
+            r.push(f, now),
             ReassembleOutcome::Complete(b"whole signed AuthAppDeliver".to_vec()),
         );
     }
 
     #[test]
     fn reassembler_multi_fragment_reassembles_out_of_order() {
+        let now = Instant::now();
         let mut r = AuthDeliverReassembler::new();
         let original: Vec<u8> = (0..200u32).map(|i| i as u8).collect();
         let mut frags = fragments_of([7; 16], &original, 4);
@@ -702,13 +705,14 @@ mod tests {
         frags.reverse();
         let last = frags.pop().unwrap();
         for f in frags {
-            assert_eq!(r.push(f, NOW), ReassembleOutcome::Pending);
+            assert_eq!(r.push(f, now), ReassembleOutcome::Pending);
         }
-        assert_eq!(r.push(last, NOW), ReassembleOutcome::Complete(original));
+        assert_eq!(r.push(last, now), ReassembleOutcome::Complete(original));
     }
 
     #[test]
     fn reassembler_floors_tiny_cap_to_preserve_invariant() {
+        let now = Instant::now();
         use veil_proto::MAX_AUTH_DELIVER_MSG_BYTES;
         // A pathological tiny custom byte cap (here `0`) is floored to one
         // message's worth, so the `total_bytes <= max_total_bytes` invariant
@@ -722,7 +726,7 @@ mod tests {
         // First fragment of a 2-fragment message: retained (Pending), and
         // total_bytes stays within the floored cap rather than above it.
         let frags = fragments_of([0xAB; 16], &[0u8; 200], 2);
-        assert_eq!(r.push(frags[0].clone(), NOW), ReassembleOutcome::Pending);
+        assert_eq!(r.push(frags[0].clone(), now), ReassembleOutcome::Pending);
         assert!(
             r.total_bytes <= r.max_total_bytes,
             "retained partial must not exceed the cap ({} > {})",
@@ -731,53 +735,73 @@ mod tests {
         );
         // The message still completes normally under the floored cap.
         assert!(matches!(
-            r.push(frags[1].clone(), NOW),
+            r.push(frags[1].clone(), now),
             ReassembleOutcome::Complete(_)
         ));
     }
 
     #[test]
     fn reassembler_ignores_duplicates_and_rejects_inconsistent_count() {
+        let now = Instant::now();
         let mut r = AuthDeliverReassembler::new();
         let frags = fragments_of([9; 16], &[0u8; 100], 3);
-        assert_eq!(r.push(frags[0].clone(), NOW), ReassembleOutcome::Pending);
+        assert_eq!(r.push(frags[0].clone(), now), ReassembleOutcome::Pending);
         // Duplicate idx 0 → ignored (still pending, no double count).
-        assert_eq!(r.push(frags[0].clone(), NOW), ReassembleOutcome::Pending);
+        assert_eq!(r.push(frags[0].clone(), now), ReassembleOutcome::Pending);
         // A fragment claiming a different frag_count for the same msg_id → reject.
         let mut bad = frags[1].clone();
         bad.frag_count = 5;
-        assert_eq!(r.push(bad, NOW), ReassembleOutcome::Rejected);
+        assert_eq!(r.push(bad, now), ReassembleOutcome::Rejected);
     }
 
     #[test]
     fn reassembler_times_out_partials() {
+        let now = Instant::now();
         let mut r = AuthDeliverReassembler::with_params(64, 1 << 20, 300);
         let frags = fragments_of([3; 16], &[0u8; 100], 2);
-        assert_eq!(r.push(frags[0].clone(), NOW), ReassembleOutcome::Pending);
-        // The other fragment arrives after the timeout → the partial was GC'd, so
+        assert_eq!(r.push(frags[0].clone(), now), ReassembleOutcome::Pending);
+        // The other fragment arrives at the timeout → the partial was GC'd, so
         // this is treated as a fresh (still-incomplete) message, not a completion.
         assert_eq!(
-            r.push(frags[1].clone(), NOW + 301),
+            r.push(frags[1].clone(), now + Duration::from_secs(300)),
             ReassembleOutcome::Pending
         );
     }
 
     #[test]
+    fn reassembler_completes_just_before_elapsed_deadline() {
+        let now = Instant::now();
+        let mut r = AuthDeliverReassembler::with_params(64, 1 << 20, 300);
+        let original = vec![7u8; 100];
+        let frags = fragments_of([4; 16], &original, 2);
+        assert_eq!(r.push(frags[0].clone(), now), ReassembleOutcome::Pending);
+        assert_eq!(
+            r.push(
+                frags[1].clone(),
+                now + Duration::from_secs(300) - Duration::from_millis(1)
+            ),
+            ReassembleOutcome::Complete(original),
+        );
+    }
+
+    #[test]
     fn reassembler_concurrent_cap_evicts_under_pressure() {
+        let now = Instant::now();
         let mut r = AuthDeliverReassembler::with_params(2, 1 << 20, 300);
         // 3 distinct in-flight 2-fragment messages, all equally (1/2) complete;
         // cap is 2 → one is evicted. With equal completeness the tie-break is
         // (started_at, msg_id), so the smallest id ([0;16]) goes.
         for id in 0u8..3 {
             let f = fragments_of([id; 16], &[0u8; 50], 2);
-            assert_eq!(r.push(f[0].clone(), NOW), ReassembleOutcome::Pending);
+            assert_eq!(r.push(f[0].clone(), now), ReassembleOutcome::Pending);
         }
         let f0 = fragments_of([0; 16], &[0u8; 50], 2);
-        assert_eq!(r.push(f0[1].clone(), NOW), ReassembleOutcome::Pending);
+        assert_eq!(r.push(f0[1].clone(), now), ReassembleOutcome::Pending);
     }
 
     #[test]
     fn reassembler_evicts_least_complete_not_oldest_g2() {
+        let now = Instant::now();
         // diff-audit Δ2-g2: under a flood of fresh msg_ids, a nearly-complete
         // legit message must survive — eviction targets the LEAST-complete
         // partial, not the oldest.
@@ -786,18 +810,18 @@ mod tests {
         let b = fragments_of([0xBB; 16], &[2u8; 90], 3);
         let c = fragments_of([0xCC; 16], &[3u8; 90], 3);
         // A (oldest) advances to 2/3; B is newer at 1/3. messages = {A, B}.
-        assert_eq!(r.push(a[0].clone(), NOW), ReassembleOutcome::Pending);
-        assert_eq!(r.push(a[1].clone(), NOW), ReassembleOutcome::Pending);
-        assert_eq!(r.push(b[0].clone(), NOW), ReassembleOutcome::Pending);
+        assert_eq!(r.push(a[0].clone(), now), ReassembleOutcome::Pending);
+        assert_eq!(r.push(a[1].clone(), now), ReassembleOutcome::Pending);
+        assert_eq!(r.push(b[0].clone(), now), ReassembleOutcome::Pending);
         // A fresh msg_id forces an eviction: B (least complete) goes, A survives.
-        assert_eq!(r.push(c[0].clone(), NOW), ReassembleOutcome::Pending);
+        assert_eq!(r.push(c[0].clone(), now), ReassembleOutcome::Pending);
         // A's final fragment COMPLETES it (proves A was not evicted). Under the
         // old FIFO-by-age rule, A (oldest) would have been evicted → Pending.
         assert!(matches!(
-            r.push(a[2].clone(), NOW),
+            r.push(a[2].clone(), now),
             ReassembleOutcome::Complete(_)
         ));
         // B (evicted) no longer completes from its remaining fragments alone.
-        assert_eq!(r.push(b[1].clone(), NOW), ReassembleOutcome::Pending);
+        assert_eq!(r.push(b[1].clone(), now), ReassembleOutcome::Pending);
     }
 }

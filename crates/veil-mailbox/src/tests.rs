@@ -318,6 +318,39 @@ fn t1_4_p1_rate_limit_blocks_burst() {
 }
 
 #[test]
+fn ordinary_mailbox_refill_uses_elapsed_seconds() {
+    let cfg = MailboxConfig {
+        rate_limit_per_minute: 3,
+        require_capability_token: false,
+        ..MailboxConfig::default()
+    };
+    let (mut mb, _tmp, wall) = fresh(cfg);
+    let elapsed = Arc::new(AtomicU64::new(0));
+    let sample = Arc::clone(&elapsed);
+    mb.rate_clock = Arc::new(move || sample.load(Ordering::SeqCst));
+    let receiver = [1u8; 32];
+    for i in 0..3 {
+        assert!(matches!(
+            mb.put(receiver, [i; 32], [9; 32], vec![1]).unwrap(),
+            PutOutcome::Stored { .. }
+        ));
+    }
+    // The local elapsed refill remains the configured 20 seconds.
+    wall.store(1_700_000_000 + 315_360_000, Ordering::SeqCst);
+    elapsed.store(19, Ordering::SeqCst);
+    assert_eq!(
+        mb.put(receiver, [4; 32], [9; 32], vec![1]).unwrap(),
+        PutOutcome::RateLimited
+    );
+    wall.store(1_700_000_000 - 315_360_000, Ordering::SeqCst);
+    elapsed.store(20, Ordering::SeqCst);
+    assert!(matches!(
+        mb.put(receiver, [4; 32], [9; 32], vec![1]).unwrap(),
+        PutOutcome::Stored { .. }
+    ));
+}
+
+#[test]
 fn t1_4_p1_blob_too_large_returns_error() {
     let (mb, _tmp, _clk) = fresh(MailboxConfig::default());
     let oversized = vec![0u8; (MAX_BLOB_BYTES + 1) as usize];

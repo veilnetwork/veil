@@ -57,7 +57,7 @@ pub(crate) const MAX_BUCKETS: usize = 65_536;
 struct BucketState {
     /// Current token count, scaled by `SCALE` for fractional refill.
     tokens_scaled: u64,
-    /// Last update time (Unix seconds).
+    /// Last update time in local elapsed seconds (one origin per limiter).
     last_refill: u64,
 }
 
@@ -77,7 +77,7 @@ impl ReceiverRateLimiter {
 
     /// Returns `true` if a token was available and consumed. `false`
     /// means the receiver is rate-limited; caller should reject the
-    /// put.
+    /// put. `now_secs` is elapsed time from the local process, not UTC.
     pub(crate) fn check_and_consume(&mut self, receiver: [u8; 32], now_secs: u64) -> bool {
         if self.capacity == 0 {
             // Disabled: always allow.

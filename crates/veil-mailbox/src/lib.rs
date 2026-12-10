@@ -50,7 +50,7 @@
 
 use std::path::Path;
 use std::sync::{Arc, Mutex as StdMutex};
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use redb::{Database, ReadableTable, ReadableTableMetadata, TableDefinition};
 
@@ -681,6 +681,9 @@ pub struct Mailbox {
     /// Wall-clock source. Production uses `SystemTime::now`; tests
     /// override to a controllable clock.
     clock: Arc<dyn Fn() -> u64 + Send + Sync>,
+    /// Local elapsed seconds for in-memory refill. A calendar correction
+    /// must neither refill a bucket early nor suspend its ordinary refill.
+    rate_clock: Arc<dyn Fn() -> u64 + Send + Sync>,
 }
 
 impl std::fmt::Debug for Mailbox {
@@ -730,6 +733,7 @@ impl Mailbox {
         // records that actually exist (audit V-05).
         rebuild_anon_receiver_bytes(&txn)?;
         txn.commit()?;
+        let rate_origin = Instant::now();
         Ok(Self {
             db: Arc::new(db),
             rate_limiter: Arc::new(StdMutex::new(ReceiverRateLimiter::new(
@@ -742,6 +746,7 @@ impl Mailbox {
                     .unwrap_or(Duration::ZERO)
                     .as_secs()
             }),
+            rate_clock: Arc::new(move || rate_origin.elapsed().as_secs()),
         })
     }
 
@@ -918,11 +923,12 @@ impl Mailbox {
         // state is a simple counter map; recovering the guard via
         // `into_inner()` is logically safe (worst case: one stale count).
         let now = (self.clock)();
+        let rate_now = (self.rate_clock)();
         if !self
             .rate_limiter
             .lock()
             .unwrap_or_else(|p| p.into_inner())
-            .check_and_consume(receiver, now)
+            .check_and_consume(receiver, rate_now)
         {
             return Ok(PutOutcome::RateLimited);
         }
