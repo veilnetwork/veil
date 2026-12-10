@@ -399,16 +399,28 @@ pub mod rocks {
 
     /// Side column-family: `ts_be(8) ‖ key(32)` → `[]`. Ordered by insert
     /// wall-clock (big-endian, so byte-order == numeric order), giving O(1)
-    /// oldest-first iteration for `evict_oldest` / `retain_newer_than`
-    /// (audit cycle-6 T5-B). RocksDB raw values carry no timestamp, so this
-    /// index is what makes TTL/byte/entry eviction possible on the disk tier.
+    /// oldest-first iteration for the legacy age sweep and eviction fallback.
+    /// Capacity ordering now has its own local sequence in CF_KEY_TS; the
+    /// timestamp index remains exactly the original calendar age index.
     const CF_TS_INDEX: &str = "ts_index_v1";
     /// Side column-family: `key(32)` → `ts_be(8) ‖ len_be(8)`. Reverse map so an
     /// overwrite/remove can delete the stale `ts_index` entry, AND (audit
     /// cycle-8) the per-key value byte-length so a restart can re-sum the disk
     /// tier's total bytes to seed `TieredStore::total_bytes`. Legacy `v1`
     /// entries (8-byte, ts-only) are read back compatibly: missing len ⇒ 0.
+    /// New reverse rows append an 8-byte insertion sequence. The same CF also
+    /// carries a disjoint, ordered namespace: zeroes(32) ‖ seq_be(8) ‖ key(32)
+    /// → []. The whole prefix is as long as a real key, so no ordinary keys
+    /// can interleave even when keys share a long common prefix. RocksDB's
+    /// block encoding compresses the repeated prefix. Legacy readers ignore
+    /// the reverse suffix and treat the 72-byte keys
+    /// as removable leftovers. Values and the old timestamp index survive a
+    /// downgrade; the next new open validates or rebuilds the order.
     const CF_KEY_TS: &str = "key_ts_v1";
+    const ORDER_PREFIX: [u8; 32] = [0; 32];
+    const ORDER_START: [u8; 40] = [0; 40];
+    const ORDER_KEY_BYTES: usize = 72;
+    const ORDER_REPAIR_BATCH: usize = 512;
     /// `key -> publisher node id`, so the per-origin quota survives a restart
     /// (report14 V14-L3). A separate family and not a value prefix: the value
     /// format is what every existing node already has on disk, and
@@ -445,10 +457,14 @@ pub mod rocks {
         /// recorded in the reverse map — a recorded length that has drifted
         /// away from its value is one of the states reconciliation repairs.
         seed_bytes: u64,
-        /// Whether [`Self::reconcile`] saw the whole tier. False means every
-        /// number above is a LOWER BOUND, and the tier says so rather than
-        /// letting a quota believe a prefix (report24 V24-DHT-01).
+        /// Whether [`Self::reconcile`] saw the whole tier and completed its
+        /// required index repairs. Otherwise the totals cannot be relied on
+        /// for quota admission (report24 V24-DHT-01).
         tally_complete: bool,
+        /// Last committed local insertion sequence. None means that order
+        /// metadata could not be established; preserve the legacy eviction
+        /// path until a successful reopen. No per-key RAM order is retained.
+        order_high: Option<u64>,
         /// Test-only: how many `WriteBatch`es this store has pushed to disk.
         ///
         /// The instrument for atomicity. "The eviction and the entry it makes
@@ -534,12 +550,18 @@ pub mod rocks {
             ];
             let db = rocksdb::DB::open_cf_descriptors(&opts, path, cfs)?;
             let (count, seed_bytes, complete) = Self::reconcile(&db, side_cfs_existed);
+            let order_high = if complete {
+                Self::open_order(&db, count, true)
+            } else {
+                None
+            };
             Ok(Self {
                 db,
                 capacity,
                 count,
                 seed_bytes,
                 tally_complete: complete,
+                order_high,
                 #[cfg(test)]
                 writes: std::sync::atomic::AtomicUsize::new(0),
             })
@@ -563,12 +585,18 @@ pub mod rocks {
             ];
             let db = rocksdb::DB::open_cf_descriptors_read_only(&opts, path, cfs, false)?;
             let (count, seed_bytes, complete) = Self::reconcile(&db, true);
+            let order_high = if complete {
+                Self::open_order(&db, count, false)
+            } else {
+                None
+            };
             Ok(Self {
                 db,
                 capacity,
                 count,
                 seed_bytes,
                 tally_complete: complete,
+                order_high,
                 #[cfg(test)]
                 writes: std::sync::atomic::AtomicUsize::new(0),
             })
@@ -655,8 +683,13 @@ pub mod rocks {
                     readable = false;
                     break;
                 };
+                if Self::order_slot(&k).is_some() {
+                    // Validated against the reverse rows after reconciliation.
+                    continue;
+                }
                 let Ok(key) = <[u8; 32]>::try_from(k.as_ref()) else {
                     batch.delete_cf(cf_kt, &k);
+                    orphans += 1;
                     continue;
                 };
                 let ts = kt
@@ -680,7 +713,11 @@ pub mod rocks {
                         if recorded != Some(actual)
                             && let Some(ts) = ts
                         {
-                            batch.put_cf(cf_kt, key, Self::kt_value(ts, actual));
+                            if let Some(seq) = Self::order_sequence(&kt) {
+                                batch.put_cf(cf_kt, key, Self::kt_ordered_value(ts, actual, seq));
+                            } else {
+                                batch.put_cf(cf_kt, key, Self::kt_value(ts, actual));
+                            }
                             relengths += 1;
                         }
                     }
@@ -772,6 +809,7 @@ pub mod rocks {
                         "dht.cold.rocksdb: open-time reconciliation could not be written ({e}); \
                          the tier stays inconsistent and the next open will retry"
                     );
+                    return (count, summed, false);
                 } else if side_cfs_existed {
                     log::warn!(
                         "dht.cold.rocksdb: repaired a torn cold tier on open — {orphans} orphaned \
@@ -796,6 +834,161 @@ pub mod rocks {
             v[..8].copy_from_slice(&ts.to_be_bytes());
             v[8..].copy_from_slice(&byte_len.to_be_bytes());
             v
+        }
+
+        fn kt_ordered_value(ts: u64, byte_len: u64, sequence: u64) -> [u8; 24] {
+            let mut v = [0u8; 24];
+            v[..16].copy_from_slice(&Self::kt_value(ts, byte_len));
+            v[16..].copy_from_slice(&sequence.to_be_bytes());
+            v
+        }
+
+        fn order_sequence(reverse: &[u8]) -> Option<u64> {
+            let seq = u64::from_be_bytes(reverse.get(16..24)?.try_into().ok()?);
+            (seq != 0).then_some(seq)
+        }
+
+        fn order_key(sequence: u64, key: &[u8; 32]) -> [u8; ORDER_KEY_BYTES] {
+            let mut slot = [0u8; ORDER_KEY_BYTES];
+            slot[32..40].copy_from_slice(&sequence.to_be_bytes());
+            slot[40..].copy_from_slice(key);
+            slot
+        }
+
+        fn order_slot(slot: &[u8]) -> Option<(u64, [u8; 32])> {
+            if slot.len() != ORDER_KEY_BYTES || !slot.starts_with(&ORDER_PREFIX) {
+                return None;
+            }
+            let seq = u64::from_be_bytes(slot[32..40].try_into().ok()?);
+            let key = slot[40..].try_into().ok()?;
+            (seq != 0).then_some((seq, key))
+        }
+
+        /// Inspect only the disjoint sequence namespace, never full values.
+        /// Exactly one vouched-for slot per reconciled value establishes a
+        /// complete order. A stale or incomplete index is merely a cache hint.
+        fn validate_order(db: &rocksdb::DB, count: usize) -> Result<Option<u64>, rocksdb::Error> {
+            let cf = db.cf_handle(CF_KEY_TS).expect("CF_KEY_TS present");
+            let mut found = 0usize;
+            let mut high = 0u64;
+            for item in db.iterator_cf(
+                cf,
+                rocksdb::IteratorMode::From(&ORDER_START, rocksdb::Direction::Forward),
+            ) {
+                let (slot, _) = item?;
+                if !slot.starts_with(&ORDER_PREFIX) {
+                    break;
+                }
+                let Some((seq, key)) = Self::order_slot(&slot) else {
+                    return Ok(None);
+                };
+                if seq <= high {
+                    return Ok(None);
+                }
+                let Some(reverse) = db.get_pinned_cf(cf, key)? else {
+                    return Ok(None);
+                };
+                if Self::order_sequence(&reverse) != Some(seq) {
+                    return Ok(None);
+                }
+                found += 1;
+                high = seq;
+            }
+            Ok((found == count && high < u64::MAX).then_some(high))
+        }
+
+        /// Reconstruct the best available legacy order without a per-key map.
+        /// A downgrade or interrupted repair can remove sequence evidence;
+        /// old calendar ordering is the only information left in that case.
+        /// Bounded batches process auxiliary rows and reverse suffixes only:
+        /// never delete a value or alter the independent age index here.
+        fn rebuild_order(db: &rocksdb::DB, count: usize) -> Result<Option<u64>, rocksdb::Error> {
+            let cf = db.cf_handle(CF_KEY_TS).expect("CF_KEY_TS present");
+            let ix = db.cf_handle(CF_TS_INDEX).expect("CF_TS_INDEX present");
+            let mut batch = rocksdb::WriteBatch::default();
+            for item in db.iterator_cf(
+                cf,
+                rocksdb::IteratorMode::From(&ORDER_START, rocksdb::Direction::Forward),
+            ) {
+                let (slot, _) = item?;
+                if !slot.starts_with(&ORDER_PREFIX) {
+                    break;
+                }
+                // Only the reserved sequence-length namespace, never a
+                // real key (even an all-zero 32-byte store key).
+                if slot.len() == ORDER_KEY_BYTES {
+                    batch.delete_cf(cf, &slot);
+                }
+                if batch.len() >= ORDER_REPAIR_BATCH {
+                    db.write(std::mem::take(&mut batch))?;
+                }
+            }
+            if !batch.is_empty() {
+                db.write(std::mem::take(&mut batch))?;
+            }
+
+            let mut seq = 0u64;
+            for item in db.iterator_cf(ix, rocksdb::IteratorMode::Start) {
+                let (wall_slot, _) = item?;
+                let Ok(key) = <[u8; 32]>::try_from(wall_slot.get(8..40).unwrap_or_default()) else {
+                    continue;
+                };
+                let Some(reverse) = db.get_pinned_cf(cf, key)? else {
+                    continue;
+                };
+                if reverse.get(..8) != wall_slot.get(..8) {
+                    continue; // superseded legacy index row
+                }
+                let Some(prefix) = reverse.get(..16) else {
+                    return Ok(None);
+                };
+                let Some(next) = seq.checked_add(1) else {
+                    return Ok(None);
+                };
+                seq = next;
+                let mut updated = [0u8; 24];
+                updated[..16].copy_from_slice(prefix);
+                updated[16..].copy_from_slice(&seq.to_be_bytes());
+                batch.put_cf(cf, key, updated);
+                batch.put_cf(cf, Self::order_key(seq, &key), []);
+                if batch.len() >= ORDER_REPAIR_BATCH {
+                    db.write(std::mem::take(&mut batch))?;
+                }
+            }
+            if !batch.is_empty() {
+                db.write(batch)?;
+            }
+            // Check the exact cover, including any unresolved legacy index
+            // gaps. Partial writes cannot enable sequence-based eviction.
+            if usize::try_from(seq).ok() != Some(count) {
+                return Ok(None);
+            }
+            Self::validate_order(db, count)
+        }
+
+        fn open_order(db: &rocksdb::DB, count: usize, repair: bool) -> Option<u64> {
+            let result = Self::validate_order(db, count).and_then(|order| {
+                if order.is_none() && repair {
+                    Self::rebuild_order(db, count)
+                } else {
+                    Ok(order)
+                }
+            });
+            match result {
+                Ok(Some(high)) => Some(high),
+                Ok(None) => {
+                    log::warn!(
+                        "dht.cold.rocksdb: local order unavailable; using legacy eviction order"
+                    );
+                    None
+                }
+                Err(e) => {
+                    log::warn!(
+                        "dht.cold.rocksdb: local order could not be established ({e}); using legacy eviction order"
+                    );
+                    None
+                }
+            }
         }
 
         fn now_secs() -> u64 {
@@ -852,11 +1045,17 @@ pub mod rocks {
             if let Some(old_kt) = self.db.get_cf(self.cf_kt(), key)? {
                 // Value is `ts(8)` (legacy v1) or `ts(8)‖len(8)` (v2); the ts
                 // prefix is what locates the stale ts-index entry.
+                // The composite auxiliary key includes the real key, so
+                // a stale suffix cannot delete another record's order row.
+                let owned_slot = Self::order_sequence(&old_kt).map(|seq| Self::order_key(seq, key));
                 if old_kt.len() >= 8 {
                     let mut ts_arr = [0u8; 8];
                     ts_arr.copy_from_slice(&old_kt[..8]);
                     let old_ts = u64::from_be_bytes(ts_arr);
                     batch.delete_cf(self.cf_ix(), Self::ix_key(old_ts, key));
+                }
+                if let Some(slot) = owned_slot {
+                    batch.delete_cf(self.cf_kt(), slot);
                 }
                 batch.delete_cf(self.cf_kt(), key);
                 Ok(true)
@@ -902,6 +1101,110 @@ pub mod rocks {
             batch.delete_cf(self.cf_origin(), key);
             batch.delete_cf(self.cf_first_seen(), key);
             Ok(was_indexed)
+        }
+
+        /// On the validated order path, still retire a short prefix of
+        /// definitely absent legacy wall rows. The common case stops after a
+        /// small reverse-map read, without loading a second value. This keeps
+        /// the old dangling-row recovery without making logical eviction walk
+        /// the entire wall index after a clock correction.
+        fn stale_wall_prefix(&self) -> Result<Vec<Box<[u8]>>, rocksdb::Error> {
+            let mut dangling = Vec::new();
+            for item in self
+                .db
+                .iterator_cf(self.cf_ix(), rocksdb::IteratorMode::Start)
+                .take(64)
+            {
+                let (slot, _) = item?;
+                let Ok(key) = <[u8; 32]>::try_from(slot.get(8..40).unwrap_or_default()) else {
+                    dangling.push(slot);
+                    continue;
+                };
+                if self
+                    .db
+                    .get_pinned_cf(self.cf_kt(), key)?
+                    .is_some_and(|reverse| reverse.get(..8) == slot.get(..8))
+                    || self.db.get_pinned(key)?.is_some()
+                {
+                    break;
+                }
+                dangling.push(slot);
+            }
+            Ok(dangling)
+        }
+
+        /// Choose the oldest persisted sequence. All ordinary deletes and
+        /// value writes update the index atomically. If an unexpected row is
+        /// encountered, do not guess a chronology or delete it: fall back to
+        /// the compatible legacy index, and reconstruct at the next reopen.
+        fn oldest_ordered_key(&self) -> Result<Option<[u8; 32]>, rocksdb::Error> {
+            let next = self
+                .db
+                .iterator_cf(
+                    self.cf_kt(),
+                    rocksdb::IteratorMode::From(&ORDER_START, rocksdb::Direction::Forward),
+                )
+                .next()
+                .transpose()?;
+            let Some((slot, _)) = next else {
+                return Ok(None);
+            };
+            let Some((seq, key)) = Self::order_slot(&slot) else {
+                return Ok(None);
+            };
+            let Some(reverse) = self.db.get_pinned_cf(self.cf_kt(), key)? else {
+                return Ok(None);
+            };
+            Ok((Self::order_sequence(&reverse) == Some(seq)).then_some(key))
+        }
+
+        fn stage_capacity_eviction(
+            &mut self,
+            batch: &mut rocksdb::WriteBatch,
+        ) -> Option<([u8; 32], Vec<u8>, bool)> {
+            if self.order_high.is_some() {
+                let chosen = (|| -> Result<_, rocksdb::Error> {
+                    let Some(key) = self.oldest_ordered_key()? else {
+                        return Ok(None);
+                    };
+                    let Some(value) = self.db.get(key)? else {
+                        return Ok(None);
+                    };
+                    let dangling = self.stale_wall_prefix()?;
+                    // Full deletion and prefix cleanup travel in the same
+                    // batch as an admitted newcomer, or neither lands.
+                    let indexed = self.stage_full_delete(batch, &key)?;
+                    for slot in dangling {
+                        batch.delete_cf(self.cf_ix(), slot);
+                    }
+                    Ok(Some((key, value, indexed)))
+                })();
+                match chosen {
+                    Ok(Some(victim)) => return Some(victim),
+                    Ok(None) if self.count == 0 => {
+                        // An empty order is normal, but preserve the legacy
+                        // cleanup of any remaining dangling wall rows.
+                        let victim = self.stage_evict_oldest(batch);
+                        if victim.is_some() {
+                            self.order_high = None;
+                        }
+                        return victim;
+                    }
+                    Ok(None) => {
+                        log::warn!(
+                            "dht.cold.rocksdb: incomplete local order; using legacy eviction order"
+                        );
+                        self.order_high = None;
+                    }
+                    Err(e) => {
+                        log::warn!(
+                            "dht.cold.rocksdb: local ordered eviction could not be read ({e})"
+                        );
+                        return None;
+                    }
+                }
+            }
+            self.stage_evict_oldest(batch)
         }
 
         /// Pick the oldest live entry and stage its removal into `batch`,
@@ -1032,6 +1335,148 @@ pub mod rocks {
             true
         }
 
+        fn put_at(
+            &mut self,
+            key: [u8; 32],
+            value: Vec<u8>,
+            origin: Option<[u8; 32]>,
+            first_seen_unix: Option<u64>,
+            ts: u64,
+        ) -> ColdPut {
+            let byte_len = value.len() as u64;
+            // Make room BEFORE inserting, the way `InMemoryCold::put` already
+            // does.
+            //
+            // The legacy ts-index key is `ts_secs(8) ‖ key(32)`, so entries
+            // written in the same second can tie on the wall clock. The
+            // independent sequence index now preserves true insertion order,
+            // but the fallback must still remain safe. Insert a
+            // low key into a full tier inside one second and the entry the cap
+            // evicts is the one just written. The old code evicted after
+            // inserting and then said `Stored(None)` when the victim was the
+            // new key, on the stated reasoning that this "can't happen"; what
+            // the caller got was "stored, nothing evicted" for a value already
+            // off the disk, and its bytes and its first-seen stamp stayed on
+            // the books (report17 V17-M3).
+            //
+            // Evicting first makes that impossible by construction rather than
+            // by argument: the new key is not in the index yet, so it cannot
+            // be chosen.
+            //
+            // And it travels in the SAME batch as the entry it makes room for
+            // (report20 V18-M1). Two batches had two bad ends: the write in
+            // between could crash, losing the victim to admit nothing, and a
+            // failed put returned `Failed` while the victim — already gone
+            // from disk — was dropped from the return value, so the tier went
+            // on charging bytes for a value it no longer had.
+            let mut batch = rocksdb::WriteBatch::default();
+            let mut evicted: Option<([u8; 32], Vec<u8>)> = None;
+            let mut evicted_was_indexed = false;
+            // `Ok(None)` alone means "this key is new". An `Err` says nothing,
+            // and reading it as "new" makes room by evicting somebody for an
+            // entry that may be a plain overwrite.
+            let key_is_new = matches!(self.db.get_cf(self.cf_kt(), key), Ok(None));
+            if self.capacity > 0 && self.count >= self.capacity && key_is_new {
+                // The `victim != key` arm: staged deletes for the very key
+                // being written would be overwritten by the puts below — the
+                // entry would still be there, so reporting it evicted would
+                // credit its bytes back twice. It cannot normally be chosen
+                // (it has no reverse-map row, checked just above), but a torn
+                // legacy row could put it in the index, and the caller's
+                // accounting must not depend on that not happening.
+                let Some((victim, old_value, was_indexed)) =
+                    self.stage_capacity_eviction(&mut batch)
+                else {
+                    // A failed order/index read does not establish space.
+                    // Retain the caller's value rather than exceed the cap.
+                    log::warn!("dht.cold.rocksdb: no confirmed capacity victim; not stored");
+                    return ColdPut::Failed(value);
+                };
+                if victim != key {
+                    evicted_was_indexed = was_indexed;
+                    evicted = Some((victim, old_value));
+                }
+            }
+            // ONE batch per logical put. A stored entry is three rows — the
+            // value, the reverse map, the ts-index — and they used to go to
+            // disk as three independent writes of which only the FIRST was
+            // checked; the other two reported failure with a `log::warn!` and
+            // the count was then bumped regardless. Every durable state that
+            // leaves is reachable that way and none of them is recoverable at
+            // runtime: a value with no index rows is a GHOST (served by `get`,
+            // published by `iter_entries`, reachable by no eviction path and
+            // uncounted after restart), and index rows with no value are what
+            // used to freeze eviction for the whole tier (audit report5).
+            // RocksDB applies a WriteBatch atomically across column families,
+            // so the only two outcomes now are all three rows or none.
+            //
+            // Drop any stale (old_ts, key) row first. Same batch, applied in
+            // insertion order, so an overwrite within the same wall-clock
+            // second still ends with the fresh rows rather than deleting them.
+            let was_indexed = match self.stage_unindex(&mut batch, &key) {
+                Ok(indexed) => indexed,
+                Err(e) => {
+                    // Whether this key is already indexed decides both the
+                    // stale rows to drop and the direction the count moves.
+                    // Guessing "it is not" writes a fresh entry over an
+                    // existing one and leaves its old ts-index row behind, so
+                    // the value goes BACK to the caller instead (report21
+                    // V21-L3).
+                    log::warn!("dht.cold.rocksdb: put failed ({e}); not stored");
+                    return ColdPut::Failed(value);
+                }
+            };
+            batch.put(key, &value);
+            let sequence = self.order_high.and_then(|high| high.checked_add(1));
+            if let Some(sequence) = sequence {
+                batch.put_cf(
+                    self.cf_kt(),
+                    key,
+                    Self::kt_ordered_value(ts, byte_len, sequence),
+                );
+                batch.put_cf(self.cf_kt(), Self::order_key(sequence, &key), []);
+            } else {
+                batch.put_cf(self.cf_kt(), key, Self::kt_value(ts, byte_len));
+            }
+            batch.put_cf(self.cf_ix(), Self::ix_key(ts, &key), []);
+            match origin {
+                Some(origin) => batch.put_cf(self.cf_origin(), key, origin),
+                // An overwrite by a publisher this node cannot name must not
+                // leave the previous one charged for it.
+                None => batch.delete_cf(self.cf_origin(), key),
+            }
+            match first_seen_unix {
+                Some(secs) => {
+                    batch.put_cf(self.cf_first_seen(), key, secs.to_be_bytes());
+                }
+                // No stamp offered: drop a stale one rather than let the new
+                // value inherit the age of whatever was here before.
+                None => batch.delete_cf(self.cf_first_seen(), key),
+            }
+            if let Err(e) = self.write_batch(batch) {
+                // Hand the value BACK rather than dropping it. Returning
+                // `None` here was indistinguishable from "stored, nothing
+                // evicted", so a disk-full write silently lost a DHT value
+                // that demotion had already taken out of the hot tier
+                // (audit V-08).
+                log::warn!("dht.cold.rocksdb: put failed ({e}); not stored");
+                return ColdPut::Failed(value);
+            }
+            self.order_high = sequence;
+            // The entry is real only now, so only now does it count — and
+            // the eviction landed in the very same write, so its count moves
+            // here too or not at all.
+            if evicted_was_indexed {
+                self.count = self.count.saturating_sub(1);
+            }
+            if !was_indexed {
+                self.count += 1;
+            }
+            // Room was made above, so anything reported here is a different
+            // entry by construction.
+            ColdPut::Stored(evicted)
+        }
+
         /// Test-only fixture: plant a ts-index row pointing at `key` while
         /// leaving no value and no reverse-map row — the exact state left
         /// behind when a value delete lands but its index delete does not.
@@ -1069,11 +1514,60 @@ pub mod rocks {
                 .expect("test fixture: ts-index write");
         }
 
+        #[cfg(test)]
+        pub fn put_at_for_test(&mut self, key: [u8; 32], value: Vec<u8>, ts: u64) -> ColdPut {
+            self.put_at(key, value, None, None, ts)
+        }
+
+        #[cfg(test)]
+        pub fn order_row_count(&self) -> usize {
+            self.db
+                .iterator_cf(
+                    self.cf_kt(),
+                    rocksdb::IteratorMode::From(&ORDER_START, rocksdb::Direction::Forward),
+                )
+                .take_while(|item| {
+                    item.as_ref()
+                        .is_ok_and(|(key, _)| key.starts_with(&ORDER_PREFIX))
+                })
+                .filter(|item| {
+                    item.as_ref()
+                        .is_ok_and(|(key, _)| Self::order_slot(key).is_some())
+                })
+                .count()
+        }
+
+        /// A legacy reconciliation sees every non-32-byte key in the reverse
+        /// CF as a leftover and deletes it. Emulate that local metadata
+        /// cleanup; the subsequent new open must rebuild from wall order.
+        #[cfg(test)]
+        pub fn forget_order_as_legacy_reader(&self) {
+            let mut batch = rocksdb::WriteBatch::default();
+            for item in self
+                .db
+                .iterator_cf(self.cf_kt(), rocksdb::IteratorMode::Start)
+            {
+                let (key, _) = item.unwrap();
+                if key.len() != 32 {
+                    batch.delete_cf(self.cf_kt(), key);
+                }
+            }
+            self.db.write(batch).unwrap();
+        }
+
+        #[cfg(test)]
+        pub fn forget_wall_hint_for_test(&self, key: &[u8; 32], ts: u64) {
+            self.db
+                .delete_cf(self.cf_ix(), Self::ix_key(ts, key))
+                .unwrap();
+        }
+
         /// Test-only observation: number of rows in the reverse-map CF.
         #[cfg(test)]
         pub fn reverse_map_row_count(&self) -> usize {
             self.db
                 .iterator_cf(self.cf_kt(), rocksdb::IteratorMode::Start)
+                .filter(|item| item.as_ref().is_ok_and(|(key, _)| key.len() == 32))
                 .count()
         }
 
@@ -1112,121 +1606,7 @@ pub mod rocks {
             origin: Option<[u8; 32]>,
             first_seen_unix: Option<u64>,
         ) -> ColdPut {
-            let byte_len = value.len() as u64;
-            let ts = Self::now_secs();
-            // Make room BEFORE inserting, the way `InMemoryCold::put` already
-            // does.
-            //
-            // The ts-index key is `ts_secs(8) ‖ key(32)`, so entries written
-            // in the SAME second are ordered by key — and "the oldest" is then
-            // whichever key sorts first, not whichever arrived first. Insert a
-            // low key into a full tier inside one second and the entry the cap
-            // evicts is the one just written. The old code evicted after
-            // inserting and then said `Stored(None)` when the victim was the
-            // new key, on the stated reasoning that this "can't happen"; what
-            // the caller got was "stored, nothing evicted" for a value already
-            // off the disk, and its bytes and its first-seen stamp stayed on
-            // the books (report17 V17-M3).
-            //
-            // Evicting first makes that impossible by construction rather than
-            // by argument: the new key is not in the index yet, so it cannot
-            // be chosen.
-            //
-            // And it travels in the SAME batch as the entry it makes room for
-            // (report20 V18-M1). Two batches had two bad ends: the write in
-            // between could crash, losing the victim to admit nothing, and a
-            // failed put returned `Failed` while the victim — already gone
-            // from disk — was dropped from the return value, so the tier went
-            // on charging bytes for a value it no longer had.
-            let mut batch = rocksdb::WriteBatch::default();
-            let mut evicted: Option<([u8; 32], Vec<u8>)> = None;
-            let mut evicted_was_indexed = false;
-            // `Ok(None)` alone means "this key is new". An `Err` says nothing,
-            // and reading it as "new" makes room by evicting somebody for an
-            // entry that may be a plain overwrite.
-            let key_is_new = matches!(self.db.get_cf(self.cf_kt(), key), Ok(None));
-            if self.capacity > 0 && self.count >= self.capacity && key_is_new {
-                // The `victim != key` arm: staged deletes for the very key
-                // being written would be overwritten by the puts below — the
-                // entry would still be there, so reporting it evicted would
-                // credit its bytes back twice. It cannot normally be chosen
-                // (it has no reverse-map row, checked just above), but a torn
-                // legacy row could put it in the index, and the caller's
-                // accounting must not depend on that not happening.
-                if let Some((victim, value, was_indexed)) = self.stage_evict_oldest(&mut batch)
-                    && victim != key
-                {
-                    evicted_was_indexed = was_indexed;
-                    evicted = Some((victim, value));
-                }
-            }
-            // ONE batch per logical put. A stored entry is three rows — the
-            // value, the reverse map, the ts-index — and they used to go to
-            // disk as three independent writes of which only the FIRST was
-            // checked; the other two reported failure with a `log::warn!` and
-            // the count was then bumped regardless. Every durable state that
-            // leaves is reachable that way and none of them is recoverable at
-            // runtime: a value with no index rows is a GHOST (served by `get`,
-            // published by `iter_entries`, reachable by no eviction path and
-            // uncounted after restart), and index rows with no value are what
-            // used to freeze eviction for the whole tier (audit report5).
-            // RocksDB applies a WriteBatch atomically across column families,
-            // so the only two outcomes now are all three rows or none.
-            //
-            // Drop any stale (old_ts, key) row first. Same batch, applied in
-            // insertion order, so an overwrite within the same wall-clock
-            // second still ends with the fresh rows rather than deleting them.
-            let was_indexed = match self.stage_unindex(&mut batch, &key) {
-                Ok(indexed) => indexed,
-                Err(e) => {
-                    // Whether this key is already indexed decides both the
-                    // stale rows to drop and the direction the count moves.
-                    // Guessing "it is not" writes a fresh entry over an
-                    // existing one and leaves its old ts-index row behind, so
-                    // the value goes BACK to the caller instead (report21
-                    // V21-L3).
-                    log::warn!("dht.cold.rocksdb: put failed ({e}); not stored");
-                    return ColdPut::Failed(value);
-                }
-            };
-            batch.put(key, &value);
-            batch.put_cf(self.cf_kt(), key, Self::kt_value(ts, byte_len));
-            batch.put_cf(self.cf_ix(), Self::ix_key(ts, &key), []);
-            match origin {
-                Some(origin) => batch.put_cf(self.cf_origin(), key, origin),
-                // An overwrite by a publisher this node cannot name must not
-                // leave the previous one charged for it.
-                None => batch.delete_cf(self.cf_origin(), key),
-            }
-            match first_seen_unix {
-                Some(secs) => {
-                    batch.put_cf(self.cf_first_seen(), key, secs.to_be_bytes());
-                }
-                // No stamp offered: drop a stale one rather than let the new
-                // value inherit the age of whatever was here before.
-                None => batch.delete_cf(self.cf_first_seen(), key),
-            }
-            if let Err(e) = self.write_batch(batch) {
-                // Hand the value BACK rather than dropping it. Returning
-                // `None` here was indistinguishable from "stored, nothing
-                // evicted", so a disk-full write silently lost a DHT value
-                // that demotion had already taken out of the hot tier
-                // (audit V-08).
-                log::warn!("dht.cold.rocksdb: put failed ({e}); not stored");
-                return ColdPut::Failed(value);
-            }
-            // The entry is real only now, so only now does it count — and
-            // the eviction landed in the very same write, so its count moves
-            // here too or not at all.
-            if evicted_was_indexed {
-                self.count = self.count.saturating_sub(1);
-            }
-            if !was_indexed {
-                self.count += 1;
-            }
-            // Room was made above, so anything reported here is a different
-            // entry by construction.
-            ColdPut::Stored(evicted)
+            self.put_at(key, value, origin, first_seen_unix, Self::now_secs())
         }
 
         fn set_origin(&mut self, key: &[u8; 32], origin: &[u8; 32]) {
@@ -1441,7 +1821,7 @@ pub mod rocks {
         /// batch or the eviction did not happen and must not be reported.
         fn evict_oldest(&mut self) -> Option<([u8; 32], Vec<u8>)> {
             let mut batch = rocksdb::WriteBatch::default();
-            let (key, value, was_indexed) = self.stage_evict_oldest(&mut batch)?;
+            let (key, value, was_indexed) = self.stage_capacity_eviction(&mut batch)?;
             if let Err(e) = self.write_batch(batch) {
                 log::warn!("dht.cold.rocksdb: eviction of the oldest entry failed: {e}");
                 return None;
@@ -4141,6 +4521,190 @@ mod tests {
         assert_eq!(cold.ts_index_row_count(), 0, "index drained with the tier");
     }
 
+    #[cfg(feature = "rocksdb-cold")]
+    #[test]
+    fn rocksdb_capacity_order_survives_calendar_offsets_and_reopen() {
+        use super::{ColdBackend, ColdPut};
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("c");
+        const BASE: u64 = 1_800_000_000;
+        // Reverse the key order and mix equal or corrected calendar values.
+        // Reopen before every insert and before selecting the oldest.
+        let stamps = [
+            BASE,
+            BASE,
+            BASE - 120,
+            BASE + 120,
+            BASE - 3600,
+            BASE + 3600,
+            BASE - 86_400,
+            BASE + 86_400,
+            BASE - 31_536_000,
+            BASE + 31_536_000,
+            BASE - 315_360_000,
+            BASE + 315_360_000,
+        ];
+        for (i, stamp) in stamps.into_iter().enumerate() {
+            let mut cold = super::rocks::RocksDbCold::open(&path, stamps.len()).unwrap();
+            let key = [255 - i as u8; 32];
+            assert!(matches!(
+                cold.put_at_for_test(key, vec![i as u8; 8], stamp),
+                ColdPut::Stored(None)
+            ));
+            assert_eq!(cold.order_row_count(), i + 1);
+        }
+        let mut cold = super::rocks::RocksDbCold::open(&path, stamps.len()).unwrap();
+        // Admission evicts the first insert, not the lowest key or the
+        // earliest wall timestamp. Rewriting a held key makes it newest.
+        assert!(matches!(
+            cold.put_at_for_test([1; 32], b"new".to_vec(), BASE),
+            ColdPut::Stored(Some((key, _))) if key == [255; 32]
+        ));
+        assert!(matches!(
+            cold.put_at_for_test([254; 32], b"refreshed".to_vec(), BASE - 315_360_000),
+            ColdPut::Stored(None)
+        ));
+        assert_eq!(cold.order_row_count(), stamps.len());
+        drop(cold);
+        let mut cold = super::rocks::RocksDbCold::open(&path, stamps.len()).unwrap();
+        for key in (2..stamps.len()).map(|i| 255 - i as u8).chain([1, 254]) {
+            assert_eq!(cold.evict_oldest().unwrap().0, [key; 32]);
+        }
+        assert_eq!(cold.len(), 0);
+        assert_eq!(cold.order_row_count(), 0);
+        assert_eq!(cold.ts_index_row_count(), 0);
+        assert_eq!(cold.reverse_map_row_count(), 0);
+        cold.evict_oldest(); // empty maintenance pass must not disable order
+        cold.put_at_for_test([0; 32], b"zero".to_vec(), BASE);
+        cold.put_at_for_test([2; 32], b"later".to_vec(), BASE - 100);
+        assert_eq!(cold.order_row_count(), 2);
+        assert_eq!(cold.evict_oldest().unwrap().0, [0; 32]);
+    }
+
+    #[cfg(feature = "rocksdb-cold")]
+    #[test]
+    fn rocksdb_order_metadata_is_rebuilt_after_legacy_cleanup_and_overwrite() {
+        use super::ColdBackend;
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("c");
+        {
+            let cold = super::rocks::RocksDbCold::open(&path, 0).unwrap();
+            // Original on-disk format without the optional auxiliary index.
+            for (key, ts) in [([9; 32], 30), ([1; 32], 20)] {
+                cold.plant_unindexed_value(&key, &[3; 4]);
+                cold.plant_index_rows(ts, &key, 4);
+            }
+        }
+        {
+            let mut cold = super::rocks::RocksDbCold::open(&path, 0).unwrap();
+            assert_eq!(cold.order_row_count(), 2);
+            assert_eq!(cold.cold_total_bytes(), Some(8));
+            assert_eq!(cold.evict_oldest().unwrap().0, [1; 32]);
+            cold.put_at_for_test([2; 32], b"two".to_vec(), 10);
+            cold.forget_order_as_legacy_reader();
+            // Old reader preserves values and may write a new 16-byte
+            // reverse row with no sequence suffix.
+            cold.plant_index_rows(40, &[9; 32], 4);
+        }
+        {
+            let mut cold = super::rocks::RocksDbCold::open(&path, 0).unwrap();
+            assert_eq!(cold.order_row_count(), 2);
+            assert_eq!(cold.iter_keys().len(), 2);
+            assert_eq!(cold.ts_index_row_count(), 2);
+            assert_eq!(cold.evict_oldest().unwrap().0, [2; 32]);
+            cold.put_at_for_test([1; 32], b"newer".to_vec(), 1);
+            // Emulate a legacy overwrite leaving the auxiliary row behind.
+            cold.plant_index_rows(90, &[9; 32], 4);
+        }
+        let mut cold = super::rocks::RocksDbCold::open(&path, 0).unwrap();
+        assert_eq!(cold.order_row_count(), 2);
+        assert_eq!(cold.evict_oldest().unwrap().0, [1; 32]);
+        assert_eq!(cold.evict_oldest().unwrap().0, [9; 32]);
+        assert_eq!(cold.order_row_count(), 0);
+    }
+
+    #[cfg(feature = "rocksdb-cold")]
+    #[test]
+    fn rocksdb_order_rebuild_crosses_bounded_batch_and_preserves_all_values() {
+        use super::ColdBackend;
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("c");
+        const N: u32 = 1025;
+        fn key(n: u32) -> [u8; 32] {
+            let mut key = [0; 32];
+            key[28..].copy_from_slice(&n.to_be_bytes());
+            key
+        }
+        {
+            let cold = super::rocks::RocksDbCold::open(&path, 0).unwrap();
+            for i in 0..N {
+                cold.plant_unindexed_value(&key(i), &i.to_be_bytes());
+                cold.plant_index_rows(u64::from(N - i), &key(i), 4);
+            }
+        }
+        {
+            let cold = super::rocks::RocksDbCold::open(&path, 0).unwrap();
+            assert_eq!(cold.len(), N as usize);
+            assert_eq!(cold.order_row_count(), N as usize);
+            assert_eq!(cold.cold_total_bytes(), Some(u64::from(N) * 4));
+            assert_eq!(cold.iter_keys().len(), N as usize);
+        }
+        let mut cold = super::rocks::RocksDbCold::open(&path, 0).unwrap();
+        // The reconstructed legacy order is by the previously stored wall
+        // index. Subsequent inserts use the independent sequence.
+        cold.put_at_for_test(key(N), b"new".to_vec(), 0);
+        for i in (0..N).rev() {
+            assert_eq!(
+                cold.evict_oldest(),
+                Some((key(i), i.to_be_bytes().to_vec()))
+            );
+        }
+        assert_eq!(cold.evict_oldest(), Some((key(N), b"new".to_vec())));
+        assert_eq!(cold.order_row_count(), 0);
+        assert_eq!(cold.reverse_map_row_count(), 0);
+        assert_eq!(cold.ts_index_row_count(), 0);
+    }
+
+    #[cfg(feature = "rocksdb-cold")]
+    #[test]
+    fn rocksdb_capacity_admission_does_not_grow_after_local_index_failure() {
+        use super::{ColdBackend, ColdPut};
+        let dir = tempfile::tempdir().unwrap();
+        let mut cold = super::rocks::RocksDbCold::open(dir.path().join("c"), 1).unwrap();
+        cold.put_at_for_test([1; 32], b"held".to_vec(), 30);
+        cold.forget_order_as_legacy_reader();
+        cold.forget_wall_hint_for_test(&[1; 32], 30);
+        assert!(matches!(
+            cold.put_at_for_test([2; 32], b"new".to_vec(), 1),
+            ColdPut::Failed(value) if value == b"new"
+        ));
+        assert_eq!(cold.len(), 1);
+        assert_eq!(cold.get(&[1; 32]), Some(b"held".to_vec()));
+        assert!(!cold.contains(&[2; 32]));
+    }
+
+    #[cfg(feature = "rocksdb-cold")]
+    #[test]
+    fn rocksdb_order_does_not_change_legacy_age_index_or_count_after_removal() {
+        use super::ColdBackend;
+        let dir = tempfile::tempdir().unwrap();
+        let mut cold = super::rocks::RocksDbCold::open(dir.path().join("c"), 0).unwrap();
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_secs();
+        cold.put_at_for_test([1; 32], b"first".to_vec(), now);
+        cold.put_at_for_test([2; 32], b"old".to_vec(), now.saturating_sub(10));
+        let removed = cold.retain_newer_than_where(
+            std::time::Instant::now() - std::time::Duration::from_secs(2),
+            &|_| true,
+        );
+        assert_eq!(removed, vec![([2; 32], 3)]);
+        assert_eq!(cold.order_row_count(), 1);
+        assert_eq!(cold.evict_oldest(), Some(([1; 32], b"first".to_vec())));
+        assert_eq!(cold.order_row_count(), 0);
+    }
+
     /// audit report5, the same defect seen where it hurts: with cold eviction
     /// frozen by one dangling index row, `TieredStore`'s byte-cap loop falls
     /// straight through to the hot tier and drops a hot entry on every put,
@@ -4505,6 +5069,7 @@ mod tests {
             cold.contains(&[1u8; 32]),
             "the failed delete kept its value"
         );
+        assert_eq!(cold.order_row_count(), 1);
         assert_eq!(cold.reverse_map_row_count(), 1);
         assert_eq!(cold.ts_index_row_count(), 1);
         assert_eq!(cold.cold_total_bytes(), Some(6));
@@ -4588,6 +5153,7 @@ mod tests {
         );
         assert!(!cold.contains(&[3u8; 32]));
         assert_eq!(cold.cold_total_bytes(), Some(6));
+        assert_eq!(cold.order_row_count(), 2);
     }
 
     /// audit cycle-6 (T5-B): TTL eviction works end-to-end on the disk tier —
