@@ -441,7 +441,7 @@ impl NodeRuntime {
                             // clean-close drop_subscriber removed them before).
                             if let Some(reg) = &rendezvous_registry {
                                 let dropped = reg.evict_expired(
-                                    veil_util::unix_secs_now_u64(),
+                                    veil_anonymity::circuit_clock::now_secs(),
                                     veil_anonymity::rendezvous::DEFAULT_RENDEZVOUS_REGISTRY_TTL_SECS,
                                 );
                                 if dropped > 0 {

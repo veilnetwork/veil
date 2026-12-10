@@ -28,7 +28,7 @@
 //! serialize against everything else.
 //!
 //! `last_active` is `HashMap<peer_id, AtomicU64>` so the hot send path
-//! updates timestamps via `Relaxed` store without taking the write lock.
+//! updates local activity order via relaxed atomics without taking the write lock.
 //! Closed-channel cleanup is **lazy**: broadcasts detect closed mpsc but
 //! cannot remove from the map under a read lock, so eviction defers to
 //! the next write-lock op (`prune_closed` runs from register / unregister
@@ -214,11 +214,11 @@ pub struct SessionTxRegistry {
     replication: crate::local_replication::LocalReplication,
     source_activity: Arc<crate::local_source_activity::LocalSourceActivity>,
     senders: HashMap<NodeIdBytes, SessionTxEntry>,
-    /// Last send time per peer (Unix milliseconds). `AtomicU64` so the
-    /// hot send path can update from `&self` under the outer read lock —
-    /// LRU eviction tolerates slight staleness because the maintenance
-    /// tick runs at second granularity, not millis.
+    /// Last admitted local activity order per peer. The LRU needs ordering,
+    /// not a date or an elapsed interval. No clock reading can reorder it.
     last_active: HashMap<NodeIdBytes, AtomicU64>,
+    /// Registry-local monotonically increasing activity order.
+    activity_sequence: AtomicU64,
     capacity: usize,
     latest_registration: u64,
     session_changes: watch::Sender<()>,
@@ -246,6 +246,7 @@ impl Default for SessionTxRegistry {
             source_activity: Arc::default(),
             senders: HashMap::new(),
             last_active: HashMap::new(),
+            activity_sequence: AtomicU64::new(1),
             capacity: DEFAULT_TX_QUEUE_DEPTH,
             latest_registration: 0,
             session_changes: watch::Sender::new(()),
@@ -264,6 +265,14 @@ pub fn now_ms() -> u64 {
 impl SessionTxRegistry {
     pub fn new() -> Self {
         Self::default()
+    }
+
+    fn next_activity_order(&self) -> u64 {
+        self.activity_sequence
+            .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |n| {
+                Some(n.saturating_add(1))
+            })
+            .expect("activity sequence update always accepts")
     }
 
     /// Publish fresh endpoint observations for this node's own sources. The
@@ -320,6 +329,7 @@ impl SessionTxRegistry {
             source_activity: Arc::default(),
             senders: HashMap::new(),
             last_active: HashMap::new(),
+            activity_sequence: AtomicU64::new(1),
             capacity,
             latest_registration: 0,
             session_changes: watch::Sender::new(()),
@@ -337,6 +347,7 @@ impl SessionTxRegistry {
             source_activity: Arc::default(),
             senders: HashMap::new(),
             last_active: HashMap::new(),
+            activity_sequence: AtomicU64::new(1),
             capacity,
             latest_registration: 0,
             session_changes: watch::Sender::new(()),
@@ -416,7 +427,8 @@ impl SessionTxRegistry {
                 recent_neighbor_offers: Mutex::default(),
             },
         );
-        self.last_active.insert(peer_id, AtomicU64::new(now_ms()));
+        self.last_active
+            .insert(peer_id, AtomicU64::new(self.next_activity_order()));
         self.session_changes.send_replace(());
         rx
     }
@@ -450,7 +462,8 @@ impl SessionTxRegistry {
                 recent_neighbor_offers: Mutex::default(),
             },
         );
-        self.last_active.insert(peer_id, AtomicU64::new(now_ms()));
+        self.last_active
+            .insert(peer_id, AtomicU64::new(self.next_activity_order()));
         self.session_changes.send_replace(());
         rx
     }
@@ -491,7 +504,8 @@ impl SessionTxRegistry {
                 recent_neighbor_offers: Mutex::default(),
             },
         );
-        self.last_active.insert(peer_id, AtomicU64::new(now_ms()));
+        self.last_active
+            .insert(peer_id, AtomicU64::new(self.next_activity_order()));
         self.session_changes.send_replace(());
         Some(rx)
     }
@@ -603,7 +617,8 @@ impl SessionTxRegistry {
                 recent_neighbor_offers: Mutex::default(),
             },
         );
-        self.last_active.insert(peer_id, AtomicU64::new(now_ms()));
+        self.last_active
+            .insert(peer_id, AtomicU64::new(self.next_activity_order()));
         self.session_changes.send_replace(());
         Some(rx)
     }
@@ -1115,7 +1130,7 @@ impl SessionTxRegistry {
             expires_at,
         ) {
             if let Some(ts) = self.last_active.get(peer_id) {
-                ts.store(now_ms(), Ordering::Relaxed);
+                ts.fetch_max(self.next_activity_order(), Ordering::Relaxed);
             }
             Ok(())
         } else if std::time::Instant::now() >= expires_at {
@@ -1234,7 +1249,7 @@ impl SessionTxRegistry {
         if result.is_ok()
             && let Some(ts) = self.last_active.get(peer_id)
         {
-            ts.store(now_ms(), Ordering::Relaxed);
+            ts.fetch_max(self.next_activity_order(), Ordering::Relaxed);
         }
         result
     }
@@ -1298,7 +1313,7 @@ impl SessionTxRegistry {
         let result = match queued {
             Ok(_) => {
                 if let Some(ts) = self.last_active.get(peer_id) {
-                    ts.store(now_ms(), Ordering::Relaxed);
+                    ts.fetch_max(self.next_activity_order(), Ordering::Relaxed);
                 }
                 Ok(())
             }
@@ -1619,9 +1634,9 @@ impl SessionTxRegistry {
     }
 
     /// Evict the `n` least-recently-active sessions to free memory.
-    /// Drops the mpsc sender for the oldest sessions. Reads timestamps
-    /// via `AtomicU64::load` so it observes whatever the hot send path
-    /// has stored without contention. Returns the count evicted.
+    /// Drops the mpsc sender for the least recently used sessions. Reads
+    /// local activity order via `AtomicU64::load` so it observes whatever
+    /// the hot send path has recorded without contention. Returns the count evicted.
     pub fn evict_lru(&mut self, n: usize) -> usize {
         self.prune_closed();
         if n == 0 || self.senders.is_empty() {
@@ -2277,9 +2292,9 @@ mod tests {
         assert!(rx.try_recv_envelope().is_err());
     }
 
-    /// `send_to` under `&self` updates `last_active` via atomic store;
-    /// `evict_lru` (`&mut self`) observes the latest timestamp.
-    #[tokio::test]
+    /// `send_to` under `&self` updates activity order;
+    /// `evict_lru` (`&mut self`) observes it without elapsed time.
+    #[tokio::test(start_paused = true)]
     async fn last_active_updated_by_send_under_shared_self() {
         for timed in [false, true] {
             let mut reg = SessionTxRegistry::new();
@@ -2287,27 +2302,50 @@ mod tests {
             let peer_b = [11u8; 32];
             let _rx_a = reg.register(peer_a);
             let _rx_b = reg.register(peer_b);
-            // Both peers registered at ~same Instant. Send only to B —
-            // its last_active bumps; A stays at register-time value.
-            tokio::time::sleep(std::time::Duration::from_millis(2)).await;
+            // A was registered first. Send to A while the local test clock
+            // is frozen. A must now be newer than B, without a timer tick.
+            let before = tokio::time::Instant::now();
             let bytes = veil_bufpool::pooled_shared_from_vec(b"x".to_vec());
             if timed {
                 reg.send_to_before_result(
-                    &peer_b,
+                    &peer_a,
                     INTERACTIVE,
                     bytes.to_vec(),
                     std::time::Instant::now() + std::time::Duration::from_secs(1),
                 )
                 .unwrap();
             } else {
-                assert!(reg.send_to_arc(&peer_b, INTERACTIVE, bytes));
+                assert!(reg.send_to_arc(&peer_a, INTERACTIVE, bytes));
             }
-            // evict_lru(1) should drop A (older last_active) not B.
+            // No elapsed time: evict B, even though its registration was later.
+            assert_eq!(tokio::time::Instant::now(), before);
             let evicted = reg.evict_lru(1);
             assert_eq!(evicted, 1);
-            assert!(!reg.has_session(&peer_a), "older peer A evicted");
-            assert!(reg.has_session(&peer_b), "recently-active peer B retained");
+            assert!(!reg.has_session(&peer_b), "older peer B evicted");
+            assert!(reg.has_session(&peer_a), "recently-active peer A retained");
         }
+    }
+
+    #[test]
+    fn registry_lru_tracks_registration_and_admitted_sends_only() {
+        let mut reg = SessionTxRegistry::with_capacity(1);
+        let a = [21u8; 32];
+        let b = [22u8; 32];
+        let c = [23u8; 32];
+        let _a_rx = reg.register(a);
+        let _b_rx = reg.register(b);
+        let _c_rx = reg.register(c);
+        reg.send_to_result(&a, INTERACTIVE, vec![1]).unwrap();
+        reg.send_to_result(&b, INTERACTIVE, vec![2]).unwrap();
+        assert_eq!(
+            reg.send_to_result(&a, INTERACTIVE, vec![3]),
+            Err(SendToError::Full)
+        );
+        assert_eq!(reg.evict_lru(1), 1);
+        assert!(!reg.has_session(&c));
+        assert_eq!(reg.evict_lru(1), 1);
+        assert!(!reg.has_session(&a));
+        assert!(reg.has_session(&b));
     }
 
     #[tokio::test]

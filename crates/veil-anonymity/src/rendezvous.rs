@@ -1792,7 +1792,8 @@ pub struct RendezvousSubscriber {
     /// rendezvous does NOT decrypt anything — payloads are sealed to
     /// this key by the sender.
     pub receiver_x25519_pk: [u8; X25519_PK_LEN],
-    pub registered_at_unix: u64,
+    /// Local elapsed seconds, in the same clock domain as circuit lifecycle.
+    pub registered_at_tick: u64,
 }
 
 /// In-memory `(peer_node_id, cookie)` → subscriber map. Bounded and
@@ -1938,7 +1939,7 @@ impl RendezvousRegistry {
     /// can spoof.
     ///
     /// Idempotent on same-subscriber repeat (refreshes
-    /// `registered_at_unix`). Because the key includes `peer_node_id`,
+    /// `registered_at_tick`). Because the key includes `peer_node_id`,
     /// two different peers registering the same (public) cookie no
     /// longer collide — each gets its own entry. This is what defeats
     /// cookie-squatting: an attacker who scraped a victim's ad cannot
@@ -1951,7 +1952,7 @@ impl RendezvousRegistry {
     /// [`RegistryError::PubkeyRotationNeedsFreshCookie`]. Peers
     /// rotating their X25519 key must unregister the old cookie first
     /// and register a fresh one. Other fields (e.g.
-    /// `registered_at_unix`) may still refresh in-place.
+    /// `registered_at_tick`) may still refresh in-place.
     pub fn register(
         &self,
         cookie: [u8; AUTH_COOKIE_LEN],
@@ -2015,24 +2016,24 @@ impl RendezvousRegistry {
                 .cookies
                 .iter()
                 .filter(|((p, _), _)| *p == peer)
-                .min_by_key(|(_, s)| s.registered_at_unix)
+                .min_by_key(|(_, s)| s.registered_at_tick)
                 .map(|(k, _)| *k)
         {
             g.remove_cookie(&oldest_own);
         }
         if g.cookies.len() >= self.max_registrations {
             // At capacity: evict the oldest registration (smallest
-            // `registered_at_unix`) to admit the new one rather than failing
+            // `registered_at_tick`) to admit the new one rather than failing
             // closed. Plain fail-closed turned a flood of `(attacker, cookie_i)`
             // registrations into a full lockout of every legitimate receiver;
             // LRU eviction degrades that to churn — genuine receivers republish
-            // their ads before expiry, refreshing `registered_at_unix` and
+            // their ads before expiry, refreshing `registered_at_tick` and
             // keeping themselves out of the oldest-eviction set. O(n) scan fires
             // only on the rare full-path. (audit cycle-8 F5.)
             if let Some(oldest_key) = g
                 .cookies
                 .iter()
-                .min_by_key(|(_, s)| s.registered_at_unix)
+                .min_by_key(|(_, s)| s.registered_at_tick)
                 .map(|(k, _)| *k)
             {
                 g.remove_cookie(&oldest_key);
@@ -2106,21 +2107,21 @@ impl RendezvousRegistry {
             .cloned()
     }
 
-    /// drop every registration older than
-    /// `now_unix - ttl_secs`. Operators (typically the dispatcher's
+    /// Drop every registration older than
+    /// `now_tick - ttl_secs` on the process-local elapsed clock. Operators (typically the dispatcher's
     /// periodic-cleanup tick) call this with `DEFAULT_RENDEZVOUS_REGISTRY_TTL_SECS`
     /// to bound the linkability window of stale `(peer_node_id
     /// receiver_x25519_pk)` pairs. Returns the number of entries
     /// evicted.
-    pub fn evict_expired(&self, now_unix: u64, ttl_secs: u64) -> usize {
+    pub fn evict_expired(&self, now_tick: u64, ttl_secs: u64) -> usize {
         let mut g = self.inner.lock().unwrap_or_else(|p| p.into_inner());
-        let cutoff = now_unix.saturating_sub(ttl_secs);
+        let cutoff = now_tick.saturating_sub(ttl_secs);
         // Field-borrow both maps so the retain closure can decrement `per_peer`
         // in lockstep with each removed cookie (audit cycle-10).
         let RendezvousRegistryInner { cookies, per_peer } = &mut *g;
         let before = cookies.len();
         cookies.retain(|(p, _), sub| {
-            let keep = sub.registered_at_unix >= cutoff;
+            let keep = sub.registered_at_tick >= cutoff;
             if !keep && let Some(c) = per_peer.get_mut(p) {
                 *c -= 1;
             }
@@ -3049,7 +3050,7 @@ mod tests {
         RendezvousSubscriber {
             peer_node_id: [byte; NODE_ID_LEN],
             receiver_x25519_pk: [byte ^ 0xFF; X25519_PK_LEN],
-            registered_at_unix: 1_700_000_000,
+            registered_at_tick: 1_700_000_000,
         }
     }
 
@@ -3152,10 +3153,10 @@ mod tests {
         let sub_v1 = make_subscriber(0x55);
         reg.register(cookie, sub_v1.clone()).unwrap();
         let mut sub_v2 = sub_v1.clone();
-        sub_v2.registered_at_unix = sub_v1.registered_at_unix + 60;
+        sub_v2.registered_at_tick = sub_v1.registered_at_tick + 60;
         reg.register(cookie, sub_v2.clone()).unwrap();
         let r = reg.lookup(&sub_v1.peer_node_id, &cookie).unwrap();
-        assert_eq!(r.registered_at_unix, sub_v2.registered_at_unix);
+        assert_eq!(r.registered_at_tick, sub_v2.registered_at_tick);
     }
 
     /// escape valve: rotation through unregister-then-register
@@ -3184,9 +3185,9 @@ mod tests {
         let reg = RendezvousRegistry::default();
         let now = 1_700_000_000u64;
         let mut s_old = make_subscriber(0x10);
-        s_old.registered_at_unix = now - 7 * 3600; // 7h old, stale
+        s_old.registered_at_tick = now - 7 * 3600; // 7h old, stale
         let mut s_fresh = make_subscriber(0x20);
-        s_fresh.registered_at_unix = now - 3600; // 1h old, still fresh
+        s_fresh.registered_at_tick = now - 3600; // 1h old, still fresh
         reg.register([0xA0; AUTH_COOKIE_LEN], s_old).unwrap();
         reg.register([0xA1; AUTH_COOKIE_LEN], s_fresh).unwrap();
         let evicted = reg.evict_expired(now, DEFAULT_RENDEZVOUS_REGISTRY_TTL_SECS);
@@ -3499,7 +3500,7 @@ mod tests {
             RendezvousSubscriber {
                 peer_node_id: victim_peer,
                 receiver_x25519_pk: [0x01; X25519_PK_LEN],
-                registered_at_unix: 1_700_000_000,
+                registered_at_tick: 1_700_000_000,
             },
         )
         .unwrap();
@@ -3510,7 +3511,7 @@ mod tests {
                 RendezvousSubscriber {
                     peer_node_id: [0xAAu8; NODE_ID_LEN],
                     receiver_x25519_pk: [0x02; X25519_PK_LEN],
-                    registered_at_unix: 1_700_000_100 + i as u64,
+                    registered_at_tick: 1_700_000_100 + i as u64,
                 },
             )
             .unwrap();
@@ -3553,7 +3554,7 @@ mod tests {
         let sub = RendezvousSubscriber {
             peer_node_id: device,
             receiver_x25519_pk: [0x01; X25519_PK_LEN],
-            registered_at_unix: 1,
+            registered_at_tick: 1,
         };
         // Both halves of one registration, as the relay makes them.
         reg.register_as(device, cookie, sub.clone()).expect("own");
@@ -3585,7 +3586,7 @@ mod tests {
             RendezvousSubscriber {
                 peer_node_id: successor,
                 receiver_x25519_pk: [0x02; X25519_PK_LEN],
-                registered_at_unix: 2,
+                registered_at_tick: 2,
             },
         )
         .expect("the successor registers");
@@ -3615,7 +3616,7 @@ mod tests {
         let to_device = |x: u8| RendezvousSubscriber {
             peer_node_id: device,
             receiver_x25519_pk: [x; X25519_PK_LEN],
-            registered_at_unix: 1,
+            registered_at_tick: 1,
         };
 
         // Two identities, both delivering to the same device — one session,
@@ -3631,7 +3632,7 @@ mod tests {
             RendezvousSubscriber {
                 peer_node_id: [0xE1u8; NODE_ID_LEN],
                 receiver_x25519_pk: [3; X25519_PK_LEN],
-                registered_at_unix: 1,
+                registered_at_tick: 1,
             },
         )
         .expect("register");
@@ -3675,7 +3676,7 @@ mod tests {
         let subscriber = RendezvousSubscriber {
             peer_node_id: device,
             receiver_x25519_pk: [0x01; X25519_PK_LEN],
-            registered_at_unix: 1,
+            registered_at_tick: 1,
         };
 
         reg.register_as(identity, cookie, subscriber.clone())
@@ -3721,7 +3722,7 @@ mod tests {
                 RendezvousSubscriber {
                     peer_node_id: owner,
                     receiver_x25519_pk: [pk; X25519_PK_LEN],
-                    registered_at_unix: 1,
+                    registered_at_tick: 1,
                 },
             )
             .expect("each owner gets its own slot");
@@ -3753,7 +3754,7 @@ mod tests {
         let sub = |p: u8, t: u64| RendezvousSubscriber {
             peer_node_id: [p; NODE_ID_LEN],
             receiver_x25519_pk: [0x01; X25519_PK_LEN],
-            registered_at_unix: t,
+            registered_at_tick: t,
         };
         let assert_consistent = |reg: &RendezvousRegistry| {
             let g = reg.inner.lock().unwrap_or_else(|p| p.into_inner());
@@ -3802,7 +3803,7 @@ mod tests {
     #[test]
     fn cycle8_f5_registry_full_evicts_oldest_instead_of_failing() {
         // audit cycle-8 F5 — at capacity, register() must evict the oldest
-        // entry (smallest registered_at_unix) and admit the new one rather than
+        // entry (smallest registered_at_tick) and admit the new one rather than
         // fail-closed, so a registration flood can't lock out fresh receivers.
         let reg = RendezvousRegistry::with_capacity(3);
         let cookie_of = |i: u8| {
@@ -3814,7 +3815,7 @@ mod tests {
             let sub = RendezvousSubscriber {
                 peer_node_id: [i; NODE_ID_LEN],
                 receiver_x25519_pk: [i ^ 0xFF; X25519_PK_LEN],
-                registered_at_unix: 1_700_000_000 + i as u64, // i=0 is oldest
+                registered_at_tick: 1_700_000_000 + i as u64, // i=0 is oldest
             };
             reg.register(cookie_of(i), sub).unwrap();
         }
@@ -3822,7 +3823,7 @@ mod tests {
         let newest = RendezvousSubscriber {
             peer_node_id: [0xAA; NODE_ID_LEN],
             receiver_x25519_pk: [0x55; X25519_PK_LEN],
-            registered_at_unix: 1_700_000_100,
+            registered_at_tick: 1_700_000_100,
         };
         reg.register(cookie_of(0xAA), newest).unwrap();
 

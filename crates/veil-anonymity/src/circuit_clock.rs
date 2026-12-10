@@ -1,10 +1,10 @@
-//! Process-local circuit lifecycle clock. Never used as a wire timestamp,
+//! Process-local circuit and rendezvous lifecycle clock. Never used as a wire timestamp,
 //! registration epoch, descriptor period or certificate time.
 
 use std::sync::OnceLock;
 use std::time::Instant;
 
-/// All local circuit tables and their runtime producers share this origin.
+/// All local circuit/rendezvous tables and their runtime producers share this origin.
 /// Zero is reserved for "no activity yet"; the arbitrary offset has no
 /// calendar interpretation and leaves room for synthetic older observations.
 pub fn now_secs() -> u64 {

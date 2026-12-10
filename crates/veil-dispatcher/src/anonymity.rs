@@ -682,17 +682,14 @@ impl FrameDispatcher {
             // serve as rendezvous" to anyone probing).
             return DispatchResult::NoResponse;
         };
-        let now = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map(|d| d.as_secs())
-            .unwrap_or(0);
+        let now = veil_anonymity::circuit_clock::now_secs();
         let subscriber = RendezvousSubscriber {
             // veil-anonymity stores peer_node_id as raw [u8; 32]
             // (it's an external crate that doesn't know about
             // `cfg::NodeId`). Convert at the crate boundary.
             peer_node_id: *node_id.as_bytes(),
             receiver_x25519_pk: req.receiver_x25519_pk,
-            registered_at_unix: now,
+            registered_at_tick: now,
         };
         // The address this peer ANSWERS FOR, when it is not the one it
         // connected as. A device connects under its own transport id; its
@@ -2445,7 +2442,9 @@ mod tests {
 
         let node_id_bytes: NodeIdBytes = [0xEE; 32];
         let node_id: NodeId = node_id_bytes.into();
+        let before = veil_anonymity::circuit_clock::now_secs();
         let result = dispatcher.dispatch_relay_chain(&hdr, &body, node_id);
+        let after = veil_anonymity::circuit_clock::now_secs();
         assert!(matches!(result, DispatchResult::NoResponse));
         // Registry is namespaced by the authenticated session
         // peer_node_id — look up under it.
@@ -2454,6 +2453,14 @@ mod tests {
             .expect("registered");
         assert_eq!(sub.peer_node_id, node_id_bytes);
         assert_eq!(sub.receiver_x25519_pk, req.receiver_x25519_pk);
+        // The real dispatcher and ordinary cleanup use the same local clock.
+        assert!((before..=after).contains(&sub.registered_at_tick));
+        let ttl = veil_anonymity::rendezvous::DEFAULT_RENDEZVOUS_REGISTRY_TTL_SECS;
+        assert_eq!(registry.evict_expired(sub.registered_at_tick + ttl, ttl), 0);
+        assert_eq!(
+            registry.evict_expired(sub.registered_at_tick + ttl + 1, ttl),
+            1
+        );
     }
 
     /// Register to node without registry (not configured as rendezvous)
@@ -4147,7 +4154,7 @@ mod tests {
                 RendezvousSubscriber {
                     peer_node_id: receiver_node_id,
                     receiver_x25519_pk,
-                    registered_at_unix: 1_700_000_000,
+                    registered_at_tick: 1_700_000_000,
                 },
             )
             .unwrap();
