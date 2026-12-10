@@ -109,7 +109,18 @@ pub trait ColdBackend: Send + Sync + std::fmt::Debug {
     ///
     /// Default implementation is a no-op for backends that do not track
     /// per-entry insert timestamps (e.g., RocksDB with its own compaction).
-    fn retain_newer_than(&mut self, _cutoff: Instant) -> Vec<([u8; 32], u64)> {
+    fn retain_newer_than(&mut self, cutoff: Instant) -> Vec<([u8; 32], u64)> {
+        self.retain_newer_than_where(cutoff, &|_| true)
+    }
+    /// Backend age is fallback evidence only for keys whose original
+    /// first-seen Instant is not held by TieredStore. In particular a wall
+    /// timestamp index must not override an already established elapsed age.
+    /// The default does not delete anything without checking the selector.
+    fn retain_newer_than_where(
+        &mut self,
+        _cutoff: Instant,
+        _eligible: &dyn Fn(&[u8; 32]) -> bool,
+    ) -> Vec<([u8; 32], u64)> {
         Vec::new()
     }
     /// Remove and return the OLDEST entry, if any.  Used by
@@ -339,14 +350,20 @@ impl ColdBackend for InMemoryCold {
         removed
     }
 
-    fn retain_newer_than(&mut self, cutoff: Instant) -> Vec<([u8; 32], u64)> {
+    fn retain_newer_than_where(
+        &mut self,
+        cutoff: Instant,
+        eligible: &dyn Fn(&[u8; 32]) -> bool,
+    ) -> Vec<([u8; 32], u64)> {
         // `order` is sorted by (ts, key); walk from the front and pop all
         // entries whose ts < cutoff in O(k log n) where k is the number of
         // expired entries.
         let mut expired_keys: Vec<[u8; 32]> = Vec::new();
         for &(ts, key) in self.order.keys() {
             if ts < cutoff {
-                expired_keys.push(key);
+                if eligible(&key) {
+                    expired_keys.push(key);
+                }
             } else {
                 break;
             }
@@ -1369,7 +1386,11 @@ pub mod rocks {
             removed
         }
 
-        fn retain_newer_than(&mut self, cutoff: Instant) -> Vec<([u8; 32], u64)> {
+        fn retain_newer_than_where(
+            &mut self,
+            cutoff: Instant,
+            eligible: &dyn Fn(&[u8; 32]) -> bool,
+        ) -> Vec<([u8; 32], u64)> {
             // The trait cutoff is a monotonic `Instant`; the index stores
             // wall-clock seconds. Convert: age = how far in the past `cutoff`
             // is, then wall_cutoff = now_wall − age. Entries with stored
@@ -1392,7 +1413,9 @@ pub mod rocks {
                 if u64::from_be_bytes(ts_arr) >= wall_cutoff {
                     break; // ordered: everything from here on is newer
                 }
-                if let Ok(k) = <[u8; 32]>::try_from(&ix_key[8..40]) {
+                if let Ok(k) = <[u8; 32]>::try_from(&ix_key[8..40])
+                    && eligible(&k)
+                {
                     victims.push(k);
                 }
             }
@@ -1668,11 +1691,13 @@ impl TieredStore {
             let unix_now = veil_util::unix_secs_now_u64();
             for (key, stamped) in rows {
                 let age = unix_now.saturating_sub(stamped);
-                cold_first_seen.insert(
-                    key,
-                    now.checked_sub(std::time::Duration::from_secs(age))
-                        .unwrap_or(now),
-                );
+                // A stamp older than this platform can represent as an
+                // Instant supplies no elapsed witness. Keep that row eligible
+                // for the legacy backend age check instead of marking it as
+                // freshly observed and shielding it from that check.
+                if let Some(first_seen) = now.checked_sub(Duration::from_secs(age)) {
+                    cold_first_seen.insert(key, first_seen);
+                }
             }
             if !cold_first_seen.is_empty() {
                 log::info!(
@@ -2372,7 +2397,18 @@ impl TieredStore {
             None => Vec::new(),
         };
         if let Some(cutoff) = now.checked_sub(ttl) {
-            removed_cold.extend(self.cold.retain_newer_than(cutoff));
+            // Only legacy/untracked rows need the backend's insertion age.
+            // A tracked row has stronger local elapsed first-seen evidence;
+            // a calendar jump in the disk index must not remove it early.
+            if self.cold_first_seen.is_empty() {
+                removed_cold.extend(self.cold.retain_newer_than(cutoff));
+            } else {
+                let tracked = &self.cold_first_seen;
+                removed_cold.extend(
+                    self.cold
+                        .retain_newer_than_where(cutoff, &|key| !tracked.contains_key(key)),
+                );
+            }
             // A backend's own stamp is when the entry was DEMOTED — it has no
             // idea when the record was first seen, and a durable one keeps no
             // stamp at all. So age the cold tier by what we kept for it: an
@@ -3944,6 +3980,45 @@ mod tests {
         assert_eq!(store.total_bytes(), 4, "fresh entry retained");
     }
 
+    #[test]
+    fn cold_elapsed_first_seen_wins_over_backend_insertion_date() {
+        let tracked = [11u8; 32];
+        let legacy = [12u8; 32];
+        let mut store = TieredStore::new(1, 10);
+        store.put(tracked, b"fresh".to_vec());
+        store.put(legacy, b"older".to_vec());
+        store.put([14u8; 32], b"hot".to_vec());
+        assert_eq!(store.total_bytes(), 13);
+        // Model one older backend row without a first-seen witness.
+        store.cold_first_seen.remove(&legacy);
+        // The backend sees an old insertion coordinate; an already
+        // established local first-seen clock says this tracked record is
+        // still fresh. Model the difference without changing the OS clock.
+        let now = Instant::now() + Duration::from_secs(3600);
+        store.cold_first_seen.insert(tracked, now);
+        let ttl = Duration::from_secs(60);
+        store.retain_fresh_age_only(now, ttl);
+        assert!(store.contains(&tracked));
+        assert!(!store.contains(&legacy), "legacy backend age still applies");
+        assert_eq!(store.total_bytes(), 5);
+        store.retain_fresh_age_only(now + ttl + Duration::from_secs(1), ttl);
+        assert!(!store.contains(&tracked), "elapsed expiry still applies");
+        assert_eq!(store.total_bytes(), 0);
+    }
+
+    #[test]
+    fn local_age_selection_does_not_override_value_expiry() {
+        let key = [13u8; 32];
+        let mut store = TieredStore::new(1, 10);
+        store.put(key, b"ordinary".to_vec());
+        store.put([14u8; 32], b"keep".to_vec());
+        assert_eq!(store.total_bytes(), 12);
+        let now = Instant::now();
+        store.retain_fresh(now, Duration::from_secs(3600), |value| value == b"ordinary");
+        assert!(!store.contains(&key));
+        assert_eq!(store.total_bytes(), 4);
+    }
+
     /// Audit cycle-8: `total_bytes` must be re-seeded from the persisted disk
     /// tier on reopen, so the global byte-cap accounts for already-stored data
     /// instead of starting at 0 and drifting across restarts.
@@ -4526,13 +4601,24 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let mut cold = super::rocks::RocksDbCold::open(dir.path().join("c"), 0).unwrap();
         cold.put([1u8; 32], b"old".to_vec());
-        // Cross a wall-clock second boundary so the entry's stored ts is < now.
+        cold.put([2u8; 32], b"tracked".to_vec());
+        // Cross a wall-clock second boundary so the insertion dates qualify.
         std::thread::sleep(std::time::Duration::from_millis(1100));
-        let removed = cold.retain_newer_than(std::time::Instant::now());
-        assert_eq!(removed.len(), 1, "the >1s-old entry must be evicted");
-        assert_eq!(removed[0].0, [1u8; 32]);
-        assert_eq!(cold.len(), 0);
+        let removed =
+            cold.retain_newer_than_where(std::time::Instant::now(), &|key| *key != [2u8; 32]);
+        assert_eq!(removed, vec![([1u8; 32], 3)]);
+        assert_eq!(cold.len(), 1);
+        assert!(
+            cold.contains(&[2u8; 32]),
+            "tracked age is not the disk date"
+        );
         assert!(!cold.contains(&[1u8; 32]));
+        // The legacy all-keys convenience method retains its behavior.
+        assert_eq!(
+            cold.retain_newer_than(std::time::Instant::now()),
+            vec![([2u8; 32], 7)],
+        );
+        assert_eq!(cold.len(), 0);
     }
 }
 
