@@ -612,41 +612,21 @@ unsafe fn start_deferred_impl(
     )
 }
 
-/// Where THIS boot's deferred working directory belongs, given the admin socket
-/// it was handed.
+/// Where THIS boot's deferred working directory belongs, given its local
+/// admin endpoint anchor. The explicit parent is the host's per-run directory
+/// (also for authenticated loopback TCP). Keeping the native scratch child in
+/// that owner scope makes crash cleanup independent of wall-clock file age.
+/// A bare relative socket has no explicit parent and retains the platform
+/// temporary-directory default.
 ///
-/// Android only: `std::env::temp_dir()` there is `/data/local/tmp`, which an
-/// ordinary app cannot write, so the deferred boot's `tempfile` dir fails with
-/// EACCES and the node thread dies before binding its admin socket. The admin
-/// socket already lives somewhere the app can write, so its parent is the
-/// answer. Everywhere else the platform temp dir is correct and this is `None`.
-///
-/// Derived per boot, deliberately. This was process-wide state — first
-/// `set_var("TMPDIR", ..)` (an environment write in a threaded host: undefined
-/// behaviour, audit V-06), then a `OnceLock` whose FIRST write won. The
-/// OnceLock is what broke a phone: the value is the node's ephemeral runtime
-/// directory, teardown deletes it, and the next boot in the same process — an
-/// anonymity toggle — kept pointing at the deleted one and died with ENOENT
-/// before it could bind anything. A process can also host several nodes at
-/// once, each with its own runtime directory.
+/// Derived per boot, never through a process-wide environment or OnceLock:
+/// several embedded nodes may coexist, and a later boot must not inherit
+/// an earlier boot's now-released directory.
 fn deferred_work_dir_for(admin_socket: Option<&Path>) -> Option<PathBuf> {
-    deferred_work_dir_from(admin_socket, cfg!(target_os = "android"))
-}
-
-/// The rule behind [`deferred_work_dir_for`], with the platform answer passed
-/// in rather than compiled in — so both branches are reachable from a test on
-/// any host. A `#[cfg]` here would leave the Android behaviour, which is the
-/// only one that ever went wrong, checkable only by an Android build.
-fn deferred_work_dir_from(
-    admin_socket: Option<&Path>,
-    platform_temp_is_unwritable: bool,
-) -> Option<PathBuf> {
-    if !platform_temp_is_unwritable {
-        return None;
-    }
     admin_socket
         .and_then(|p| p.parent())
-        .map(|p| p.to_path_buf())
+        .filter(|p| !p.as_os_str().is_empty())
+        .map(Path::to_path_buf)
 }
 
 fn start_thread(
@@ -2051,27 +2031,13 @@ mod tests {
         let first = PathBuf::from("/data/app/files/xveil-rt-1/rt-aaaa/admin.sock");
         let second = PathBuf::from("/data/app/files/xveil-rt-1/rt-bbbb/admin.sock");
 
-        // The Android answer, driven explicitly so this holds on any host.
-        let a = deferred_work_dir_from(Some(first.as_path()), true);
-        let b = deferred_work_dir_from(Some(second.as_path()), true);
+        let a = deferred_work_dir_for(Some(first.as_path()));
+        let b = deferred_work_dir_for(Some(second.as_path()));
         assert_eq!(a.as_deref(), first.parent());
         assert_eq!(b.as_deref(), second.parent());
-        assert_ne!(
-            a, b,
-            "the second boot must not inherit the first boot's directory — by \
-             then it has been deleted, and the node dies with ENOENT before it \
-             can bind its admin socket"
-        );
-
-        // Everywhere else the platform temp dir is writable and correct; asking
-        // for one at all is what kept this quirk Android-only.
-        assert_eq!(deferred_work_dir_from(Some(first.as_path()), false), None);
-
-        // And the real entry point still agrees with the platform it is on.
-        assert_eq!(
-            deferred_work_dir_for(Some(first.as_path())).is_some(),
-            cfg!(target_os = "android")
-        );
+        assert_ne!(a, b, "the second boot must use its own runtime parent");
+        assert_eq!(deferred_work_dir_for(Some(Path::new("admin.sock"))), None);
+        assert_eq!(deferred_work_dir_for(None), None);
     }
 
     #[test]
@@ -2121,8 +2087,26 @@ mod tests {
                 .await
                 .is_ok()
             });
+            // Inspect the ordinary host-owned temp directory while the
+            // node lives. Stop it before making assertions.
+            let work_dirs = std::fs::read_dir(dir.path())
+                .unwrap()
+                .filter_map(|entry| entry.ok())
+                .filter(|entry| {
+                    entry.file_name().to_string_lossy().starts_with("veil-deferred-")
+                })
+                .map(|entry| entry.path())
+                .collect::<Vec<_>>();
             unsafe { veil_node_stop(node) };
             assert!(ready, "diagnostic logging must not block deferred boot");
+            assert_eq!(
+                work_dirs.len(), 1,
+                "deferred child must be inside the host runtime"
+            );
+            assert!(
+                !work_dirs[0].exists(),
+                "graceful stop releases the native child"
+            );
             if writable {
                 let log = std::fs::read_to_string(&log_path).unwrap();
                 assert!(log.contains("node.start"), "{log}");

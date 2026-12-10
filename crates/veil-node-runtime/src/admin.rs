@@ -1301,10 +1301,10 @@ pub async fn run_foreground(config_path: impl AsRef<Path>, foreground_mode: bool
 /// Concretely:
 /// 1. Generate a fresh per-run Ed25519 keypair and mine its PoW nonce.
 /// 2. Build a minimal Config (just `[identity]` + defaults).
-/// 3. Create a fresh temp directory (`$TMPDIR/veil-deferred-<pid>-<ts>`)
-///    so daemon-owned working files (`mlkem.key`, future `identity_document.bin`)
-///    don't collide with existing instances and are reaped by process exit
-///    on modern OSes.
+/// 3. Create a fresh private temp directory (`veil-deferred-<random>`)
+///    under the caller's explicit work parent or the platform temp directory.
+///    Daemon-owned working files are isolated per boot and the directory is
+///    released on graceful shutdown.
 /// 4. Write the stub config to `<tmpdir>/node.toml` (atomic-write — the
 ///    temp dir is only writable by the daemon's UID anyway).
 /// 5. Hand off to `run_foreground_with_shutdown` exactly as if a normal
@@ -1447,8 +1447,7 @@ where
     // — undefined behaviour (audit V-06) — and then a `OnceLock` whose first
     // write won.
     //
-    // First-write-wins is what broke a phone. Android is the only platform that
-    // sets this (elsewhere the platform temp dir is fine), and it points at the
+    // First-write-wins is what broke a phone. The parent points at the
     // node's ephemeral runtime directory, which is DELETED when that node is
     // torn down. So the second boot in one process — an anonymity toggle, an
     // identity switch — kept the first boot's value, tried to create its
