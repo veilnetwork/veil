@@ -42,6 +42,7 @@ mod offline_seal;
 mod p_net_ban_sync;
 pub(crate) mod peer_handshake;
 mod persist_tasks;
+mod route_snapshot_clock;
 pub(crate) mod persistence;
 mod pex_runtime;
 mod push_tasks;

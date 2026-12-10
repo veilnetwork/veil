@@ -47,6 +47,7 @@ windows-sys = { version = "0.59", features = [
     # Independent awake/sleep-inclusive elapsed clocks.
     "Win32_System_SystemInformation",
     "Win32_System_WindowsProgramming",
+    "Wdk_System_SystemInformation",
 ] }
 
 [dev-dependencies]

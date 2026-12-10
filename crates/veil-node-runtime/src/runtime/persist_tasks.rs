@@ -140,6 +140,7 @@ impl NodeRuntime {
     ///
     /// Silently skips if the file does not exist. Logs a warning (does not
     /// panic) on parse errors or if the file is older than `max_age`.
+    /// Same-boot elapsed evidence takes precedence over the file mtime.
     pub fn restore_route_cache_snapshot(&self, config: &veil_cfg::Config) {
         use std::time::SystemTime;
         let Some(ref path) = config.routing.cache_persist_path else {
@@ -147,28 +148,9 @@ impl NodeRuntime {
         };
         let max_age = std::time::Duration::from_secs(config.routing.cache_persist_max_age_secs);
 
-        // Check modification time (139.6).
-        match std::fs::metadata(path) {
-            Ok(meta) => {
-                if let Ok(modified) = meta.modified() {
-                    let age = SystemTime::now()
-                        .duration_since(modified)
-                        .unwrap_or(max_age + std::time::Duration::from_secs(1));
-                    if age > max_age {
-                        self.logger.warn(
-                            "cache.persist.stale",
-                            format!("snapshot older than {max_age:?} — skipping restore"),
-                        );
-                        let _ = std::fs::remove_file(path);
-                        return;
-                    }
-                }
-            }
-            Err(_) => return, // file absent — nothing to restore
-        }
-
-        let data = match std::fs::read_to_string(path) {
-            Ok(s) => s,
+        let file = match std::fs::File::open(path) {
+            Ok(file) => file,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return,
             Err(e) => {
                 self.logger.warn(
                     "cache.persist.read_err",
@@ -177,17 +159,35 @@ impl NodeRuntime {
                 return;
             }
         };
-        let entries: Vec<veil_routing::cache::CacheEntrySnapshot> =
-            match serde_json::from_str(&data) {
-                Ok(v) => v,
-                Err(e) => {
-                    self.logger.warn(
-                        "cache.persist.parse_err",
-                        format!("snapshot parse failed ({e}) — starting without cache"),
-                    );
-                    return;
-                }
-            };
+        let modified = file.metadata().ok().and_then(|meta| meta.modified().ok());
+        use super::route_snapshot_clock::SnapshotRead;
+        // Streaming decode checks the first row's local clock before
+        // collecting the rest. No extra full-file buffer or expired route
+        // vector is retained.
+        let entries = match SnapshotRead::load(
+            std::io::BufReader::new(file),
+            veil_util::boot_clock::sample(),
+            modified,
+            SystemTime::now(),
+            max_age,
+        ) {
+            Ok(SnapshotRead::Ready(entries)) => entries,
+            Ok(SnapshotRead::Stale) => {
+                self.logger.warn(
+                    "cache.persist.stale",
+                    format!("snapshot age outside {max_age:?} — skipping restore"),
+                );
+                let _ = std::fs::remove_file(path);
+                return;
+            }
+            Err(e) => {
+                self.logger.warn(
+                    "cache.persist.parse_err",
+                    format!("snapshot read/parse failed ({e}) — starting without cache"),
+                );
+                return;
+            }
+        };
         let count = entries.len();
         // Restore contact counts into the RTT table BEFORE restoring cache entries
         // so that top_by_contact_count is available immediately.
@@ -213,7 +213,11 @@ impl NodeRuntime {
         logger: Arc<NodeLogger>,
     ) {
         let detail = format!("{} route entries", snapshot.len());
-        flush_json_snapshot_sync(&path, &snapshot, &logger, "cache.persist", &detail);
+        let stamped = super::route_snapshot_clock::SnapshotWrite::new(
+            &snapshot,
+            veil_util::boot_clock::sample(),
+        );
+        flush_json_snapshot_sync(&path, &stamped, &logger, "cache.persist", &detail);
     }
 
     /// Spawn a background task that periodically flushes the route-cache

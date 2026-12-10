@@ -4,6 +4,7 @@
 //! and `node` need, clock sources, atomic-write retry). Layer-specific
 //! helpers belong in that layer's own `util.rs`.
 
+pub mod boot_clock;
 pub mod diagnostic_clock;
 pub mod discovery_network;
 pub mod operator_trace;
