@@ -34,7 +34,7 @@ use std::{
         Arc, Mutex,
         atomic::{AtomicU64, Ordering},
     },
-    time::Duration,
+    time::{Duration, Instant},
 };
 use veil_util::lock;
 
@@ -62,8 +62,8 @@ pub const MAX_UDP_FRAME: usize = 65_507;
 /// ## Stale-neighbor detection
 ///
 /// UDP is connectionless — a peer can go offline without causing a send error
-/// on the local side. `UdpLink` tracks `last_success_secs` (unix timestamp of
-/// the last successful `send`). `is_alive` returns `false` if no successful
+/// on the local side. `UdpLink` tracks the local monotonic instant of the
+/// last successful `send`. `is_alive` returns `false` if no successful
 /// send has occurred within `UDP_NEIGHBOR_IDLE_TIMEOUT_SECS`, so the periodic
 /// `prune_dead` call in the runtime cleanup loop will remove the stale entry.
 pub struct UdpLink {
@@ -71,9 +71,9 @@ pub struct UdpLink {
     remote_addr: SocketAddr,
     socket: Arc<std::net::UdpSocket>,
     alive: Arc<Mutex<bool>>,
-    /// Unix timestamp (seconds) of the last successful `send_to`.
+    /// Process-local instant of the last successful `send_to`.
     /// Initialised to `now` so a freshly-created link is not immediately dead.
-    last_success_secs: AtomicU64,
+    last_success: Mutex<Instant>,
     /// Realm-wide obfuscation key (opt-in via `realm_psk`). `Some` => every
     /// DATA datagram is AEAD-sealed with `veil-udp-obfs` before send, so
     /// passive DPI sees only ciphertext. Shared (`Arc`) across all links in the
@@ -86,6 +86,7 @@ pub struct UdpLink {
     obfs_counter: AtomicU64,
 }
 
+/// Calendar timestamp for the signed beacon protocol, not local link ageing.
 pub(crate) fn now_secs() -> u64 {
     std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
@@ -106,7 +107,7 @@ impl UdpLink {
             remote_addr,
             socket,
             alive: Arc::new(Mutex::new(true)),
-            last_success_secs: AtomicU64::new(now_secs()),
+            last_success: Mutex::new(Instant::now()),
             obfs,
             obfs_counter: AtomicU64::new(0),
         }
@@ -151,7 +152,7 @@ impl UdpLink {
         };
         match self.socket.send_to(out, self.remote_addr) {
             Ok(_) => {
-                self.last_success_secs.store(now_secs(), Ordering::Relaxed);
+                *lock!(self.last_success) = Instant::now();
                 SendResult::Ok
             }
             // diff-audit M15: a non-blocking socket whose send buffer is
@@ -174,6 +175,16 @@ impl UdpLink {
             }
         }
     }
+
+    fn is_alive_at(&self, now: Instant) -> bool {
+        if !*lock!(self.alive) {
+            return false;
+        }
+        // Local send inactivity is not a calendar date. A concurrent
+        // successful send that overtakes this read has zero idle age.
+        now.saturating_duration_since(*lock!(self.last_success))
+            < Duration::from_secs(veil_proto::budget::UDP_NEIGHBOR_IDLE_TIMEOUT_SECS)
+    }
 }
 
 impl LocalLink for UdpLink {
@@ -194,14 +205,7 @@ impl LocalLink for UdpLink {
     }
 
     fn is_alive(&self) -> bool {
-        if !*lock!(self.alive) {
-            return false;
-        }
-        // Dead-silence detection: if no successful send in the idle timeout
-        // window the peer is assumed offline (UDP gives no error for silent
-        // peers, so we use time-since-last-success as a proxy).
-        let idle_secs = now_secs().saturating_sub(self.last_success_secs.load(Ordering::Relaxed));
-        idle_secs < veil_proto::budget::UDP_NEIGHBOR_IDLE_TIMEOUT_SECS
+        self.is_alive_at(Instant::now())
     }
 }
 
@@ -1137,22 +1141,31 @@ mod tests {
         assert!(link.is_alive(), "fresh link should be alive");
     }
 
-    /// A link whose `last_success_secs` is backdated beyond the idle timeout
-    /// must report `is_alive == false` — simulating a silent-dead peer.
+    /// The same local inactivity window applies independently of calendar time.
     #[test]
     fn silent_dead_link_becomes_not_alive() {
         let socket = Arc::new(std::net::UdpSocket::bind("127.0.0.1:0").unwrap());
         let link = UdpLink::new([2u8; 32], "127.0.0.1:9999".parse().unwrap(), socket, None);
 
-        // Backdate last_success beyond the idle timeout.
-        let expired =
-            now_secs().saturating_sub(veil_proto::budget::UDP_NEIGHBOR_IDLE_TIMEOUT_SECS + 1);
-        link.last_success_secs.store(expired, Ordering::Relaxed);
+        let last = *lock!(link.last_success);
+        let timeout = Duration::from_secs(veil_proto::budget::UDP_NEIGHBOR_IDLE_TIMEOUT_SECS);
+        assert!(link.is_alive_at(last + timeout - Duration::from_millis(1)));
+        assert!(!link.is_alive_at(last + timeout));
+        assert!(!link.is_alive_at(last + timeout + Duration::from_secs(1)));
+    }
 
-        assert!(
-            !link.is_alive(),
-            "link with expired last_success should be dead"
-        );
+    #[test]
+    fn successful_local_send_refreshes_idle_window() {
+        let receiver = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+        let socket = Arc::new(std::net::UdpSocket::bind("127.0.0.1:0").unwrap());
+        let link = UdpLink::new([4u8; 32], receiver.local_addr().unwrap(), socket, None);
+        let timeout = Duration::from_secs(veil_proto::budget::UDP_NEIGHBOR_IDLE_TIMEOUT_SECS);
+        *lock!(link.last_success) = Instant::now() - timeout;
+        assert!(!link.is_alive());
+        assert_eq!(link.send_bytes(b"local send"), SendResult::Ok);
+        assert!(link.is_alive());
+        link.disconnect();
+        assert!(!link.is_alive());
     }
 
     /// Explicit disconnect still marks the link dead regardless of last_success.
