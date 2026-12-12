@@ -633,18 +633,22 @@ impl Default for RendezvousResolveCache {
 pub struct ReplyBlockStore {
     inner: Mutex<ReplyStoreState>,
     cap: usize,
-    ttl_secs: u64,
+    ttl: std::time::Duration,
+    started: Instant,
 }
 
 #[derive(Default)]
 struct ReplyStoreState {
-    /// reply_id → (block, expiry_unix, owner_app_id). The reply's routing (relay,
+    /// reply_id → (block, admitted_at, owner_app_id). The reply's routing (relay,
     /// cookie, receiver transport node_id) lives inside the signed `ReplyBlock`
     /// itself. `owner_app_id` is the local app that RECEIVED the message (and was
     /// handed this `reply_id`); only that app may reply through it (diff-audit
     /// D3) — without the binding, any local app that guessed/observed a reply_id
     /// (a small monotonic u64) could reply through another app's channel.
-    map: std::collections::HashMap<u64, (Vec<veil_proto::ReplyBlock>, u64, [u8; 32])>,
+    map: std::collections::HashMap<
+        u64,
+        (Vec<veil_proto::ReplyBlock>, std::time::Duration, [u8; 32]),
+    >,
     /// Insertion order (front = oldest) for TTL-GC + FIFO cap-evict.
     order: std::collections::VecDeque<u64>,
     /// Monotonic id allocator; never hands out 0 (0 = "no reply").
@@ -663,15 +667,24 @@ impl ReplyBlockStore {
                 ..Default::default()
             }),
             cap: cap.max(1),
-            ttl_secs,
+            ttl: std::time::Duration::from_secs(ttl_secs),
+            started: Instant::now(),
+        }
+    }
+
+    fn elapsed(&self) -> Option<std::time::Duration> {
+        if veil_util::suspend_clock::SUPPORTED {
+            veil_util::suspend_clock::sample().map(|sample| sample.including_suspend)
+        } else {
+            Some(self.started.elapsed())
         }
     }
 
     /// GC expired entries from the front (uniform TTL → front is oldest).
-    fn gc(state: &mut ReplyStoreState, now_unix: u64) {
+    fn gc(&self, state: &mut ReplyStoreState, now: std::time::Duration) {
         while let Some(&id) = state.order.front() {
             match state.map.get(&id) {
-                Some(&(_, exp, _)) if now_unix >= exp => {
+                Some(&(_, admitted_at, _)) if now.saturating_sub(admitted_at) >= self.ttl => {
                     state.map.remove(&id);
                     state.order.pop_front();
                 }
@@ -689,14 +702,21 @@ impl ReplyBlockStore {
     ///
     /// Several blocks name DISTINCT rendezvous relays for the same sender; the
     /// reply path spreads its fragments across them.
-    pub fn store(
+    pub fn store(&self, blocks: Vec<veil_proto::ReplyBlock>, owner_app_id: [u8; 32]) -> u64 {
+        let Some(now) = self.elapsed() else {
+            return 0;
+        };
+        self.store_at(blocks, owner_app_id, now)
+    }
+
+    fn store_at(
         &self,
         blocks: Vec<veil_proto::ReplyBlock>,
         owner_app_id: [u8; 32],
-        now_unix: u64,
+        now: std::time::Duration,
     ) -> u64 {
         let mut s = self.inner.lock().unwrap_or_else(|p| p.into_inner());
-        Self::gc(&mut s, now_unix);
+        self.gc(&mut s, now);
         while s.map.len() >= self.cap {
             match s.order.pop_front() {
                 Some(old) => {
@@ -708,10 +728,7 @@ impl ReplyBlockStore {
         let id = s.next_id;
         let next = s.next_id.wrapping_add(1);
         s.next_id = if next == 0 { 1 } else { next };
-        s.map.insert(
-            id,
-            (blocks, now_unix.saturating_add(self.ttl_secs), owner_app_id),
-        );
+        s.map.insert(id, (blocks, now, owner_app_id));
         s.order.push_back(id);
         id
     }
@@ -731,17 +748,28 @@ impl ReplyBlockStore {
         &self,
         reply_id: u64,
         requester_app_id: [u8; 32],
-        now_unix: u64,
+    ) -> Option<Vec<veil_proto::ReplyBlock>> {
+        self.peek_at(reply_id, requester_app_id, self.elapsed()?)
+    }
+
+    fn peek_at(
+        &self,
+        reply_id: u64,
+        requester_app_id: [u8; 32],
+        now: std::time::Duration,
     ) -> Option<Vec<veil_proto::ReplyBlock>> {
         if reply_id == 0 {
             return None;
         }
         let mut s = self.inner.lock().unwrap_or_else(|p| p.into_inner());
-        Self::gc(&mut s, now_unix);
-        let (blocks, exp, owner) = s.map.get(&reply_id)?;
+        self.gc(&mut s, now);
+        let (blocks, admitted_at, owner) = s.map.get(&reply_id)?;
         // An entry with no blocks is not a reply channel: returning `Some(vec![])`
         // would hand the caller an empty relay list to route over.
-        if now_unix >= *exp || *owner != requester_app_id || blocks.is_empty() {
+        if now.saturating_sub(*admitted_at) >= self.ttl
+            || *owner != requester_app_id
+            || blocks.is_empty()
+        {
             None
         } else {
             Some(blocks.clone())
@@ -1349,34 +1377,37 @@ mod tests {
     #[test]
     fn store_peek_is_non_consuming() {
         let s = ReplyBlockStore::new();
-        let id = s.store(vec![rb(1)], OWNER, 1000);
+        let id = s.store(vec![rb(1)], OWNER);
         assert_ne!(id, 0);
         // NON-consuming (1b): repeated peeks keep returning the block (retry).
-        assert_eq!(s.peek(id, OWNER, 1000), Some(vec![rb(1)]));
-        assert_eq!(s.peek(id, OWNER, 1000), Some(vec![rb(1)]));
+        assert_eq!(s.peek(id, OWNER), Some(vec![rb(1)]));
+        assert_eq!(s.peek(id, OWNER), Some(vec![rb(1)]));
         // reply_id 0 is never valid.
-        assert_eq!(s.peek(0, OWNER, 1000), None);
+        assert_eq!(s.peek(0, OWNER), None);
     }
 
     #[test]
     fn peek_rejects_wrong_owner_d3() {
         // diff-audit D3: a different local app cannot reply through this block.
         let s = ReplyBlockStore::new();
-        let id = s.store(vec![rb(1)], OWNER, 1000);
+        let id = s.store(vec![rb(1)], OWNER);
         let other_app = [0x99u8; 32];
-        assert_eq!(s.peek(id, other_app, 1000), None, "non-owner rejected");
+        assert_eq!(s.peek(id, other_app), None, "non-owner rejected");
         // The legitimate owner still resolves it.
-        assert_eq!(s.peek(id, OWNER, 1000), Some(vec![rb(1)]));
+        assert_eq!(s.peek(id, OWNER), Some(vec![rb(1)]));
     }
 
     #[test]
     fn store_expires_after_ttl() {
         let s = ReplyBlockStore::with_params(300, 16);
-        let id = s.store(vec![rb(2)], OWNER, 1000);
-        assert_eq!(s.peek(id, OWNER, 1000 + 299), Some(vec![rb(2)]));
-        let id2 = s.store(vec![rb(3)], OWNER, 2000);
+        let now = std::time::Duration::from_secs(1000);
+        let id = s.store_at(vec![rb(2)], OWNER, now);
         assert_eq!(
-            s.peek(id2, OWNER, 2000 + 300),
+            s.peek_at(id, OWNER, now + std::time::Duration::from_secs(299)),
+            Some(vec![rb(2)])
+        );
+        assert_eq!(
+            s.peek_at(id, OWNER, now + std::time::Duration::from_secs(300)),
             None,
             "expired block is gone"
         );
@@ -1385,10 +1416,10 @@ mod tests {
     #[test]
     fn store_cap_evicts_oldest() {
         let s = ReplyBlockStore::with_params(10_000, 2);
-        let id1 = s.store(vec![rb(1)], OWNER, 0);
-        let _id2 = s.store(vec![rb(2)], OWNER, 0);
-        let _id3 = s.store(vec![rb(3)], OWNER, 0); // over cap → evicts id1
-        assert_eq!(s.peek(id1, OWNER, 0), None, "oldest evicted");
+        let id1 = s.store(vec![rb(1)], OWNER);
+        let _id2 = s.store(vec![rb(2)], OWNER);
+        let _id3 = s.store(vec![rb(3)], OWNER); // over cap → evicts id1
+        assert_eq!(s.peek(id1, OWNER), None, "oldest evicted");
     }
 
     #[test]

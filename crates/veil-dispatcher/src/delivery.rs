@@ -1238,16 +1238,18 @@ impl FrameDispatcher {
                 .note_ratchet_stage(Stage::FeedbackSignUnavailable, 1);
             return;
         };
-        let Some(auth) = signer(&peer) else {
+        let Some(time) = self.receive_certificate_time(veil_util::unix_secs_now_u64()) else {
+            self.app_registry
+                .note_ratchet_stage(Stage::FeedbackSignUnavailable, 1);
+            return;
+        };
+        let Some(auth) = signer(&peer, time.earliest_unix) else {
             self.app_registry
                 .note_ratchet_stage(Stage::FeedbackSignUnavailable, 1);
             return;
         };
         let mut candidates = vec![peer];
         candidates.extend(rlock!(self.route_cache).lookup_all(&peer));
-        let Some(time) = self.receive_certificate_time(veil_util::unix_secs_now_u64()) else {
-            return;
-        };
         let sent = self.session_tx_registry.as_ref().is_some_and(|reg| {
             let guard = rlock!(reg);
             let send = |hop: &[u8; 32]| {
@@ -7471,9 +7473,11 @@ mod ratchet_terminal_tests {
         let asked = Arc::new(std::sync::Mutex::new(Vec::new()));
         {
             let asked = Arc::clone(&asked);
-            *disp.unopenable_signer.lock().unwrap() = Some(Arc::new(move |peer: &[u8; 32]| {
+            *disp.unopenable_signer.lock().unwrap() = Some(Arc::new(move |peer, timestamp| {
                 asked.lock().unwrap().push(*peer);
-                Some(fake_reply(*peer))
+                let mut reply = fake_reply(*peer);
+                reply.timestamp = timestamp;
+                Some(reply)
             }));
         }
 
@@ -7499,6 +7503,7 @@ mod ratchet_terminal_tests {
         assert_eq!(fwd.envelope.app_id, veil_proto::RATCHET_UNOPENABLE_APP_ID);
         let carried =
             veil_proto::AuthAppDeliver::decode(&fwd.envelope.payload).expect("the signed reply");
+        assert_eq!(carried.timestamp, fwd.envelope.created_at);
         assert_eq!(carried.signature, fake_reply(ALICE).signature);
         assert_eq!(carried.app_id, veil_proto::RATCHET_UNOPENABLE_APP_ID);
         assert!(take(&mut rx).is_none(), "nothing opened, nothing delivered");
@@ -7533,7 +7538,7 @@ mod ratchet_terminal_tests {
         let asked = Arc::new(std::sync::Mutex::new(Vec::new()));
         {
             let asked = Arc::clone(&asked);
-            *disp.unopenable_signer.lock().unwrap() = Some(Arc::new(move |peer| {
+            *disp.unopenable_signer.lock().unwrap() = Some(Arc::new(move |peer, _| {
                 asked.lock().unwrap().push(*peer);
                 Some(fake_reply(*peer))
             }));
@@ -7579,7 +7584,7 @@ mod ratchet_terminal_tests {
             let mut relay_rx = reg.write().unwrap().register(RELAY);
             disp.session_tx_registry = Some(reg);
             *disp.unopenable_signer.lock().unwrap() =
-                Some(Arc::new(|peer| Some(fake_reply(*peer))));
+                Some(Arc::new(|peer, _| Some(fake_reply(*peer))));
             let sealed = seal(&alice, &bob, b"not silently acknowledged");
             if direct {
                 let body = veil_proto::app::AppSendPayload {
@@ -7671,7 +7676,7 @@ mod ratchet_terminal_tests {
             disp.session_tx_registry = Some(reg);
             let resets = Arc::new(std::sync::atomic::AtomicUsize::new(0));
             let observed = Arc::clone(&resets);
-            *disp.unopenable_signer.lock().unwrap() = Some(Arc::new(move |peer| {
+            *disp.unopenable_signer.lock().unwrap() = Some(Arc::new(move |peer, _| {
                 observed.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                 Some(fake_reply(*peer))
             }));

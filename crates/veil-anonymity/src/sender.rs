@@ -90,6 +90,8 @@ pub enum SenderError {
     Packet(PacketError),
     #[error("authenticated anonymous send requires a loaded sovereign identity")]
     MissingSenderIdentity,
+    #[error("authenticated anonymous send needs verified publication time")]
+    PublicationTimeUnavailable,
     #[error(
         "reply requested but this node has no anonymity key — set [anonymity].receive_anonymous to be reply-capable"
     )]

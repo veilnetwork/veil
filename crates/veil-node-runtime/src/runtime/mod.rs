@@ -2075,10 +2075,12 @@ impl NodeRuntime {
             .get()
             .ok_or(veil_anonymity::sender::SenderError::MissingSenderIdentity)?;
 
-        let now_unix = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map(|d| d.as_secs())
-            .unwrap_or(0);
+        let time = match &self.identity.publication_time {
+            Some(source) => source
+                .cached_or_request()
+                .ok_or(veil_anonymity::sender::SenderError::PublicationTimeUnavailable)?,
+            None => veil_util::unix_secs_now_u64().into(),
+        };
         // Random per-message nonce — the recipient's replay cache keys on
         // (sender_node_id, nonce), so a fresh nonce each send is what makes
         // an intercepted-and-replayed cell detectable.
@@ -2088,7 +2090,7 @@ impl NodeRuntime {
             target_node_id,
             target_app_id,
             target_endpoint_id,
-            now_unix,
+            time.earliest_unix,
             nonce,
             data.to_vec(),
             Vec::new(), // direct onion path: no reply blocks (r3 wires rendezvous replies)

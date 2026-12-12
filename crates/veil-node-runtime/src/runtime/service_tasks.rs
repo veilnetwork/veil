@@ -83,7 +83,6 @@ fn prepare_ack_retransmit_frame(frame: &[u8], next_hop: [u8; 32], attempt: u32) 
 /// node_id. Shared by the direct-onion (`Full`) and rendezvous (reassembled
 /// `Fragment`) paths. Every failure is logged and dropped — never surfaced to
 /// the anonymous sender (that would leak recipient liveness).
-#[allow(clippy::too_many_arguments)]
 async fn process_auth_deliver(
     auth: veil_proto::AuthAppDeliver,
     access: &super::NodeServices,
@@ -96,8 +95,6 @@ async fn process_auth_deliver(
     // message addressed to its identity. Same list the ads are published under
     // (`rendezvous_ad_binding::receiver_addresses`).
     self_node_ids: &[[u8; 32]],
-    freshness_window: u64,
-    now_unix: u64,
     // True when the message arrived DOWN one of OUR ephemeral reply circuits —
     // the peer answering something we sent LIVE (me→R proof for the stall
     // detector). False for inbound via our rendezvous registration / session.
@@ -110,11 +107,18 @@ async fn process_auth_deliver(
             access.dispatcher.app_registry.note_ratchet_stage(stage, 1);
         }
     };
+    let source = access.identity.publication_time.as_ref();
+    let Some(time) =
+        crate::mlkem_resolver::current_certificate_time(source.map(Arc::as_ref), logger).await
+    else {
+        note(Stage::FeedbackDocumentUnavailable);
+        return;
+    };
     // 1. Resolve the sender's identity document (DHT), bound to EXACTLY the
     //    claimed sender_node_id — no migration follow: a migrated-away signer
     //    must fail closed.
     let sender_doc = match access
-        .resolve_one_identity_doc(auth.sender_node_id, now_unix, AUTH_DELIVER_RESOLVE_TIMEOUT)
+        .resolve_one_identity_doc_at(auth.sender_node_id, time, AUTH_DELIVER_RESOLVE_TIMEOUT)
         .await
     {
         Ok((_, doc)) => doc,
@@ -131,6 +135,19 @@ async fn process_auth_deliver(
         }
     };
 
+    // Resolution may have taken long enough to cross a validity boundary.
+    // Verify the live message and the final authorization against a new
+    // interval from the same clock policy.
+    let time = match source {
+        Some(source) => match source.cached_or_request() {
+            Some(time) => time,
+            None => {
+                note(Stage::FeedbackDocumentUnavailable);
+                return;
+            }
+        },
+        None => veil_util::unix_secs_now_u64().into(),
+    };
     // 2. Verify recipient binding, sender↔doc match, freshness, subkey, sig.
     //    The Ok value is the device_id of the subkey that verified:
     //    `sender_node_id` is the IDENTITY shared by a whole device family, and
@@ -143,12 +160,12 @@ async fn process_auth_deliver(
     let verified = self_node_ids
         .iter()
         .map(|self_id| {
-            veil_identity::auth_deliver::verify_auth_deliver(
+            veil_identity::auth_deliver::verify_auth_deliver_in_interval(
                 &auth,
                 &sender_doc,
                 self_id,
-                now_unix,
-                freshness_window,
+                time,
+                veil_identity::auth_deliver::DEFAULT_AUTH_DELIVER_FRESHNESS_SECS,
             )
         })
         .reduce(|acc, next| acc.or(next))
@@ -173,7 +190,7 @@ async fn process_auth_deliver(
     // Resolution and signature verification can overlap a newer document
     // learned by another consumer. Fence the exact signer again before its
     // proof may teach the host a device route or obtain any history response.
-    if !access.peer_device_proof_allowed(&auth.sender_node_id, &sender_device_id, now_unix) {
+    if !access.peer_device_proof_allowed_at(&auth.sender_node_id, &sender_device_id, time) {
         note(Stage::FeedbackAuthorizationRefused);
         logger.info(
             "anonymity.auth_deliver.device_not_authorized",
@@ -184,7 +201,7 @@ async fn process_auth_deliver(
 
     // 3. Replay check AFTER signature verify, so a forger cannot poison the
     //    cache with bogus (sender, nonce) entries to suppress a real sender.
-    if let Err(e) = replay_cache.check_and_record(&auth.sender_node_id, auth.nonce, now_unix) {
+    if let Err(e) = replay_cache.check_and_record(&auth.sender_node_id, auth.nonce) {
         note(Stage::FeedbackReplayRefused);
         logger.info(
             "anonymity.auth_deliver.replay",
@@ -251,7 +268,7 @@ async fn process_auth_deliver(
         access
             .anonymity
             .reply_block_store
-            .store(auth.reply_blocks, app_id, now_unix)
+            .store(auth.reply_blocks, app_id)
     };
     let delivered = access.dispatcher.app_registry.route_ipc_deliver_with_reply(
         sender_node_id,
@@ -1469,7 +1486,6 @@ impl NodeRuntime {
         // survives reload) rather than building a fresh one per spawn — so a
         // config reload no longer resets the (sender, nonce) replay window.
         let replay_cache = Arc::clone(&self.anonymity.auth_deliver_replay_cache);
-        let freshness_window = veil_identity::auth_deliver::DEFAULT_AUTH_DELIVER_FRESHNESS_SECS;
         // Reassembles fragmented authenticated messages from the rendezvous path
         // (the direct onion path delivers whole `Full` messages). Single-owner —
         // the task processes serially, so no lock.
@@ -1484,10 +1500,6 @@ impl NodeRuntime {
                     tokio::select! {
                         maybe = rx.recv() => {
                             let Some(inbound) = maybe else { break };
-                            let now_unix = std::time::SystemTime::now()
-                                .duration_since(std::time::UNIX_EPOCH)
-                                .map(|d| d.as_secs())
-                                .unwrap_or(0);
                             // Resolve a complete AuthAppDeliver from the inbound:
                             // a Full message arrives whole; Fragments reassemble.
                             // via_reply: whether it came DOWN one of OUR reply
@@ -1564,8 +1576,6 @@ impl NodeRuntime {
                                     &logger,
                                     &replay_cache,
                                     &self_node_ids,
-                                    freshness_window,
-                                    now_unix,
                                     via_reply,
                                 )
                                 .await;

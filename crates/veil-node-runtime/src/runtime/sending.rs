@@ -346,16 +346,18 @@ impl NodeServices {
 
         // Build + sign the whole message. dst = the ad's receiver_node_id (bound
         // by the signature; the verifier reconstructs it as its own node_id).
-        let now_unix = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map(|d| d.as_secs())
-            .unwrap_or(0);
+        let time = crate::mlkem_resolver::current_certificate_time(
+            self.identity.publication_time.as_deref(),
+            &self.logger,
+        )
+        .await
+        .ok_or(veil_anonymity::sender::SenderError::PublicationTimeUnavailable)?;
         let nonce = rand_core::OsRng.next_u64();
         let auth = sovereign.sign_auth_deliver(
             ad.receiver_node_id,
             target_app_id,
             target_endpoint_id,
-            now_unix,
+            time.earliest_unix,
             nonce,
             data.to_vec(),
             reply_block.into_iter().collect(),
@@ -602,17 +604,19 @@ impl NodeServices {
             None => (None, None),
         };
 
-        let now_unix = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map(|d| d.as_secs())
-            .unwrap_or(0);
+        let time = crate::mlkem_resolver::current_certificate_time(
+            self.identity.publication_time.as_deref(),
+            &self.logger,
+        )
+        .await
+        .ok_or(veil_anonymity::sender::SenderError::PublicationTimeUnavailable)?;
         let nonce = rand_core::OsRng.next_u64();
 
         let auth = sovereign.sign_auth_deliver(
             target_node_id,
             target_app_id,
             target_endpoint_id,
-            now_unix,
+            time.earliest_unix,
             nonce,
             data.to_vec(),
             reply_block.into_iter().collect(),
@@ -1817,21 +1821,13 @@ impl NodeServices {
         if self.identity.sovereign_identity.is_none() {
             return Err(AnonOnionSendError::NoIdentity);
         }
-        let now = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map(|d| d.as_secs())
-            .unwrap_or(0);
 
         // Look up the reply block (NON-consuming — stays valid until TTL so the
         // app can retry if this reply's cell is dropped; 1b). gone/expired → no
         // reply path.
         // D3: only the app that received the original message (and was handed
         // this reply_id) may reply through it — peek enforces the owner binding.
-        let Some(blocks) = self
-            .anonymity
-            .reply_block_store
-            .peek(reply_id, src_app_id, now)
-        else {
+        let Some(blocks) = self.anonymity.reply_block_store.peek(reply_id, src_app_id) else {
             return Err(AnonOnionSendError::NoRendezvous);
         };
         // `peek` never yields an empty list, so `blocks[0]` is sound below.

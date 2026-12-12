@@ -27,7 +27,6 @@ impl NodeServices {
     /// node's local signed document and monotone authorization floor. No
     /// network lookup or trust in a new stream's claimed sender is involved.
     pub fn peer_device_proof_allowed(&self, peer: &[u8; 32], device: &[u8; 32], now: u64) -> bool {
-        use veil_proto::identity_document::IdentityDocument;
         let time = match &self.identity.publication_time {
             Some(source) => match source.cached_or_request() {
                 Some(time) => time,
@@ -35,6 +34,16 @@ impl NodeServices {
             },
             None => now.into(),
         };
+        self.peer_device_proof_allowed_at(peer, device, time)
+    }
+
+    pub(crate) fn peer_device_proof_allowed_at(
+        &self,
+        peer: &[u8; 32],
+        device: &[u8; 32],
+        time: veil_identity::publication_time::PublicationTimeInterval,
+    ) -> bool {
+        use veil_proto::identity_document::IdentityDocument;
         if let Some(doc) = self
             .dht
             .get_local(&IdentityDocument::dht_key(peer))
@@ -648,8 +657,24 @@ impl NodeServices {
         ),
         veil_identity::resolver::ResolveError,
     > {
+        self.resolve_one_identity_doc_at(node_id, now_unix_secs.into(), timeout)
+            .await
+    }
+
+    pub(crate) async fn resolve_one_identity_doc_at(
+        &self,
+        node_id: [u8; 32],
+        time: veil_identity::publication_time::PublicationTimeInterval,
+        timeout: std::time::Duration,
+    ) -> std::result::Result<
+        (
+            veil_identity::verify::ValidatedIdentity,
+            veil_proto::identity_document::IdentityDocument,
+        ),
+        veil_identity::resolver::ResolveError,
+    > {
         use veil_identity::resolver::ResolveError;
-        use veil_identity::verify::verify_identity_document;
+        use veil_identity::verify::verify_identity_document_in_interval;
         use veil_proto::identity_document::IdentityDocument;
 
         let key = IdentityDocument::dht_key(&node_id);
@@ -664,7 +689,7 @@ impl NodeServices {
                 // `node_id` AND verifies is authoritative — trust the fast path.
                 matches!(IdentityDocument::decode(bytes), Ok(d)
                     if d.node_id == node_id
-                        && verify_identity_document(&d, now_unix_secs).is_ok())
+                        && verify_identity_document_in_interval(&d, time).is_ok())
             })
             .await;
         // Identity documents are self-certifying: each replica was already
@@ -693,7 +718,8 @@ impl NodeServices {
                 veil_util::hex_short(&node_id),
             )));
         }
-        verify_identity_document(&doc, now_unix_secs).map_err(ResolveError::IdentityDocInvalid)?;
+        verify_identity_document_in_interval(&doc, time)
+            .map_err(ResolveError::IdentityDocInvalid)?;
         // AuthDeliver and migration resolution must honor the same durable
         // revocation floor as certificates and rendezvous ads. A locally valid
         // old replica is not authority to restore an already revoked signer.
@@ -703,7 +729,7 @@ impl NodeServices {
             .filter_map(|bytes| IdentityDocument::decode(bytes).ok())
         {
             if candidate.node_id == node_id {
-                authorization.observe(&candidate, now_unix_secs);
+                authorization.observe(&candidate, time);
             }
         }
         if !authorization
@@ -720,7 +746,7 @@ impl NodeServices {
         let doc = authorization.current(&node_id).ok_or_else(|| {
             ResolveError::IdentityDocMalformed("peer identity authorization is unavailable".into())
         })?;
-        let validated = verify_identity_document(&doc, now_unix_secs)
+        let validated = verify_identity_document_in_interval(&doc, time)
             .map_err(ResolveError::IdentityDocInvalid)?;
         // Repair the mirror from accepted authorization, never from the stale
         // replica that happened to win a byte-equality quorum.

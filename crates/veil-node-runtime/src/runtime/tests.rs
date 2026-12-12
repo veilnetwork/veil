@@ -2692,6 +2692,90 @@ async fn standalone_issuance_and_maintenance_use_witnessed_time() {
 }
 
 #[tokio::test(flavor = "current_thread")]
+async fn signed_ratchet_feedback_uses_witnessed_time_and_rejects_replays() {
+    use veil_cfg::sovereign_flow::save_standalone_identity_to_dir;
+    use veil_identity::sovereign::SovereignIdentity;
+    use veil_proto::identity_document::IdentityDocument;
+    use veil_proto::ipc::RatchetDiagnosticStage as Stage;
+
+    let local_now = veil_util::unix_secs_now_u64();
+    let year = 365 * 86_400;
+    for offset in [120, 3_600, 86_400, year, 10 * year]
+        .into_iter()
+        .flat_map(|offset| [-offset, offset])
+    {
+        let witnessed_now = local_now.checked_add_signed(offset).unwrap();
+        let (source, mut witnesses) =
+            publication_time_fixture([witnessed_now, witnessed_now, local_now]).await;
+        let dirs = tempfile::tempdir().unwrap();
+        let path = dirs.path().join("node.toml");
+        let mut config = runtime_config_with_listen();
+        config.peers.clear();
+        config.global.builtin_seed_policy = veil_cfg::BuiltinSeedPolicy::Never;
+        config.global.meeting_points = veil_cfg::MeetingPoints::Only(Vec::new());
+        config.publication_time = Some(source);
+        veil_cfg::save_config(&path, &config).unwrap();
+        let mut receiver = NodeRuntime::start(&path, true).await.unwrap();
+
+        let sender_dir = dirs.path().join("sender");
+        let seed = veil_util::sensitive_bytes::SensitiveBytesN::from_bytes([0xA7; 32]);
+        let document = save_standalone_identity_to_dir(
+            &sender_dir,
+            &seed,
+            witnessed_now - 60,
+            witnessed_now + 3600,
+        )
+        .unwrap();
+        let peer = Arc::new(SovereignIdentity::load_from_dir(&sender_dir).unwrap());
+        receiver
+            .dht
+            .store_local(IdentityDocument::dht_key(peer.node_id()), document.encode());
+
+        let feedback = super::offline_seal::relayed_unopenable_signer(
+            super::identity_state::SovereignIdentityCell::new(Some(peer)),
+        );
+        let dst = *receiver.identity.local_identity.node_id.as_bytes();
+        let valid = feedback(&dst, witnessed_now).unwrap();
+        let stale = feedback(&dst, witnessed_now - 600).unwrap();
+        assert_eq!(valid.timestamp, witnessed_now);
+        let inbound = lock!(receiver.dispatcher.auth_deliver_tx)
+            .clone()
+            .expect("running authenticated delivery receiver");
+        for reply in [stale, valid.clone(), valid] {
+            inbound
+                .send(veil_dispatcher::AuthDeliverInbound::Full(Box::new(reply)))
+                .await
+                .unwrap();
+        }
+        let diagnostics = &receiver.dispatcher.app_registry;
+        let counts = timeout(Duration::from_secs(5), async {
+            loop {
+                let counts = diagnostics.ratchet_diagnostic_snapshot();
+                if counts[Stage::FeedbackReplayRefused as usize] == 1 {
+                    break counts;
+                }
+                sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .unwrap_or_else(|_| {
+            panic!(
+                "feedback at offset {offset}: {:?}",
+                diagnostics.ratchet_diagnostic_snapshot()
+            )
+        });
+        assert_eq!(counts[Stage::FeedbackApplied as usize], 1);
+        assert_eq!(counts[Stage::FeedbackSignatureRefused as usize], 1);
+        assert_eq!(counts[Stage::FeedbackDocumentUnavailable as usize], 0);
+
+        while let Some(joined) = witnesses.join_next().await {
+            joined.unwrap();
+        }
+        receiver.stop().await.unwrap();
+    }
+}
+
+#[tokio::test(flavor = "current_thread")]
 async fn delegated_key_publication_requires_a_configured_witness_quorum() {
     use veil_cfg::sovereign_flow::save_standalone_identity_to_dir;
     use veil_proto::identity_document::{DELEGATION_VALIDITY_SECS, IdentityDocument};

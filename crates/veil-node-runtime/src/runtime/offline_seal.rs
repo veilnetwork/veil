@@ -198,7 +198,7 @@ pub(crate) fn relayed_unopenable_signer(
     sovereign: super::identity_state::SovereignIdentityCell,
 ) -> veil_dispatcher::UnopenableSignerFn {
     let budget = Mutex::new(SignBudget::new(std::time::Instant::now()));
-    Arc::new(move |peer: &[u8; 32]| {
+    Arc::new(move |peer, timestamp| {
         let sov = sovereign.get()?;
         if !budget
             .lock()
@@ -211,7 +211,7 @@ pub(crate) fn relayed_unopenable_signer(
             *peer,
             veil_proto::RATCHET_UNOPENABLE_APP_ID,
             0,
-            veil_util::unix_secs_now_u64(),
+            timestamp,
             rand_core::OsRng.next_u64(),
             Vec::new(),
             Vec::new(),

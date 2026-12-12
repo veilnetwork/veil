@@ -55,31 +55,31 @@ pub enum AuthDeliverError {
 pub const DEFAULT_AUTH_DELIVER_REPLAY_CAP: usize = 65_536;
 
 /// Bounded per-recipient replay cache for authenticated deliveries, keyed on
-/// `BLAKE3(sender_node_id || nonce)`. Entries expire after `ttl_secs` (set to
-/// the freshness window — a replay older than that is already rejected by the
-/// freshness check in [`verify_auth_deliver`], so we never need to remember it
-/// longer). Same insertion-ordered queue + set shape as the rendezvous
+/// `BLAKE3(sender_node_id || nonce)`. The monotonic retention covers the
+/// full freshness window on both sides of the signed timestamp. Same
+/// insertion-ordered queue + set shape as the rendezvous
 /// `IntroduceReplayCache`. The caller verifies FIRST, then records — so a forged
 /// envelope never pollutes the cache.
 pub struct AuthDeliverReplayCache {
     seen: std::sync::Mutex<ReplayState>,
-    ttl_secs: u64,
+    ttl: Duration,
     cap: usize,
 }
 
 #[derive(Default)]
 struct ReplayState {
-    /// Insertion-ordered `(fingerprint, expiry_unix)` — front is oldest.
-    queue: std::collections::VecDeque<([u8; 16], u64)>,
+    /// Insertion-ordered `(fingerprint, admitted_at)` — front is oldest.
+    queue: std::collections::VecDeque<([u8; 16], Instant)>,
     /// O(1) membership.
     set: std::collections::HashSet<[u8; 16]>,
 }
 
 impl AuthDeliverReplayCache {
-    /// Cache with the default freshness-window TTL and capacity.
+    /// Cache with the default freshness window and capacity. The last
+    /// whole second of the signed window is inclusive.
     pub fn new() -> Self {
         Self::with_params(
-            DEFAULT_AUTH_DELIVER_FRESHNESS_SECS,
+            2 * DEFAULT_AUTH_DELIVER_FRESHNESS_SECS + 1,
             DEFAULT_AUTH_DELIVER_REPLAY_CAP,
         )
     }
@@ -88,7 +88,7 @@ impl AuthDeliverReplayCache {
     pub fn with_params(ttl_secs: u64, cap: usize) -> Self {
         Self {
             seen: std::sync::Mutex::new(ReplayState::default()),
-            ttl_secs,
+            ttl: Duration::from_secs(ttl_secs),
             cap,
         }
     }
@@ -110,13 +110,21 @@ impl AuthDeliverReplayCache {
         &self,
         sender_node_id: &[u8; 32],
         nonce: u64,
-        now_unix: u64,
+    ) -> Result<(), AuthDeliverError> {
+        self.check_and_record_at(sender_node_id, nonce, Instant::now())
+    }
+
+    fn check_and_record_at(
+        &self,
+        sender_node_id: &[u8; 32],
+        nonce: u64,
+        now: Instant,
     ) -> Result<(), AuthDeliverError> {
         let fp = Self::fingerprint(sender_node_id, nonce);
         let mut g = self.seen.lock().unwrap_or_else(|p| p.into_inner());
         // Lazy GC from the front (uniform TTL → front is oldest expiry).
-        while let Some(&(fp_old, exp)) = g.queue.front() {
-            if now_unix < exp {
+        while let Some(&(fp_old, admitted_at)) = g.queue.front() {
+            if now.saturating_duration_since(admitted_at) < self.ttl {
                 break;
             }
             g.queue.pop_front();
@@ -131,8 +139,7 @@ impl AuthDeliverReplayCache {
         {
             g.set.remove(&fp_old);
         }
-        g.queue
-            .push_back((fp, now_unix.saturating_add(self.ttl_secs)));
+        g.queue.push_back((fp, now));
         g.set.insert(fp);
         Ok(())
     }
@@ -487,47 +494,52 @@ mod tests {
     fn replay_cache_accepts_once_then_rejects_duplicate() {
         let cache = AuthDeliverReplayCache::new();
         let alice = [0xAA; 32];
-        assert_eq!(cache.check_and_record(&alice, 1, NOW), Ok(()));
+        assert_eq!(cache.check_and_record(&alice, 1), Ok(()));
         // Same (sender, nonce) → replay.
         assert_eq!(
-            cache.check_and_record(&alice, 1, NOW),
+            cache.check_and_record(&alice, 1),
             Err(AuthDeliverError::Replay)
         );
         // Different nonce, same sender → ok.
-        assert_eq!(cache.check_and_record(&alice, 2, NOW), Ok(()));
+        assert_eq!(cache.check_and_record(&alice, 2), Ok(()));
         // Same nonce, different sender → ok (key includes sender).
-        assert_eq!(cache.check_and_record(&[0xBB; 32], 1, NOW), Ok(()));
+        assert_eq!(cache.check_and_record(&[0xBB; 32], 1), Ok(()));
     }
 
     #[test]
     fn replay_cache_forgets_after_ttl() {
-        let cache = AuthDeliverReplayCache::with_params(300, 1024);
+        let cache = AuthDeliverReplayCache::new();
         let alice = [0xAA; 32];
-        assert_eq!(cache.check_and_record(&alice, 7, NOW), Ok(()));
-        // Within TTL → still a replay.
+        let now = Instant::now();
+        assert_eq!(cache.check_and_record_at(&alice, 7, now), Ok(()));
+        // A message first seen at the future edge is still fresh at this
+        // point. It must not be accepted a second time.
         assert_eq!(
-            cache.check_and_record(&alice, 7, NOW + 299),
+            cache.check_and_record_at(&alice, 7, now + Duration::from_secs(600)),
             Err(AuthDeliverError::Replay)
         );
         // Past TTL → the entry is GC'd, so it is accepted again. (Freshness in
         // verify_auth_deliver independently rejects a stale timestamp; this only
         // governs the cache's memory window.)
-        assert_eq!(cache.check_and_record(&alice, 7, NOW + 301), Ok(()));
+        assert_eq!(
+            cache.check_and_record_at(&alice, 7, now + Duration::from_secs(601)),
+            Ok(())
+        );
     }
 
     #[test]
     fn replay_cache_cap_evicts_fifo_oldest() {
         let cache = AuthDeliverReplayCache::with_params(10_000, 2);
         let alice = [0xAA; 32];
-        assert_eq!(cache.check_and_record(&alice, 1, NOW), Ok(()));
-        assert_eq!(cache.check_and_record(&alice, 2, NOW), Ok(()));
+        assert_eq!(cache.check_and_record(&alice, 1), Ok(()));
+        assert_eq!(cache.check_and_record(&alice, 2), Ok(()));
         // Inserting a 3rd over cap=2 evicts the OLDEST (nonce 1).
-        assert_eq!(cache.check_and_record(&alice, 3, NOW), Ok(()));
+        assert_eq!(cache.check_and_record(&alice, 3), Ok(()));
         // nonce 1 was evicted → accepted again (not a replay).
-        assert_eq!(cache.check_and_record(&alice, 1, NOW), Ok(()));
+        assert_eq!(cache.check_and_record(&alice, 1), Ok(()));
         // nonce 3 is still present → replay.
         assert_eq!(
-            cache.check_and_record(&alice, 3, NOW),
+            cache.check_and_record(&alice, 3),
             Err(AuthDeliverError::Replay)
         );
     }

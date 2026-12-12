@@ -317,12 +317,12 @@ pub type PeerCertWarmFn = Arc<dyn Fn([u8; 32], [u8; 16]) + Send + Sync>;
 /// a claimed instance can select cache work, never authorize a key by itself.
 pub type PeerCertRevalidateFn = Arc<dyn Fn(&[u8; 32], Option<[u8; 16]>) + Send + Sync>;
 
-/// Signs a relayed "cannot open" reply to the peer named by the argument, or
+/// Signs a relayed "cannot open" reply using the selected publication time, or
 /// `None` when this node has no identity to sign with (or its own limit says
 /// not now). Installed by the runtime into
 /// [`FrameDispatcher::unopenable_signer`].
 pub type UnopenableSignerFn =
-    Arc<dyn Fn(&[u8; 32]) -> Option<veil_proto::AuthAppDeliver> + Send + Sync>;
+    Arc<dyn Fn(&[u8; 32], u64) -> Option<veil_proto::AuthAppDeliver> + Send + Sync>;
 
 // ── AbuseContext ──────────────────────────────────────────────────────────────
 
