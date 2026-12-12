@@ -131,6 +131,7 @@ async fn production_ordered_scheduler_prefers_six_ready_circuits_over_shared_ret
             peer_rotates: true,
             peer_circuit_datagrams: true,
             peer_neutral_forwards: true,
+            peer_realtime_forward_lifetime: false,
             parallel: None,
         }),
     );

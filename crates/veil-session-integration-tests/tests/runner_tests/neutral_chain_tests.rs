@@ -140,6 +140,7 @@ async fn chain(rotate: bool, ordered: bool, forwards: bool) {
         probes.push(Arc::new(ForwardProbe {
             dispatcher: dispatcher.clone(),
             connections: Mutex::new(Vec::new()),
+            relative_lifetime: !ordered,
         }));
         dispatchers.push(dispatcher);
     }
@@ -234,6 +235,7 @@ async fn chain(rotate: bool, ordered: bool, forwards: bool) {
                 peer_flows: true,
                 peer_circuit_datagrams: true,
                 peer_neutral_forwards: true,
+                peer_realtime_forward_lifetime: !ordered,
                 parallel,
             });
             runner.local_node_id = ids[node];
@@ -303,6 +305,7 @@ async fn chain(rotate: bool, ordered: bool, forwards: bool) {
         if forwards {
             forward_frames(
                 rotate,
+                !ordered,
                 &source_senders,
                 &producers,
                 &mut forward_receivers,
@@ -497,6 +500,7 @@ async fn neutral_ordered_chain_rebinds_after_real_canonical_rekey() {
 #[allow(clippy::too_many_arguments)]
 async fn forward_frames(
     rotate: bool,
+    relative_lifetime: bool,
     sources: &[FrameSender; 2],
     producers: &std::collections::HashMap<(usize, usize), FrameSender>,
     receivers: &mut [mpsc::Receiver<veil_app::registry::AppMessage>],
@@ -529,7 +533,16 @@ async fn forward_frames(
             })
     };
     let mut first_epoch_done = false;
+    let year = 365 * 86_400;
+    let offsets = [-120, 120, -3_600, 3_600, -86_400, 86_400, -year, year, -10 * year, 10 * year];
     for seq in 1..=300u32 {
+        let now = veil_util::unix_secs_now_u64();
+        let created_at = if relative_lifetime {
+            now.checked_add_signed(offsets[(seq as usize - 1) % offsets.len()])
+                .unwrap()
+        } else {
+            now
+        };
         for direction in 0..2 {
             let origin = if direction == 0 { 0 } else { 3 };
             let destination = 3 - origin;
@@ -547,7 +560,7 @@ async fn forward_frames(
                         app_id: app,
                         endpoint_id: 1,
                         content_id: *blake3::hash(&data).as_bytes(),
-                        created_at: veil_util::unix_secs_now_u64(),
+                        created_at,
                         ttl_secs: veil_proto::delivery::FORWARD_REALTIME_TTL_SECS,
                         payload: data.clone(),
                         trace_id: 0,
@@ -571,7 +584,7 @@ async fn forward_frames(
                 }
             }
         }
-        if ready() {
+        if ready() && seq as usize >= offsets.len() {
             if !rotate || first_epoch_done {
                 break;
             }
@@ -661,6 +674,7 @@ async fn warm_forward_channels(sources: &[FrameSender], lanes: &[u8]) {
 // Counting live witnesses excludes early canonical fallback and retired epochs.
 struct ForwardProbe {
     dispatcher: Arc<veil_dispatcher::FrameDispatcher>,
+    relative_lifetime: bool,
     connections: Mutex<
         Vec<(
             NodeIdBytes,
@@ -706,6 +720,13 @@ impl veil_session::dispatcher_sink::DispatcherSink for ForwardProbe {
                     .local_ingress_flow()
                     .map(|key| (key, witness.clone()))
             }) {
+                let lifetime = veil_proto::delivery::ForwardPayload::wire_lifetime(body).unwrap();
+                if self.relative_lifetime {
+                    let remaining = lifetime.remaining.expect("negotiated Forward lifetime");
+                    assert!(!remaining.is_zero() && remaining < Duration::from_secs(30));
+                } else {
+                    assert!(lifetime.remaining.is_none(), "legacy datagram bytes");
+                }
                 let _ = self.live_connections(peer);
                 let mut connections = self.connections.lock().unwrap();
                 if !connections

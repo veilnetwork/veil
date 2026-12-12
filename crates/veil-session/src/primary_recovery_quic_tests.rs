@@ -71,6 +71,7 @@ async fn negotiated_ordered_sources_do_not_enter_parent_and_preserve_ordinary_ci
             peer_rotates: true,
             peer_circuit_datagrams: true,
             peer_neutral_forwards: true,
+            peer_realtime_forward_lifetime: false,
             parallel: None,
         }),
     );
@@ -210,6 +211,7 @@ async fn verify_sources_across_canonical_transport(
             peer_rotates: true,
             peer_circuit_datagrams: true,
             peer_neutral_forwards: true,
+            peer_realtime_forward_lifetime: false,
             parallel: Some(offer),
         }),
     );

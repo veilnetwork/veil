@@ -95,6 +95,7 @@ pub struct RemoteHandshakeInfo {
     pub supports_datagram_flows: bool,
     pub supports_circuit_datagrams: bool,
     pub supports_neutral_forward_datagrams: bool,
+    pub supports_realtime_forward_lifetime: bool,
     pub supports_parallel_quic: bool,
     pub supports_shared_parallel_quic: bool,
     pub supports_duplex_parallel_quic: bool,
@@ -959,6 +960,8 @@ pub async fn register_connection_session(
                         supports_neutral_forward_datagrams: r
                             .remote_capabilities
                             .supports_neutral_forward_datagrams(),
+                        supports_realtime_forward_lifetime: r.remote_caps_stated
+                            && r.remote_capabilities.supports_realtime_forward_lifetime(),
                         supports_parallel_quic: r.remote_capabilities.supports_parallel_quic(),
                         supports_shared_parallel_quic: r
                             .remote_capabilities
@@ -1749,6 +1752,7 @@ pub async fn register_connection_session(
                 peer_flows: remote_identity.supports_datagram_flows,
                 peer_circuit_datagrams: remote_identity.supports_circuit_datagrams,
                 peer_neutral_forwards: remote_identity.supports_neutral_forward_datagrams,
+                peer_realtime_forward_lifetime: remote_identity.supports_realtime_forward_lifetime,
                 parallel: parallel_quic
                     .filter(|handle| {
                         remote_identity.supports_parallel_quic
@@ -1832,6 +1836,8 @@ pub async fn register_connection_session(
                         peer_flows: remote_identity.supports_datagram_flows,
                         peer_circuit_datagrams: remote_identity.supports_circuit_datagrams,
                         peer_neutral_forwards: remote_identity.supports_neutral_forward_datagrams,
+                        peer_realtime_forward_lifetime: remote_identity
+                            .supports_realtime_forward_lifetime,
                         parallel: None,
                     })
             }),

@@ -196,6 +196,7 @@ async fn run_reliable(abort: bool, rotate: bool, slow_ipc: bool) {
             peer_flows: true,
             peer_circuit_datagrams: true,
             peer_neutral_forwards: true,
+            peer_realtime_forward_lifetime: false,
             parallel: None,
         });
         let (tx, rx) = if direction == 0 {

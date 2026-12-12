@@ -108,6 +108,7 @@ impl Stand {
                 peer_rotates: true,
                 peer_circuit_datagrams: true,
                 peer_neutral_forwards: true,
+                peer_realtime_forward_lifetime: false,
                 parallel: Some(offer),
             }),
         );
@@ -418,6 +419,7 @@ async fn owned_source_warm_is_accounted_before_remote_tls_accept() {
                 peer_rotates: true,
                 peer_circuit_datagrams: true,
                 peer_neutral_forwards: true,
+                peer_realtime_forward_lifetime: false,
                 parallel: Some(offer),
             }),
         );

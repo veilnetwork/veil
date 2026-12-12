@@ -587,6 +587,7 @@ async fn verify_ordered_primary_feedback(mode: OrderedPrimary) {
         peer_flows: false,
         peer_circuit_datagrams: false,
         peer_neutral_forwards: false,
+        peer_realtime_forward_lifetime: false,
         parallel: None,
     };
     let mut runner = make_runner(stream, primary_outbox, Some(offer));
@@ -1389,6 +1390,7 @@ async fn verify_paced_work(datagrams: bool) {
         peer_flows: false,
         peer_circuit_datagrams: false,
         peer_neutral_forwards: true,
+        peer_realtime_forward_lifetime: false,
         parallel: None,
     });
     let mut runner = make_runner(stream, outbox, offer);

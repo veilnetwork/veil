@@ -218,7 +218,7 @@ impl FrameDispatcher {
         if let Some(deadline) = deadline {
             let remaining = deadline.saturating_duration_since(std::time::Instant::now());
             if remaining.as_millis() == 0
-                || !ForwardPayload::set_ordered_lifetime(&mut frame, remaining)
+                || !ForwardPayload::set_forward_lifetime(&mut frame, remaining)
             {
                 return Err(veil_session::SendToError::Full);
             }
@@ -627,6 +627,7 @@ impl FrameDispatcher {
         payload: &ForwardPayload,
         peer_id: NodeId,
         lossy_retry: bool,
+        deadline: &mut Option<std::time::Instant>,
     ) -> std::result::Result<(u8, bool), DispatchResult> {
         // backpressure — drop FORWARD when local congestion exceeds threshold.
         // score_u8 > 200 ≈ 78% load → reject transit traffic to protect local node.
@@ -731,10 +732,13 @@ impl FrameDispatcher {
             if duplicate {
                 if lossy_retry
                     && let Some(permit) = lock!(self.lossy_forward_retries).0.get_mut(&content_id)
-                    && let Some((previous, envelope_hash)) = permit
-                    && previous != peer_id.as_bytes()
-                    && *envelope_hash == blake3::hash(&payload.envelope.encode())
+                    && let Some(previous) = permit
+                    && &previous.ingress != peer_id.as_bytes()
+                    && previous.envelope_hash == blake3::hash(&payload.envelope.encode())
                 {
+                    if let Some(first) = previous.deadline {
+                        *deadline = Some(deadline.map_or(first, |until| until.min(first)));
+                    }
                     // Consume before attempting admission. A second refusal
                     // cannot reopen the retry, even from a different neighbor.
                     *permit = None;
@@ -1343,7 +1347,7 @@ impl FrameDispatcher {
         traffic_class: u8,
         carrier: Option<veil_anonymity::circuit_carrier::Carrier>,
         lossy_retry: bool,
-        deadline: Option<std::time::Instant>,
+        mut deadline: Option<std::time::Instant>,
     ) -> DispatchResult {
         if self
             .app_registry
@@ -1352,7 +1356,7 @@ impl FrameDispatcher {
             return DispatchResult::NoResponse;
         }
         let (relay_hops_out, may_retry) =
-            match self.check_relay_preconditions(&payload, peer_id, lossy_retry) {
+            match self.check_relay_preconditions(&payload, peer_id, lossy_retry, &mut deadline) {
                 Ok(pass) => pass,
                 Err(result) => return result,
             };
@@ -1377,7 +1381,11 @@ impl FrameDispatcher {
             let envelope_hash = blake3::hash(&payload.envelope.encode());
             lock!(self.lossy_forward_retries).0.insert(
                 payload.envelope.content_id,
-                Some((*peer_id.as_bytes(), envelope_hash)),
+                Some(crate::LossyForwardRetry {
+                    ingress: *peer_id.as_bytes(),
+                    envelope_hash,
+                    deadline,
+                }),
             );
         }
         DispatchResult::NoResponse
@@ -1455,7 +1463,13 @@ impl FrameDispatcher {
             let envelope_bytes = payload.envelope.encode();
             let suffix = forward_suffix(payload, relay_hops_out);
             let body_len = 32 + envelope_bytes.len() + suffix.len();
-            let total_wire_len = veil_proto::header::HEADER_SIZE + body_len;
+            let total_wire_len = veil_proto::header::HEADER_SIZE
+                + body_len
+                + if deadline.is_some() {
+                    veil_proto::delivery::FORWARD_LIFETIME_SUFFIX_LEN
+                } else {
+                    0
+                };
             let make_fwd_frame = |hop: NodeIdBytes| -> Vec<u8> {
                 let mut fwd_hdr =
                     FrameHeader::new(FrameFamily::Delivery as u8, DeliveryMsg::Forward as u16);
@@ -1808,9 +1822,11 @@ impl FrameDispatcher {
                 Err(result) => return result,
             },
         };
-        let deadline = fields
-            .remaining
-            .and_then(|_| received_at.checked_add(lifetime));
+        let deadline = if fields.remaining.is_some() || fields.realtime {
+            received_at.checked_add(lifetime)
+        } else {
+            None
+        };
 
         let payload = match ForwardPayload::decode(body) {
             Ok(p) => p,
@@ -2887,7 +2903,7 @@ impl FrameDispatcher {
             if let Some(deadline) = deadline {
                 let budget = deadline.saturating_duration_since(std::time::Instant::now());
                 if budget.as_millis() == 0
-                    || !ForwardPayload::set_ordered_lifetime(&mut frame, budget)
+                    || !ForwardPayload::set_forward_lifetime(&mut frame, budget)
                 {
                     return DispatchResult::NoResponse;
                 }
@@ -3016,7 +3032,7 @@ fn encode_recursive_relay_frame(
     let mut frame = veil_proto::codec::encode_frame(&header, &body);
     if let Some(deadline) = deadline {
         let budget = deadline.saturating_duration_since(std::time::Instant::now());
-        if budget.as_millis() == 0 || !ForwardPayload::set_ordered_lifetime(&mut frame, budget) {
+        if budget.as_millis() == 0 || !ForwardPayload::set_forward_lifetime(&mut frame, budget) {
             return None;
         }
     }
@@ -3861,16 +3877,29 @@ mod tests {
             delivery_attempt: None,
             traffic_class: Some(INTERACTIVE),
         };
-        let dispatch = |packet: &ForwardPayload, ingress| {
+        let dispatch_at = |packet: &ForwardPayload, ingress, relative_secs: Option<u64>| {
             let body = packet.encode();
             let mut header =
                 FrameHeader::new(FrameFamily::Delivery as u8, DeliveryMsg::Forward as u16);
             header.body_len = body.len() as u32;
+            let mut frame = veil_proto::codec::encode_frame(&header, &body);
+            if let Some(seconds) = relative_secs {
+                assert!(ForwardPayload::set_forward_lifetime(
+                    &mut frame,
+                    std::time::Duration::from_secs(seconds),
+                ));
+            }
+            let (header, body) = frame.split_at(HEADER_SIZE);
             assert!(matches!(
-                dispatcher.dispatch(&header, &body, ingress),
+                dispatcher.dispatch(
+                    &veil_proto::codec::decode_header(header).unwrap(),
+                    body,
+                    ingress
+                ),
                 crate::DispatchResult::NoResponse
             ));
         };
+        let dispatch = |packet: &ForwardPayload, ingress| dispatch_at(packet, ingress, None);
         let fill = || assert!(rlock!(registry).send_to(&destination, INTERACTIVE, vec![9]));
         let mut alternate = ForwardPayload {
             relay_hops: 2,
@@ -3878,7 +3907,7 @@ mod tests {
         };
 
         fill();
-        dispatch(&forward, primary_ingress);
+        dispatch_at(&forward, primary_ingress, Some(5));
         assert_eq!(&*output.try_recv().unwrap().1, &[9]);
         dispatch(&forward, primary_ingress);
         assert!(
@@ -3892,7 +3921,7 @@ mod tests {
             "the alternate must carry the original envelope"
         );
         alternate.envelope.payload[0] = 7;
-        dispatch(&alternate, alternate_ingress);
+        dispatch_at(&alternate, alternate_ingress, Some(30));
         let (lane, bytes) = output
             .try_recv()
             .expect("a later copy can use the drained queue");
@@ -3900,6 +3929,12 @@ mod tests {
         let delivered = ForwardPayload::decode(&bytes[HEADER_SIZE..]).unwrap();
         assert_eq!(delivered.envelope.payload, forward.envelope.payload);
         assert_eq!(delivered.relay_hops, alternate.relay_hops + 1);
+        let lifetime = ForwardPayload::frame_lifetime(&bytes).unwrap();
+        assert!(
+            lifetime
+                .remaining
+                .is_some_and(|budget| budget <= std::time::Duration::from_secs(5))
+        );
         dispatch(&alternate, [0xA3; 32]);
         assert!(
             output.try_recv().is_err(),
@@ -4170,11 +4205,11 @@ mod tests {
         for attempt in 1..=veil_proto::budget::MAX_DELIVERY_ATTEMPTS as u8 {
             forward.delivery_attempt = Some(attempt);
             assert!(matches!(
-                dispatcher.check_relay_preconditions(&forward, peer, false),
+                dispatcher.check_relay_preconditions(&forward, peer, false, &mut None),
                 Ok((1, false))
             ));
             assert!(matches!(
-                dispatcher.check_relay_preconditions(&forward, peer, false),
+                dispatcher.check_relay_preconditions(&forward, peer, false, &mut None),
                 Err(DispatchResult::NoResponse)
             ));
         }
@@ -4182,14 +4217,14 @@ mod tests {
         forward.delivery_attempt =
             Some(u8::try_from(veil_proto::budget::MAX_DELIVERY_ATTEMPTS).unwrap() + 1);
         assert!(matches!(
-            dispatcher.check_relay_preconditions(&forward, peer, false),
+            dispatcher.check_relay_preconditions(&forward, peer, false, &mut None),
             Err(DispatchResult::Violation(_))
         ));
 
         // Stripping the extension cannot buy an extra legacy forwarding pass.
         forward.delivery_attempt = None;
         assert!(matches!(
-            dispatcher.check_relay_preconditions(&forward, peer, false),
+            dispatcher.check_relay_preconditions(&forward, peer, false, &mut None),
             Err(DispatchResult::NoResponse)
         ));
 
@@ -4198,7 +4233,7 @@ mod tests {
         forward.envelope.require_ack = false;
         forward.delivery_attempt = Some(1);
         assert!(matches!(
-            dispatcher.check_relay_preconditions(&forward, peer, false),
+            dispatcher.check_relay_preconditions(&forward, peer, false, &mut None),
             Err(DispatchResult::Violation(_))
         ));
     }

@@ -1254,6 +1254,7 @@ fn local_capabilities(
     caps.extra_flags |= veil_proto::session::cap_extra_flags::SUPPORTS_DIRECT_APP_CHUNKS;
     caps.extra_flags |= veil_proto::session::cap_extra_flags::SUPPORTS_CIRCUIT_DATAGRAMS;
     caps.extra_flags |= veil_proto::session::cap_extra_flags::SUPPORTS_NEUTRAL_FORWARD_DATAGRAMS;
+    caps.extra_flags3 |= veil_proto::session::cap_extra_flags3::SUPPORTS_REALTIME_FORWARD_LIFETIME;
     caps.extra_flags |= veil_proto::session::cap_extra_flags::SUPPORTS_PARALLEL_QUIC;
     caps.extra_flags |= veil_proto::session::cap_extra_flags::SUPPORTS_SHARED_PARALLEL_QUIC;
     caps.extra_flags |= veil_proto::session::cap_extra_flags::SUPPORTS_DUPLEX_PARALLEL_QUIC;

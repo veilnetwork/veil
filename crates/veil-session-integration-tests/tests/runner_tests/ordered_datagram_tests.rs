@@ -174,6 +174,7 @@ async fn run(rotate: bool) {
             peer_flows: true,
             peer_circuit_datagrams: true,
             peer_neutral_forwards: true,
+            peer_realtime_forward_lifetime: false,
             parallel: None,
         });
         let (tx, rx) = if direction == 0 {
@@ -505,6 +506,7 @@ async fn run_neutral_forward(negotiated: bool, blocked: bool) {
             peer_flows: true,
             peer_circuit_datagrams: true,
             peer_neutral_forwards: negotiated,
+            peer_realtime_forward_lifetime: false,
             parallel: None,
         });
         let (tx, rx) = if direction == 0 {

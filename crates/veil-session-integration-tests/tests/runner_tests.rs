@@ -5926,6 +5926,7 @@ async fn q7_rotation_reconnects_independent_children_without_rearming_their_life
         peer_flows: true,
         peer_circuit_datagrams: true,
         peer_neutral_forwards: true,
+        peer_realtime_forward_lifetime: false,
         parallel: None,
     });
     let controller = Arc::new(HotStandbyController::new(

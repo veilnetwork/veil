@@ -840,7 +840,8 @@ fn datagram_lane_supports_frame(frame: &[u8], circuit: bool, neutral: bool) -> b
     decode_realtime_lane_frame(frame).is_some_and(|(_, body, kind)| {
         (kind != RealtimeLaneFrameKind::CircuitDatagram || circuit)
             && (kind != RealtimeLaneFrameKind::RelayForward
-                || body.last() != Some(&veil_proto::priority::INTERACTIVE)
+                || veil_proto::delivery::ForwardPayload::realtime_datagram_class(body)
+                    != Some(veil_proto::priority::INTERACTIVE)
                 || neutral)
     })
 }
@@ -1287,6 +1288,8 @@ pub struct RealtimeLaneOffer {
     /// Explicit decoding support for neutral forwarded datagrams. Without it
     /// these frames retain the ordinary ordered compatibility path.
     pub peer_neutral_forwards: bool,
+    /// Explicit decoding support for a relative lifetime on Forward datagrams.
+    pub peer_realtime_forward_lifetime: bool,
     pub parallel: Option<ParallelQuicOffer>,
 }
 
@@ -4365,6 +4368,9 @@ impl SessionRunner {
             .unwrap_or_default();
         let reliable_source = source_activity.reliable_source();
         let offer = self.quic_datagrams.take();
+        let peer_realtime_forward_lifetime = offer
+            .as_ref()
+            .is_some_and(|offer| offer.peer_realtime_forward_lifetime);
         let mut ordered_feedback =
             offer
                 .as_ref()
@@ -5090,7 +5096,7 @@ impl SessionRunner {
                             source_pressure_retry =
                                 Some(source_pressure_retry.map_or(retry, |old| old.min(retry)));
                         }
-                        let Some(envelope) = pq
+                        let Some(mut envelope) = pq
                             .pop_admitted_envelope(|priority, frame, _, _| {
                                 if (datagram_waiting
                                     .get(priority as usize)
@@ -5121,6 +5127,13 @@ impl SessionRunner {
                         else {
                             break;
                         };
+                        if !envelope.prepare_forward_for_peer(
+                            std::time::Instant::now(),
+                            peer_realtime_forward_lifetime,
+                        ) {
+                            datagram_drained += 1;
+                            continue;
+                        }
                         let (outgoing_priority, ref outgoing) = envelope.frame;
                         let recoverable_data = outgoing_priority
                             == veil_proto::ipc::LOCAL_RECOVERABLE_DATA_LANE
@@ -6178,7 +6191,9 @@ impl SessionRunner {
                         }
                         continue;
                     }
-                    if !envelope.prepare_ordered_forward(std::time::Instant::now()) {
+                    if !envelope.prepare_forward_for_peer(
+                        std::time::Instant::now(), peer_realtime_forward_lifetime,
+                    ) {
                         child_reservation.take();
                         continue;
                     }
@@ -8201,6 +8216,36 @@ mod realtime_lane_frame_tests {
             delivery_attempt: None,
             traffic_class: Some(veil_proto::priority::REALTIME),
         }
+    }
+
+    #[test]
+    fn negotiated_forward_lifetime_counts_queueing_and_restores_legacy_bytes() {
+        use crate::frame_outbox::FrameEnvelope;
+        use std::time::Duration;
+        let body = ForwardPayload {
+            traffic_class: Some(veil_proto::priority::INTERACTIVE),
+            ..relay_forward()
+        }
+        .encode();
+        let legacy = frame(FrameFamily::Delivery, DeliveryMsg::Forward as u16, &body);
+        let mut envelope = FrameEnvelope::from((
+            veil_proto::priority::REALTIME,
+            veil_bufpool::pooled_shared_from_vec(legacy.clone()),
+        ));
+        let queued = envelope.queued_at;
+        assert!(envelope.prepare_forward_for_peer(queued + Duration::from_secs(4), true));
+        let timed = &envelope.frame.1;
+        let lifetime = ForwardPayload::frame_lifetime(timed).unwrap();
+        assert_eq!(lifetime.remaining, Some(Duration::from_secs(26)));
+        assert!(datagram_lane_supports_frame(timed, true, true));
+        assert!(!datagram_lane_supports_frame(timed, true, false));
+
+        assert!(envelope.prepare_forward_for_peer(queued + Duration::from_secs(5), false));
+        assert_eq!(&envelope.frame.1[..], &legacy);
+        assert!(envelope.prepare_forward_for_peer(queued + Duration::from_secs(6), true));
+        let lifetime = ForwardPayload::frame_lifetime(&envelope.frame.1).unwrap();
+        assert_eq!(lifetime.remaining, Some(Duration::from_secs(24)));
+        assert!(!envelope.prepare_forward_for_peer(queued + Duration::from_secs(30), true));
     }
 
     #[test]

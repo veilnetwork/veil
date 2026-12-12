@@ -667,7 +667,13 @@ pub use relay_delivery_ack::RelayDeliveryAcks;
 /// One short-lived allowance for a matching lossy copy from a different
 /// ingress after a failed forwarding pass. Consumed allowances keep their
 /// original expiry. This cache never changes the terminal replay guard.
-pub struct LossyForwardRetryCache(ExpiryMap<[u8; 32], Option<(NodeIdBytes, blake3::Hash)>>);
+pub struct LossyForwardRetryCache(ExpiryMap<[u8; 32], Option<LossyForwardRetry>>);
+
+struct LossyForwardRetry {
+    ingress: NodeIdBytes,
+    envelope_hash: blake3::Hash,
+    deadline: Option<std::time::Instant>,
+}
 
 impl Default for LossyForwardRetryCache {
     fn default() -> Self {

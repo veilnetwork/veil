@@ -442,6 +442,8 @@ pub mod cap_extra_flags3 {
     pub const SUPPORTS_COMPACT_CIRCUIT_KEEPALIVE: u8 = 1 << 2;
     /// Bind identity proofs to both fresh key-agreement keys.
     pub const SUPPORTS_SESSION_IDENTITY_PROOF: u8 = 1 << 3;
+    /// Decode the relative lifetime on strict loss-tolerant Forward frames.
+    pub const SUPPORTS_REALTIME_FORWARD_LIFETIME: u8 = 1 << 4;
 }
 
 #[cfg(test)]
@@ -590,6 +592,11 @@ impl CapabilitiesPayload {
     pub fn supports_neutral_forward_datagrams(&self) -> bool {
         self.supports_realtime_datagrams()
             && self.extra_flags & cap_extra_flags::SUPPORTS_NEUTRAL_FORWARD_DATAGRAMS != 0
+    }
+
+    pub fn supports_realtime_forward_lifetime(&self) -> bool {
+        self.supports_realtime_datagrams()
+            && self.extra_flags3 & cap_extra_flags3::SUPPORTS_REALTIME_FORWARD_LIFETIME != 0
     }
 
     /// Requires the opaque datagram codec and coordinated key rotation too.
@@ -2963,6 +2970,25 @@ mod tests {
         assert!(
             !legacy.supports_neutral_forward_datagrams(),
             "legacy datagram transport is insufficient"
+        );
+    }
+
+    #[test]
+    fn realtime_forward_lifetime_requires_its_own_capability() {
+        let mut caps = CapabilitiesPayload::from_node_role(veil_types::NodeRole::Core);
+        caps.extra_flags3 |= cap_extra_flags3::SUPPORTS_REALTIME_FORWARD_LIFETIME;
+        assert!(!caps.supports_realtime_forward_lifetime());
+        caps.flags |= cap_flags::SUPPORTS_REALTIME_DATAGRAMS;
+        let wire = caps.encode();
+        assert!(
+            CapabilitiesPayload::decode(&wire)
+                .unwrap()
+                .supports_realtime_forward_lifetime()
+        );
+        assert!(
+            !CapabilitiesPayload::decode(&wire[..53])
+                .unwrap()
+                .supports_realtime_forward_lifetime()
         );
     }
 

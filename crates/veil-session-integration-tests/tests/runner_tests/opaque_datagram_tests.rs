@@ -336,6 +336,7 @@ async fn runner_channels_with_partial_read(
             peer_circuit_datagrams: caps.is_some_and(|caps| caps.supports_circuit_datagrams()),
             peer_neutral_forwards: caps
                 .is_some_and(|caps| caps.supports_neutral_forward_datagrams()),
+            peer_realtime_forward_lifetime: false,
             parallel: (parallel && caps.is_none_or(|caps| caps.supports_parallel_quic()))
                 .then_some(offer),
         });
@@ -738,6 +739,7 @@ async fn neutral_forward_datagrams_require_capability_and_keep_legacy_ordered_fa
                 peer_flows: true,
                 peer_circuit_datagrams: false,
                 peer_neutral_forwards: negotiated,
+                peer_realtime_forward_lifetime: false,
                 parallel: None,
             });
             runner.local_node_id = ids[direction];
@@ -966,6 +968,7 @@ async fn runner_circuit_datagrams_over_real_quic(
             peer_flows: true,
             peer_circuit_datagrams: negotiated,
             peer_neutral_forwards: false,
+            peer_realtime_forward_lifetime: false,
             parallel: None,
         });
         runner.session_id = [3; 32];
@@ -1216,6 +1219,7 @@ async fn duplex_children_through_neutral_relay(rotate: bool) {
                 peer_flows: true,
                 peer_circuit_datagrams: true,
                 peer_neutral_forwards: true,
+                peer_realtime_forward_lifetime: false,
                 parallel: Some(offer),
             });
             runner.local_node_id = local;

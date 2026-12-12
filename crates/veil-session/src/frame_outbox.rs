@@ -5,7 +5,7 @@
 
 use std::{
     task::{Context, Poll},
-    time::Instant,
+    time::{Duration, Instant},
 };
 
 use tokio::sync::mpsc;
@@ -51,8 +51,8 @@ pub struct FrameEnvelope {
     /// runner, but residence in this upstream queue must count toward its age.
     /// Never serialized, and never derived from a peer's clock or wire hint.
     pub(crate) queued_at: Instant,
-    /// Process-local producer or relay deadline. Only the remaining budget of
-    /// an ordered Forward can be serialized.
+    /// Process-local producer or relay deadline. Only the remaining budget
+    /// of an eligible Forward can be serialized.
     pub(crate) expires_at: Option<Instant>,
     /// Endpoint-only reliable admission. Held through the scheduler, never
     /// serialized or inferred from a remote frame's priority or contents.
@@ -64,7 +64,7 @@ impl From<PriorityFrame> for FrameEnvelope {
     fn from(mut frame: PriorityFrame) -> Self {
         let queued_at = Instant::now();
         let lifetime = veil_proto::delivery::ForwardPayload::frame_lifetime(&frame.1)
-            .filter(|lifetime| lifetime.ordered);
+            .filter(|lifetime| lifetime.ordered || lifetime.realtime);
         let expires_at = lifetime.and_then(|lifetime| {
             let remaining = lifetime.remaining.or_else(|| {
                 lifetime
@@ -74,6 +74,7 @@ impl From<PriorityFrame> for FrameEnvelope {
             queued_at.checked_add(remaining)
         });
         if let (Some(deadline), Some(lifetime)) = (expires_at, lifetime)
+            && lifetime.ordered
             && lifetime.remaining.is_none()
         {
             let mut encoded = frame.1.to_vec();
@@ -106,25 +107,49 @@ impl FrameEnvelope {
     /// Stamp the remaining budget after ordered admission, just before
     /// committing the carrier or advancing the canonical session cipher.
     pub(crate) fn prepare_ordered_forward(&mut self, now: Instant) -> bool {
+        self.prepare_forward(now, None)
+    }
+
+    /// Keep a realtime relative lifetime only when the receiving decoder
+    /// advertised support. The local deadline is retained either way.
+    pub(crate) fn prepare_forward_for_peer(&mut self, now: Instant, supported: bool) -> bool {
+        self.prepare_forward(now, Some(supported))
+    }
+
+    fn prepare_forward(&mut self, now: Instant, peer_realtime_lifetime: Option<bool>) -> bool {
+        use veil_proto::delivery::ForwardPayload;
         let Some(deadline) = self.expires_at else {
             return true;
         };
-        let Some(previous) = veil_proto::delivery::ForwardPayload::frame_lifetime(&self.frame.1)
-            .and_then(|lifetime| lifetime.remaining)
-        else {
+        let Some(lifetime) = ForwardPayload::frame_lifetime(&self.frame.1) else {
             return true;
         };
+        if !lifetime.realtime && lifetime.remaining.is_none() {
+            return true;
+        }
         let remaining = deadline.saturating_duration_since(now);
-        if remaining.as_millis() == 0 {
+        if remaining < Duration::from_millis(1) {
             return false;
         }
-        if remaining.as_millis() >= previous.as_millis() {
+        let strip = lifetime.realtime && peer_realtime_lifetime == Some(false);
+        if lifetime.remaining.is_none() && peer_realtime_lifetime != Some(true)
+            || !strip
+                && lifetime
+                    .remaining
+                    .is_some_and(|previous| remaining.as_millis() >= previous.as_millis())
+        {
             return true;
         }
         let mut frame = self.frame.1.to_vec();
-        if veil_proto::delivery::ForwardPayload::set_ordered_lifetime(&mut frame, remaining) {
-            self.frame.1 = veil_bufpool::pooled_shared_from_vec(frame);
+        let prepared = if strip {
+            ForwardPayload::strip_realtime_lifetime(&mut frame)
+        } else {
+            ForwardPayload::set_forward_lifetime(&mut frame, remaining)
+        };
+        if !prepared {
+            return false;
         }
+        self.frame.1 = veil_bufpool::pooled_shared_from_vec(frame);
         true
     }
 }
