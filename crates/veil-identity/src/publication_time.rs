@@ -9,13 +9,13 @@ use veil_util::suspend_clock;
 
 pub const TIME_QUERY_BYTES: usize = 64;
 pub const TIME_REPLY_BYTES: usize = 106;
+pub const MAX_WITNESS_ERROR_SECS: u16 = 3;
 const RESPONSE_DEADLINE: Duration = Duration::from_secs(8);
 const FRESH_EVIDENCE_AGE: Duration = Duration::from_secs(30);
 const MAX_EVIDENCE_AGE: Duration = Duration::from_secs(10 * 60);
 // Allow 1 ms of elapsed-clock error per second (1,000 ppm), rounded
 // outwards to whole UTC seconds, for the short witness-outage window.
 const ELAPSED_SECS_PER_DRIFT_SEC: u64 = 1_000;
-const MAX_WITNESS_ERROR_SECS: u16 = 3;
 const MAX_INTERVAL_SECS: u64 = 20;
 
 #[derive(Debug, thiserror::Error, PartialEq, Eq)]

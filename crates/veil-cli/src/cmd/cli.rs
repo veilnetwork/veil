@@ -83,6 +83,9 @@ pub enum Command {
     /// up a closed, invite-only network. Nodes on the default public network
     /// never need them.
     Network(NetworkArgs),
+    /// Run an independently operated publication-time witness on Linux.
+    #[cfg(target_os = "linux")]
+    PublicationTime(PublicationTimeArgs),
     /// Check for and install signed software updates.
     ///
     /// Fetches an update manifest from the endpoints in your `[update]`
@@ -103,6 +106,36 @@ pub enum Command {
     /// Registers with the Windows Service Control Manager. On non-Windows
     /// platforms every subcommand fails with a clear message.
     Service(ServiceArgs),
+}
+
+#[cfg(target_os = "linux")]
+#[derive(Args, Debug)]
+pub struct PublicationTimeArgs {
+    #[command(subcommand)]
+    pub command: PublicationTimeCommand,
+}
+
+#[cfg(target_os = "linux")]
+#[derive(Subcommand, Debug)]
+pub enum PublicationTimeCommand {
+    /// Create a dedicated signing key and print its public key for pinning.
+    Init {
+        #[arg(long, value_name = "FILE")]
+        key: PathBuf,
+    },
+    /// Check whether the Linux kernel clock can supply a bounded UTC sample.
+    CheckClock,
+    /// Ask the three witnesses pinned in the node configuration for fresh time.
+    CheckQuorum,
+    /// Answer requests for one publication-time scope using the kernel clock.
+    Serve {
+        #[arg(long, value_name = "FILE")]
+        key: PathBuf,
+        #[arg(long, value_name = "HEX")]
+        scope: String,
+        #[arg(long, value_name = "ADDRESS:PORT")]
+        listen: std::net::SocketAddr,
+    },
 }
 
 #[derive(Args, Debug)]

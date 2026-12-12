@@ -42,6 +42,12 @@ pub fn run() -> veil_cfg::Result<()> {
         Command::Bootstrap(args) => handle_bootstrap_command(context, args),
         Command::Invite(args) => handle_invite_command(context, args),
         Command::Network(args) => handle_network_command(&mut { context }, args),
+        #[cfg(target_os = "linux")]
+        Command::PublicationTime(args) => super::publication_time_cmd::run(
+            &mut StdCommandIo::new(cli.output_format.into()),
+            args.command,
+            cli.config.as_deref(),
+        ),
         Command::Update(args) => handle_update_command(context, args),
         Command::Mobile(args) => handle_mobile_command(context, args),
         Command::Identity(args) => {

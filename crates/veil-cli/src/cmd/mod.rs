@@ -16,6 +16,8 @@ mod node_cmd;
 mod output;
 mod peers_cmd;
 mod pex_cmd;
+#[cfg(target_os = "linux")]
+mod publication_time_cmd;
 mod run;
 mod service;
 mod sessions_cmd;

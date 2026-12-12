@@ -177,6 +177,40 @@ will fail the build if `BUILTIN_SEEDS` is empty AND neither
   backup). Losing one means rebuilding the fleet, not a runtime fix.
 - Rotate one seed at a time; never simultaneously.
 
+### Publication-time witnesses
+
+Veil can verify certificate dates against three independently operated
+Linux witnesses. The client pins the three public keys and requires two
+agreeing signed responses. Deploy the witnesses under separate operators
+with independent UTC sources. The service runs alongside a seed or on a
+separate host and uses a dedicated signing key.
+
+As the witness service account, create a key in its private directory and
+check the host's clock discipline:
+
+```sh
+veil-cli publication-time init --key /var/lib/veil-witness/time.key
+veil-cli publication-time check-clock
+veil-cli publication-time serve --key /var/lib/veil-witness/time.key \
+  --scope "${VEIL_TIME_SCOPE}" --listen 0.0.0.0:17996
+```
+
+Use the public key printed by `init` as a witness pin. Use the same
+32-byte hex-encoded publication scope on all three listeners and in the
+client configuration. The scope is transmitted in requests and must
+be separate from any secret network connection key. Pair each pin with
+its own reachable TCP address in `[[publication_time.witnesses]]` under
+`[publication_time]`. xVeil builds accept the same pins and scope through
+`XVEIL_PUBLICATION_TIME`.
+Run `veil-cli --config /etc/veil/config.toml publication-time check-quorum`
+to test the configured endpoints against their pins.
+
+The host time service must discipline the kernel clock and expose its
+synchronization status and maximum error. The listener checks that
+status for every request and closes the exchange when no bounded sample
+is available. A supervisor can run `serve` as a foreground process. The
+witness needs no privilege to change the host clock.
+
 ### `.onion` bootstrap source (Tor) — last-resort censorship escape
 
 When every clearnet bootstrap layer is blocked (the operator's CDN hostnames,
