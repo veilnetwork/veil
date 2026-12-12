@@ -186,10 +186,37 @@ impl PublicationTimeQuery {
         self.finish_at(elapsed_now()?)
     }
 
-    fn finish_at(
+    /// One pinned reply can date a new master signature. Never promote
+    /// that reply to VerifiedPublicationTime, including on retry.
+    pub(crate) fn initial_interval(&self) -> Result<PublicationTimeInterval, PublicationTimeError> {
+        self.initial_interval_at(elapsed_now()?)
+    }
+
+    fn initial_interval_at(
         &self,
         observed: Duration,
-    ) -> Result<VerifiedPublicationTime, PublicationTimeError> {
+    ) -> Result<PublicationTimeInterval, PublicationTimeError> {
+        let intervals = self.intervals_at(observed)?;
+        if self
+            .responses
+            .iter()
+            .filter(|r| **r != WitnessResponse::Missing)
+            .count()
+            != 1
+        {
+            return Err(PublicationTimeError::NoQuorum);
+        }
+        intervals
+            .into_iter()
+            .flatten()
+            .next()
+            .ok_or(PublicationTimeError::NoQuorum)
+    }
+
+    fn intervals_at(
+        &self,
+        observed: Duration,
+    ) -> Result<[Option<PublicationTimeInterval>; 3], PublicationTimeError> {
         let age = observed
             .checked_sub(self.started)
             .ok_or(PublicationTimeError::ElapsedClock)?;
@@ -209,6 +236,14 @@ impl PublicationTimeQuery {
                 });
             }
         }
+        Ok(intervals)
+    }
+
+    fn finish_at(
+        &self,
+        observed: Duration,
+    ) -> Result<VerifiedPublicationTime, PublicationTimeError> {
+        let intervals = self.intervals_at(observed)?;
         // Every overlapping pair includes an honest witness when at most
         // one key misbehaves. The outside bounds of any such pair preserve
         // the honest witness's uncertainty. Use the tightest pair, so an
@@ -470,6 +505,28 @@ mod tests {
             time.interval_for_at(START + MAX_EVIDENCE_AGE, horizon),
             Err(PublicationTimeError::Expired),
         );
+    }
+
+    #[test]
+    fn one_pinned_reply_dates_only_initial_issuance_within_the_original_deadline() {
+        let (signers, keys) = setup();
+        for index in 0..3 {
+            let mut query = PublicationTimeQuery::begin_at(NETWORK, keys, [1; 32], START).unwrap();
+            assert!(query.initial_interval_at(START).is_err());
+            assert!(query.observe(&reply(&query, &signers[index], UNIX)));
+            let interval = query.initial_interval_at(START).unwrap();
+            assert!(interval.earliest_unix <= UNIX && interval.latest_unix >= UNIX);
+            assert!(query.finish_at(START).is_err());
+            assert!(
+                query
+                    .initial_interval_at(START + RESPONSE_DEADLINE + Duration::from_millis(1))
+                    .is_err()
+            );
+            assert!(query.observe(&reply(&query, &signers[(index + 1) % 3], UNIX + 86400)));
+            assert!(query.initial_interval_at(START).is_err());
+            assert!(!query.observe(&reply(&query, &signers[index], UNIX + 1)));
+            assert!(query.initial_interval_at(START).is_err());
+        }
     }
 
     #[test]

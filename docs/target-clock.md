@@ -112,3 +112,18 @@ tries to refresh. During an outage, the uncertainty grows and the sample
 expires ten minutes after the exchange, including time spent suspended.
 Repeated reads cannot move that deadline. Without usable evidence the
 worker returns the publication time error before changing the document.
+
+## Initial master signature with one reachable endpoint
+
+Initial provisioning uses a fresh directory. It queries the configured
+three pins in parallel. An agreeing pair supplies ordinary evidence.
+If only one authenticated response arrives after all attempts settle,
+the master can use it once to date a fresh device document. Two conflicting
+readings without an agreeing pair fail. The original eight-second deadline
+includes the final document check. The single reply never enters a clock
+cache, a checkpoint, renewal, device enrollment or verification of a peer.
+
+A dishonest sole responder can give the owner a date that other verifiers
+reject. The owner still needs the master secret to sign. Each verifier
+enforces its own validity checks. A successful local signature alone does
+not promise network admission.

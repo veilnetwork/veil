@@ -96,6 +96,24 @@ struct LiveExchange {
 
 static LAST_EXCHANGE: RwLock<Option<LiveExchange>> = RwLock::new(None);
 
+/// Consumed only when a master signs a first document in a fresh directory.
+/// A single response stays inside its query, with its original deadline.
+pub struct InitialIssuanceTime(InitialEvidence);
+
+enum InitialEvidence {
+    Verified(Arc<VerifiedPublicationTime>),
+    Single(Box<PublicationTimeQuery>),
+}
+
+impl InitialIssuanceTime {
+    pub(crate) fn interval(&self) -> Result<PublicationTimeInterval, PublicationTimeError> {
+        match &self.0 {
+            InitialEvidence::Verified(time) => time.current_interval(),
+            InitialEvidence::Single(query) => query.initial_interval(),
+        }
+    }
+}
+
 /// One bounded cache per node. A burst of handshakes shares both a refresh
 /// and its result, including a short retry interval when the quorum is down.
 pub struct PublicationTimeSource {
@@ -231,6 +249,48 @@ impl PublicationTimeSource {
         }
     }
 
+    fn share_verified(&self, time: &Arc<VerifiedPublicationTime>) {
+        if self.share_live_sample {
+            let mut slot = LAST_EXCHANGE.write().unwrap_or_else(|p| p.into_inner());
+            if slot
+                .as_ref()
+                .is_none_or(|prior| prior.time.observed <= time.observed)
+            {
+                *slot = Some(LiveExchange {
+                    network: self.network,
+                    witnesses: self.witnesses,
+                    time: Arc::clone(time),
+                });
+            }
+        }
+    }
+
+    /// A disagreement must never be treated as a lone answer. Wait until
+    /// all attempts end unless an ordinary quorum is already available.
+    pub async fn initial_issuance(self) -> Result<InitialIssuanceTime, PublicationTimeError> {
+        if self.cached_interval().is_some() {
+            return self
+                .current()
+                .await
+                .map(|time| InitialIssuanceTime(InitialEvidence::Verified(time)));
+        }
+        let query = collect_publication_time(self.network, self.witnesses).await?;
+        match query.try_finish() {
+            Ok(time) => {
+                let time = Arc::new(time);
+                self.share_verified(&time);
+                Ok(InitialIssuanceTime(InitialEvidence::Verified(time)))
+            }
+            Err(PublicationTimeError::NoQuorum) => {
+                query.initial_interval()?;
+                Ok(InitialIssuanceTime(InitialEvidence::Single(Box::new(
+                    query,
+                ))))
+            }
+            Err(error) => Err(error),
+        }
+    }
+
     async fn refresh(
         &self,
         retry_after: &mut Option<Instant>,
@@ -253,19 +313,7 @@ impl PublicationTimeSource {
                 let time = Arc::new(time);
                 *self.evidence.write().unwrap_or_else(|p| p.into_inner()) = Some(Arc::clone(&time));
                 *retry_after = None;
-                if self.share_live_sample {
-                    let mut slot = LAST_EXCHANGE.write().unwrap_or_else(|p| p.into_inner());
-                    if slot
-                        .as_ref()
-                        .is_none_or(|prior| prior.time.observed <= time.observed)
-                    {
-                        *slot = Some(LiveExchange {
-                            network: self.network,
-                            witnesses: self.witnesses,
-                            time: Arc::clone(&time),
-                        });
-                    }
-                }
+                self.share_verified(&time);
                 if let Some(checkpoint) = &self.checkpoint {
                     let checkpoint = Arc::clone(checkpoint);
                     let sample = Arc::clone(&time);
@@ -299,6 +347,13 @@ pub async fn query_publication_time(
     network: [u8; 32],
     witnesses: [PublicationTimeWitness; 3],
 ) -> Result<VerifiedPublicationTime, PublicationTimeError> {
+    collect_publication_time(network, witnesses).await?.finish()
+}
+
+async fn collect_publication_time(
+    network: [u8; 32],
+    witnesses: [PublicationTimeWitness; 3],
+) -> Result<PublicationTimeQuery, PublicationTimeError> {
     check_addresses(&witnesses)?;
     let mut query = PublicationTimeQuery::begin(network, witnesses.map(|w| w.public_key))?;
     let request = *query.request();
@@ -327,11 +382,12 @@ pub async fn query_publication_time(
         {
             match query.try_finish() {
                 Err(PublicationTimeError::NoQuorum) => continue,
-                result => return result,
+                Ok(_) => return Ok(query),
+                Err(error) => return Err(error),
             }
         }
     }
-    query.finish()
+    Ok(query)
 }
 
 /// Serve a single request on the configured listener. The witness reads its

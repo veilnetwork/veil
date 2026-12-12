@@ -7301,11 +7301,15 @@ pub unsafe extern "C" fn veil_provision_identity_at_publication_time_zeroize(
             Some(falcon),
         )
     };
-    let time = match unsafe { query_publication_time(configuration, configuration_len, err_out) } {
+    let time = match unsafe {
+        publication_time_worker(configuration, configuration_len, err_out, |source| {
+            source.initial_issuance()
+        })
+    } {
         Ok(time) => time,
         Err(code) => return code,
     };
-    let result = veil_identity::sovereign_flow::restore_identity_at_publication_time(
+    let result = veil_identity::sovereign_flow::issue_initial_identity(
         RestoreIdentityOptions {
             veil_dir: dir.into(),
             master,
@@ -7323,7 +7327,7 @@ pub unsafe extern "C" fn veil_provision_identity_at_publication_time_zeroize(
             master_falcon_keypair_bytes: falcon.map(|key| key.to_vec()),
             device_sk_seed: Some(device_seed),
         },
-        &time,
+        time,
         VEIL_DEFAULT_RESTORE_VALIDITY_SECS,
     );
     match result {
@@ -7340,6 +7344,27 @@ unsafe fn query_publication_time(
     configuration_len: usize,
     err_out: *mut *mut c_char,
 ) -> Result<std::sync::Arc<veil_identity::publication_time::VerifiedPublicationTime>, c_int> {
+    unsafe {
+        publication_time_worker(
+            configuration,
+            configuration_len,
+            err_out,
+            |source| async move { source.current().await },
+        )
+    }
+}
+
+unsafe fn publication_time_worker<T, F>(
+    configuration: *const u8,
+    configuration_len: usize,
+    err_out: *mut *mut c_char,
+    query: impl FnOnce(veil_identity::publication_time_transport::PublicationTimeSource) -> F,
+) -> Result<T, c_int>
+where
+    F: std::future::Future<
+            Output = Result<T, veil_identity::publication_time::PublicationTimeError>,
+        >,
+{
     use veil_identity::publication_time_transport::PublicationTimeConfig;
 
     if in_tokio_runtime() {
@@ -7370,7 +7395,7 @@ unsafe fn query_publication_time(
             return Err(VEIL_ERR);
         }
     };
-    runtime.block_on(source.current()).map_err(|error| {
+    runtime.block_on(query(source)).map_err(|error| {
         unsafe { write_err(err_out, format!("publication time: {error}")) };
         VEIL_ERR_PUBLICATION_TIME_UNAVAILABLE
     })

@@ -860,12 +860,44 @@ pub fn restore_identity(
 /// The lower bound anchors issuance and the lifetime cap. The finished
 /// document must cover the entire current interval before it is saved.
 pub fn restore_identity_at_publication_time(
-    mut opts: RestoreIdentityOptions,
+    opts: RestoreIdentityOptions,
     time: &VerifiedPublicationTime,
     validity_secs: u64,
 ) -> Result<RestoreIdentityOutput, RestoreIdentityError> {
-    let interval = time.current_interval()?;
-    opts.now_unix = interval.earliest_unix;
+    issue_at_interval(opts, &|| time.current_interval(), validity_secs)
+}
+
+/// Only a master signing a fresh document may use this one-shot evidence.
+/// Existing credentials are never checked or renewed with a single reply.
+pub fn issue_initial_identity(
+    opts: RestoreIdentityOptions,
+    time: crate::publication_time_transport::InitialIssuanceTime,
+    validity_secs: u64,
+) -> Result<RestoreIdentityOutput, RestoreIdentityError> {
+    if opts.veil_dir.try_exists()?
+        && std::fs::read_dir(&opts.veil_dir)?
+            .next()
+            .transpose()?
+            .is_some()
+    {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::AlreadyExists,
+            "initial issuance requires an empty directory",
+        )
+        .into());
+    }
+    issue_at_interval(opts, &|| time.interval(), validity_secs)
+}
+
+type IssueClock<'a> =
+    dyn Fn() -> Result<crate::publication_time::PublicationTimeInterval, PublicationTimeError> + 'a;
+
+fn issue_at_interval(
+    mut opts: RestoreIdentityOptions,
+    time: &IssueClock<'_>,
+    validity_secs: u64,
+) -> Result<RestoreIdentityOutput, RestoreIdentityError> {
+    opts.now_unix = time()?.earliest_unix;
     opts.valid_until_unix = opts
         .now_unix
         .checked_add(validity_secs)
@@ -875,7 +907,7 @@ pub fn restore_identity_at_publication_time(
 
 fn restore_identity_inner(
     opts: RestoreIdentityOptions,
-    time: Option<&VerifiedPublicationTime>,
+    time: Option<&IssueClock<'_>>,
 ) -> Result<RestoreIdentityOutput, RestoreIdentityError> {
     let window = opts.valid_until_unix.saturating_sub(opts.now_unix);
     if window == 0 || window > MAX_FRESHNESS_WINDOW_SECS {
@@ -1140,7 +1172,7 @@ fn restore_identity_inner(
     doc.document_sig = identity_sk.sign(&doc_msg).to_bytes().to_vec();
 
     if let Some(time) = time {
-        crate::verify::verify_identity_document_at_publication_time(&doc, time)?;
+        crate::verify::verify_identity_document_in_interval(&doc, time()?)?;
     }
 
     std::fs::create_dir_all(&opts.veil_dir)?;
