@@ -157,9 +157,10 @@ impl FrameDispatcher {
             None => Some(local.into()),
         };
         let time = evidence.unwrap_or_else(|| local.into());
-        if key != IdentityDocument::dht_key(&doc.node_id) || !clock.verify(&doc, time, proof) {
+        if key != IdentityDocument::dht_key(&doc.node_id) {
             return None;
         }
+        let keys = clock.verify_keys(&doc, time, proof)?;
         if n != 0 && self.dht.peek_value(&key).as_ref() != Some(&bytes) {
             let mut canonical = None;
             let origin = self
@@ -183,6 +184,34 @@ impl FrameDispatcher {
         }
         if !self.dht.renew_replica(&key, &bytes, age_ms) {
             return None;
+        }
+        let records = [
+            keys.kem.map(|cert| {
+                (
+                    veil_proto::mlkem_cert::MlKemKeyCert::dht_key(&cert.node_id, &cert.instance_id),
+                    cert.encode(),
+                )
+            }),
+            keys.relay.map(|record| {
+                (
+                    veil_proto::relay_key::RelayKeyRecord::dht_key(&record.node_id),
+                    record.encode(),
+                )
+            }),
+        ];
+        for (slot, value) in records.into_iter().flatten() {
+            let present = self.dht.peek_value(&slot).as_ref() == Some(&value);
+            let mut canonical = None;
+            let origin = self
+                .validate_store_value_capturing_key(&value, present, &mut canonical)
+                .ok()?;
+            if !self.canonical_key_binds(canonical, &value, &slot)
+                || !self
+                    .dht
+                    .lease_child((&key, &bytes), slot, value, origin, age_ms)
+            {
+                return None;
+            }
         }
         Some([ACK, &clock.fingerprint()].concat())
     }

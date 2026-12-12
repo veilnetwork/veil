@@ -126,6 +126,56 @@ impl EpochStore {
         })
     }
 
+    /// Distinct authentication domain and files. A prior local-clock
+    /// checkpoint cannot turn into a confirmed rotation by changing modes.
+    pub(super) fn confirmed(
+        &self,
+        period: u64,
+        witnessed: Option<u64>,
+    ) -> io::Result<Option<SelectedEpoch>> {
+        const SAVED: &str = "mlkem-confirmed-v1";
+        const PENDING: &str = "mlkem-confirmed-v1-proposal";
+        let store = Self {
+            dir: self.dir.clone(),
+            key: Zeroizing::new(blake3::derive_key(
+                "veil/confirmed ML-KEM epoch checkpoint/v1",
+                self.key.as_ref(),
+            )),
+            host: self.dir.join("mlkem-confirmed-v1-host").exists(),
+        };
+        let _lock = store.lock()?;
+        let prior = store.read(SAVED)?;
+        let boot = store.boot_sample();
+        let fallback = prior
+            .filter(|r| r.period_secs == period)
+            .map(|r| r.selected(r.elapsed_at(boot)));
+        // Restoring a key does not supply a date to certificate verification.
+        let Some(now) = witnessed else {
+            return Ok(fallback);
+        };
+        let candidate = Record::new(rotation_epoch(now, period), now % period, period, boot);
+        if let Some(saved) = prior.filter(|r| r.period_secs == period && r.epoch >= candidate.epoch)
+        {
+            let elapsed = saved.elapsed_at(boot);
+            if saved.epoch > candidate.epoch {
+                return Ok(fallback);
+            }
+            return Ok(Some(saved.selected(elapsed.max(candidate.elapsed_secs))));
+        }
+        let encoded = candidate.encode(&store.key);
+        if store.host {
+            if store
+                .read(PENDING)?
+                .is_none_or(|r| r.period_secs != period || r.epoch < candidate.epoch)
+            {
+                veil_util::atomic_write_owner_only(&self.dir.join(PENDING), &encoded)?;
+            }
+            return Ok(None);
+        }
+        veil_util::atomic_write_owner_only(&self.dir.join(SAVED), &encoded)?;
+        Ok(Some(candidate.selected(candidate.elapsed_secs)))
+    }
+
     fn lock(&self) -> io::Result<File> {
         let file = OpenOptions::new()
             .read(true)
@@ -315,6 +365,40 @@ mod tests {
             key: Zeroizing::new([7; 32]),
             host,
         }
+    }
+
+    #[test]
+    fn confirmed_epoch_cannot_be_forged_by_a_local_calendar_or_pending_host_write() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = store(dir.path(), false);
+        store
+            .load_or_initialize(PERIOD, 999 * PERIOD, None)
+            .unwrap();
+        assert!(store.confirmed(PERIOD, None).unwrap().is_none());
+        let t = 7 * PERIOD + 1;
+        assert_eq!(store.confirmed(PERIOD, Some(t)).unwrap().unwrap().epoch, 7);
+        assert_eq!(store.confirmed(PERIOD, None).unwrap().unwrap().epoch, 7);
+        assert_eq!(
+            store
+                .confirmed(PERIOD, Some(t - PERIOD))
+                .unwrap()
+                .unwrap()
+                .epoch,
+            7
+        );
+        assert!(store.confirmed(PERIOD * 2, None).unwrap().is_none());
+        let p = dir.path();
+        std::fs::write(p.join("mlkem-confirmed-v1-host"), []).unwrap();
+        assert!(store.confirmed(PERIOD, Some(t + PERIOD)).unwrap().is_none());
+        assert_eq!(store.confirmed(PERIOD, None).unwrap().unwrap().epoch, 7);
+        std::fs::copy(
+            p.join("mlkem-confirmed-v1-proposal"),
+            p.join("mlkem-confirmed-v1"),
+        )
+        .unwrap();
+        assert_eq!(store.confirmed(PERIOD, None).unwrap().unwrap().epoch, 8);
+        std::fs::copy(p.join(STATE), p.join("mlkem-confirmed-v1")).unwrap();
+        assert!(store.confirmed(PERIOD, None).is_err());
     }
 
     #[test]

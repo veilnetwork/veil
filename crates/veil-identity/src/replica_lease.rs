@@ -1,13 +1,79 @@
 //! A holder can give its own storage lease a calendar date. No such
 //! statement can authorize a device, prove UTC, or be used at another holder.
+use crate::mlkem_fanout::{verify_mlkem_cert_in_interval, verify_relay_key_in_interval};
 use crate::{publication_time::PublicationTimeInterval, verify};
 use rand_core::{OsRng, RngCore};
-use veil_proto::identity_document::IdentityDocument;
+use veil_proto::{
+    identity_document::IdentityDocument, mlkem_cert::MlKemKeyCert, relay_key::RelayKeyRecord,
+};
 
-pub const PROBE: &[u8] = b"veil/holder-clock/1";
-pub const GRANT: &[u8] = b"veil/holder-grant/1";
-pub const ACK: &[u8] = b"veil/holder-stored/1";
-const DOMAIN: &[u8] = b"veil/identity/holder-lease/v1";
+/// Both records are portable. Only their storage authorization is scoped
+/// to the clock and nonce of a particular holder.
+#[derive(Default)]
+pub struct LeaseKeys {
+    pub kem: Option<MlKemKeyCert>,
+    pub relay: Option<RelayKeyRecord>,
+}
+
+impl LeaseKeys {
+    pub(crate) fn encode(&self) -> Option<Vec<u8>> {
+        let mut out = Vec::new();
+        for bytes in [
+            self.kem.as_ref().map(MlKemKeyCert::encode),
+            self.relay.as_ref().map(RelayKeyRecord::encode),
+        ] {
+            let bytes = bytes.unwrap_or_default();
+            out.extend_from_slice(&u16::try_from(bytes.len()).ok()?.to_be_bytes());
+            out.extend_from_slice(&bytes);
+        }
+        Some(out)
+    }
+
+    fn decode(mut bytes: &[u8]) -> Option<Self> {
+        fn take<'a>(input: &mut &'a [u8]) -> Option<&'a [u8]> {
+            let len = usize::from(u16::from_be_bytes(input.get(..2)?.try_into().ok()?));
+            let (item, tail) = input.get(2..)?.split_at_checked(len)?;
+            *input = tail;
+            Some(item)
+        }
+        let kem = take(&mut bytes)?;
+        let relay = take(&mut bytes)?;
+        if !bytes.is_empty() {
+            return None;
+        }
+        Some(Self {
+            kem: if kem.is_empty() {
+                None
+            } else {
+                Some(MlKemKeyCert::decode(kem).ok()?)
+            },
+            relay: if relay.is_empty() {
+                None
+            } else {
+                Some(RelayKeyRecord::decode(relay).ok()?)
+            },
+        })
+    }
+
+    fn authorized(&self, doc: &IdentityDocument, idx: u16, time: PublicationTimeInterval) -> bool {
+        let Some(device) = doc.identity_keys.get(usize::from(idx)) else {
+            return false;
+        };
+        self.kem.as_ref().is_none_or(|cert| {
+            cert.signing_identity_key_idx == idx
+                && cert.instance_id == device.device_id[..16]
+                && verify_mlkem_cert_in_interval(cert, doc, time).is_ok()
+        }) && self.relay.as_ref().is_none_or(|record| {
+            record.signing_identity_key_idx == idx
+                && verify_relay_key_in_interval(record, doc, time).is_ok()
+        })
+    }
+}
+
+pub const PROBE: &[u8] = b"veil/holder-clock/2";
+pub const GRANT: &[u8] = b"veil/holder-grant/2";
+pub const ACK: &[u8] = b"veil/holder-stored/2";
+const DOMAIN: &[u8] = b"veil/identity/holder-lease/v2";
 pub const CHALLENGE_LEN: usize = 32 * 4 + 8 + 8;
 pub const LIFETIME: u64 = 3600;
 
@@ -57,8 +123,14 @@ impl Challenge {
         *blake3::hash(&self.0).as_bytes()
     }
 
-    pub(crate) fn signing_bytes(&self, idx: u16) -> Vec<u8> {
-        [DOMAIN, self.bytes(), &idx.to_be_bytes()].concat()
+    pub(crate) fn signing_bytes(&self, idx: u16, records: &[u8]) -> Vec<u8> {
+        [
+            DOMAIN,
+            self.bytes(),
+            &idx.to_be_bytes(),
+            blake3::hash(records).as_bytes(),
+        ]
+        .concat()
     }
 
     pub(crate) fn matches(&self, doc: &IdentityDocument) -> bool {
@@ -66,36 +138,46 @@ impl Challenge {
     }
 
     /// Check the device with the verifier's own evidence, independently
-    /// of the calendar printed on the lease. The caller must also consume
-    /// the original session's one-use challenge before committing a grant.
+    /// of the calendar printed on the lease. Consume the session challenge
+    /// before committing a grant. No key is accepted under a sibling proof.
+    pub fn verify_keys(
+        &self,
+        doc: &IdentityDocument,
+        time: PublicationTimeInterval,
+        proof: &[u8],
+    ) -> Option<LeaseKeys> {
+        let idx = u16::from_be_bytes(proof.get(..2)?.try_into().ok()?);
+        let len = usize::from(u16::from_be_bytes(proof.get(2..4)?.try_into().ok()?));
+        let (records, signature) = proof.get(4..)?.split_at_checked(len)?;
+        let key = doc.identity_keys.get(usize::from(idx))?;
+        if signature.len() > 2048
+            || !self.matches(doc)
+            || !time.is_covered_by(key.valid_from_unix, key.valid_until_unix)
+            || doc
+                .revoked_devices
+                .iter()
+                .any(|r| r.device_id == key.device_id)
+        {
+            return None;
+        }
+        verify::verify_identity_document_in_interval(doc, time).ok()?;
+        verify::verify_sig_raw(
+            key.algo,
+            &key.pubkey,
+            &self.signing_bytes(idx, records),
+            signature,
+        )
+        .ok()?;
+        let keys = LeaseKeys::decode(records)?;
+        keys.authorized(doc, idx, time).then_some(keys)
+    }
+
     pub fn verify(
         &self,
         doc: &IdentityDocument,
         time: PublicationTimeInterval,
         proof: &[u8],
     ) -> bool {
-        let Some(idx) = proof
-            .get(..2)
-            .and_then(|b| b.try_into().ok())
-            .map(u16::from_be_bytes)
-        else {
-            return false;
-        };
-        if proof.len() > 2050
-            || !self.matches(doc)
-            || verify::verify_identity_document_in_interval(doc, time).is_err()
-        {
-            return false;
-        }
-        let Some(key) = doc.identity_keys.get(usize::from(idx)) else {
-            return false;
-        };
-        time.is_covered_by(key.valid_from_unix, key.valid_until_unix)
-            && !doc
-                .revoked_devices
-                .iter()
-                .any(|r| r.device_id == key.device_id)
-            && verify::verify_sig_raw(key.algo, &key.pubkey, &self.signing_bytes(idx), &proof[2..])
-                .is_ok()
+        self.verify_keys(doc, time, proof).is_some()
     }
 }

@@ -374,12 +374,31 @@ fn each_holder_gets_an_independent_signature_even_with_a_single_clock() {
         SovereignIdentity::from_parts(doc.clone(), &SensitiveBytesN::from_bytes([4; 32]), 0)
             .unwrap();
     let digest = *blake3::hash(&doc.encode()).as_bytes();
+    let keys = veil_identity::replica_lease::LeaseKeys {
+        kem: Some(
+            identity
+                .sign_mlkem_cert(vec![0x34; 1184], [0x23; 32], now - 15, now + 300, 1)
+                .unwrap(),
+        ),
+        relay: Some(
+            identity
+                .sign_relay_key(vec![0x15; 32], now - 15, now + 300, 1)
+                .unwrap(),
+        ),
+    };
     for count in [1, 3, 6] {
         for delta in [120, 3600, 86400, 31536000, 315360000] {
             for i in 1..=count {
                 let reported = if i % 2 == 1 { now + delta } else { now - delta };
                 let c = Challenge::issue([i; 32], [9; 32], digest, reported).unwrap();
-                let proof = identity.sign_replica_lease(&c).unwrap();
+                let proof = identity.sign_replica_keys(&c, &keys).unwrap();
+                let verified = c.verify_keys(&doc, now.into(), &proof).unwrap();
+                assert_eq!(verified.kem, keys.kem);
+                assert_eq!(verified.relay, keys.relay);
+                let mut altered = proof.clone();
+                altered[128] ^= 1;
+                assert!(!c.verify(&doc, now.into(), &altered));
+                assert!(!c.verify(&doc, (now + 301).into(), &proof));
                 assert!(c.verify(&doc, now.into(), &proof));
                 assert!(!c.verify(&doc, (now + 7200).into(), &proof));
                 assert!(Challenge::parse(c.bytes(), &[i + 1; 32], &[9; 32], &digest).is_none());

@@ -100,9 +100,7 @@ pub(crate) async fn select_start_epoch(
         return Some(SelectedEpoch::from_unix(0, 0));
     }
     if let Some(source) = source {
-        return crate::mlkem_resolver::current_certificate_time(Some(source), logger)
-            .await
-            .map(|time| SelectedEpoch::from_unix(time.earliest_unix, rotation_secs));
+        return confirmed_epoch(veil_dir, rotation_secs, source, logger).await;
     }
 
     let result = async {
@@ -131,6 +129,39 @@ pub(crate) async fn select_start_epoch(
         Err(error) => {
             logger.warn(
                 "node.mlkem_dk.epoch_checkpoint_unavailable",
+                error.to_string(),
+            );
+            None
+        }
+    }
+}
+
+pub(crate) async fn confirmed_epoch(
+    veil_dir: &Path,
+    period: u64,
+    source: &PublicationTimeSource,
+    logger: &veil_observability::NodeLogger,
+) -> Option<SelectedEpoch> {
+    let witnessed = crate::mlkem_resolver::current_certificate_time(Some(source), logger)
+        .await
+        .map(|t| t.earliest_unix);
+    let result = async {
+        let store = EpochStore::open(veil_dir)?;
+        for _ in 0..20 {
+            let selected = store.confirmed(period, witnessed)?;
+            if selected.is_some() || witnessed.is_none() {
+                return Ok(selected);
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        store.confirmed(period, None)
+    }
+    .await;
+    match result {
+        Ok(epoch) => epoch,
+        Err(error) => {
+            logger.warn(
+                "node.mlkem_dk.confirmed_checkpoint_unavailable",
                 error.to_string(),
             );
             None

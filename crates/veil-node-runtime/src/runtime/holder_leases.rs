@@ -4,9 +4,83 @@ use super::{NodeRuntime, identity_state::SovereignIdentityCell, lock_tasks, supe
 use std::sync::{Arc, RwLock};
 use std::time::Duration;
 use veil_dispatcher::FrameDispatcher;
-use veil_identity::replica_lease::{ACK, Challenge, GRANT, PROBE};
+use veil_identity::replica_lease::{ACK, Challenge, GRANT, LeaseKeys, PROBE};
+use veil_identity::sovereign::SovereignIdentity;
 use veil_proto::identity_document::IdentityDocument;
+use veil_proto::{mlkem_cert::MlKemKeyCert, relay_key::RelayKeyRecord};
 use veil_session::SessionTxRegistry;
+
+/// Only use the active keypair. A missing time sample must never sign a
+/// provisional mailbox key. The portable validity interval is bounded by
+/// the issuer, never by a timestamp supplied by a storage peer.
+fn lease_keys(
+    dispatcher: &FrameDispatcher,
+    identity: &SovereignIdentity,
+    relay_pk: Option<[u8; 32]>,
+) -> LeaseKeys {
+    use veil_identity::mlkem_fanout::{
+        verify_mlkem_cert_in_interval, verify_relay_key_in_interval,
+    };
+    let doc = &identity.document;
+    let idx = identity.sig_key_idx;
+    let device = &doc.identity_keys[usize::from(idx)];
+    let start = doc.issued_at_unix.max(device.valid_from_unix);
+    let end = doc.valid_until_unix.min(device.valid_until_unix);
+    let evidence = dispatcher
+        .crypto
+        .publication_time
+        .as_ref()
+        .and_then(|source| source.cached_interval());
+    let from = evidence.map_or(start, |time| time.earliest_unix);
+    let instance = identity.active_instance_id();
+    let kem = dispatcher
+        .crypto
+        .mlkem_keys
+        .publishable_public_keys()
+        .and_then(|(ek, ratchet)| {
+            let slot = MlKemKeyCert::dht_key(&doc.node_id, &instance);
+            dispatcher
+                .dht
+                .peek_value(&slot)
+                .and_then(|bytes| MlKemKeyCert::decode(&bytes).ok())
+                .filter(|cert| {
+                    cert.signing_identity_key_idx == idx
+                        && cert.instance_id == instance
+                        && cert.mlkem_pubkey == ek
+                        && cert.ratchet_x25519_pubkey == ratchet
+                        && verify_mlkem_cert_in_interval(
+                            cert,
+                            doc,
+                            evidence.unwrap_or_else(|| cert.valid_from_unix.into()),
+                        )
+                        .is_ok()
+                })
+                .or_else(|| {
+                    identity
+                        .sign_mlkem_cert(ek.to_vec(), ratchet, from, end, 1)
+                        .ok()
+                })
+        });
+    let relay = relay_pk.and_then(|pk| {
+        let slot = RelayKeyRecord::dht_key(&doc.node_id);
+        dispatcher
+            .dht
+            .peek_value(&slot)
+            .and_then(|bytes| RelayKeyRecord::decode(&bytes).ok())
+            .filter(|record| {
+                record.signing_identity_key_idx == idx
+                    && record.relay_kem_pk == pk
+                    && verify_relay_key_in_interval(
+                        record,
+                        doc,
+                        evidence.unwrap_or_else(|| record.valid_from_unix.into()),
+                    )
+                    .is_ok()
+            })
+            .or_else(|| identity.sign_relay_key(pk.to_vec(), from, end, 1).ok())
+    });
+    LeaseKeys { kem, relay }
+}
 
 impl NodeRuntime {
     pub(super) fn spawn_holder_leases(&self) -> Arc<tokio::sync::Notify> {
@@ -20,6 +94,7 @@ impl NodeRuntime {
         let registry = self.session_tx_registry.clone();
         let dispatcher = self.dispatcher.clone();
         let logger = self.logger.clone();
+        let relay_pk = self.anonymity_x25519_pk();
         let handle = supervised_spawn(self.logger.clone(), "holder_leases", async move {
             loop {
                 tokio::select! {
@@ -46,9 +121,10 @@ impl NodeRuntime {
                 if peers.is_empty() {
                     continue;
                 }
+                let keys = lease_keys(&dispatcher, &identity, relay_pk);
                 let total = peers.len();
                 let work = futures::future::join_all(peers.into_iter().map(|peer| {
-                    Self::renew_holder(&dispatcher, &registry, &cell, peer, key, digest)
+                    Self::renew_holder(&dispatcher, &registry, &cell, peer, key, digest, &keys)
                 }));
                 let results = tokio::select! {
                     _=stop.changed()=>break,
@@ -77,6 +153,7 @@ impl NodeRuntime {
         peer: [u8; 32],
         key: [u8; 32],
         digest: [u8; 32],
+        keys: &LeaseKeys,
     ) -> Option<()> {
         let registration = veil_util::rlock!(registry).live_registration(&peer)?;
         let deadline = tokio::time::Instant::now() + Duration::from_secs(4);
@@ -100,7 +177,14 @@ impl NodeRuntime {
         if IdentityDocument::dht_key(identity.node_id()) != key {
             return None;
         }
-        let proof = identity.sign_replica_lease(&clock)?;
+        // A probe might have spanned a mailbox rotation.
+        if let Some(cert) = &keys.kem {
+            let (ek, ratchet) = dispatcher.crypto.mlkem_keys.publishable_public_keys()?;
+            if cert.mlkem_pubkey != ek || cert.ratchet_x25519_pubkey != ratchet {
+                return None;
+            }
+        }
+        let proof = identity.sign_replica_keys(&clock, keys)?;
         let document = match missing {
             0 => Vec::new(),
             1 => identity.document.encode(),
@@ -195,7 +279,9 @@ mod tests {
                     >= 3500
             );
         }
-        let renew = |peer| NodeRuntime::renew_holder(&client, &tx, &cell, peer, key, digest);
+        let keys = lease_keys(&client, &sov, Some([0x45; 32]));
+        assert!(keys.kem.is_some() && keys.relay.is_some());
+        let renew = |peer| NodeRuntime::renew_holder(&client, &tx, &cell, peer, key, digest, &keys);
         let pump = async {
             for _ in 0..2 {
                 let (_, frame) = rx.recv().await.unwrap();
@@ -217,5 +303,18 @@ mod tests {
             _ = tokio::time::sleep(Duration::from_secs(3)) => panic!("no signed acknowledgement"),
         }
         assert!(server.dht.get_local_with_meta(&key).unwrap().1.elapsed() < Duration::from_secs(5));
+        assert_eq!(
+            server.dht.peek_value(&MlKemKeyCert::dht_key(
+                sov.node_id(),
+                &sov.active_instance_id()
+            )),
+            Some(keys.kem.as_ref().unwrap().encode())
+        );
+        assert_eq!(
+            server
+                .dht
+                .peek_value(&RelayKeyRecord::dht_key(sov.node_id())),
+            Some(keys.relay.as_ref().unwrap().encode())
+        );
     }
 }

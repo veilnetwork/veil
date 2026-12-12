@@ -1265,6 +1265,40 @@ impl KademliaService {
             .put_with_origin_at(*key, entry.value, entry.origin, start)
     }
 
+    /// Place an independently verified child of a live document. A lease
+    /// cannot overwrite another key version or race a parent revocation.
+    pub fn lease_child(
+        &self,
+        parent: (&[u8; 32], &[u8]),
+        key: [u8; 32],
+        bytes: Vec<u8>,
+        origin: [u8; 32],
+        age_ms: u32,
+    ) -> bool {
+        let now = Instant::now();
+        let age = Duration::from_millis(age_ms.into());
+        let Some(start) = now.checked_sub(age) else {
+            return false;
+        };
+        let mut inner = lock!(self.inner);
+        if age >= DEFAULT_TTL
+            || parent.0 == &key
+            || !inner
+                .store
+                .peek_with_meta(parent.0, now)
+                .is_some_and(|p| p.value == parent.1 && p.age < DEFAULT_TTL)
+        {
+            return false;
+        }
+        let charge = match inner.store.peek_with_meta(&key, now) {
+            Some(current) if current.value != bytes => return false,
+            Some(current) if current.age <= age => return true,
+            Some(current) => current.origin,
+            None => origin,
+        };
+        inner.store.put_with_origin_at(key, bytes, charge, start)
+    }
+
     /// The sender's age can shorten retention only on a new copy. A
     /// forwarding peer cannot modify an existing identical copy's age.
     pub fn store_with_age_if(
@@ -2875,6 +2909,32 @@ mod tests {
         fn peer_ids(&self) -> Vec<[u8; 32]> {
             self.peers.clone()
         }
+    }
+
+    #[test]
+    fn child_lease_rechecks_parent_version_and_keeps_origin_and_newer_keys() {
+        let dht = make_test_kademlia_service([10; 32]);
+        let parent = [1; 32];
+        let child = [2; 32];
+        let owner = [3; 32];
+        let lease =
+            |bytes: Vec<u8>, age| dht.lease_child((&parent, &[4]), child, bytes, [5; 32], age);
+        assert!(!lease(vec![6], 0));
+        dht.store_local(parent, vec![4]);
+        assert!(!lease(vec![6], 3600000));
+        assert!(dht.store_with_age_if(child, vec![6], owner, Some(300000), |_| true));
+        assert!(lease(vec![6], 250));
+        let current = lock!(dht.inner)
+            .store
+            .peek_with_meta(&child, Instant::now())
+            .unwrap();
+        assert_eq!(current.origin, owner);
+        assert!(current.age >= Duration::from_millis(250) && current.age < Duration::from_secs(30));
+        assert!(!lease(vec![7], 1));
+        assert_eq!(dht.peek_value(&child), Some(vec![6]));
+        dht.store_local(parent, vec![9]);
+        assert!(!lease(vec![6], 0));
+        assert_eq!(dht.peek_value(&parent), Some(vec![9]));
     }
 
     #[tokio::test]

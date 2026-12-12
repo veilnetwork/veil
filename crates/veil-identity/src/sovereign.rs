@@ -498,13 +498,24 @@ impl SovereignIdentity {
         &self,
         challenge: &crate::replica_lease::Challenge,
     ) -> Option<Vec<u8>> {
+        self.sign_replica_keys(challenge, &crate::replica_lease::LeaseKeys::default())
+    }
+
+    pub fn sign_replica_keys(
+        &self,
+        challenge: &crate::replica_lease::Challenge,
+        keys: &crate::replica_lease::LeaseKeys,
+    ) -> Option<Vec<u8>> {
         if !challenge.matches(&self.document) {
             return None;
         }
         let mut proof = self.sig_key_idx.to_be_bytes().to_vec();
+        let records = keys.encode()?;
+        proof.extend_from_slice(&u16::try_from(records.len()).ok()?.to_be_bytes());
+        proof.extend_from_slice(&records);
         proof.extend(
             self.identity_sk
-                .sign(&challenge.signing_bytes(self.sig_key_idx)),
+                .sign(&challenge.signing_bytes(self.sig_key_idx, &records)),
         );
         Some(proof)
     }

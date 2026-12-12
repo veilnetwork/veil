@@ -26,7 +26,7 @@ offset, system clock adjustment or certificate authority is involved.
 The target can misreport its clock or jump during the operation, causing
 failure at that target. A signature authenticates the statement only.
 
-## Identity document storage
+## Identity document and delegated key storage
 
 Each connected replica holder handles its own grant. One live holder
 is sufficient. The publisher runs exchanges concurrently with a four
@@ -38,21 +38,41 @@ nodes. The holder does not require the publisher to adopt its clock.
    flag, both transport IDs, digest, random nonce and its own one-hour
    interval. Only one challenge fingerprint per connection is retained.
 2. The publisher authenticates the exact holder, checks the document again
-   and signs the challenge with the active device key under a separate
-   domain. If missing, include the document when it fits the query limit.
-   Larger documents require ordinary STORE first.
+   and signs the challenge, signer index and hash of the length-prefixed
+   ML-KEM and relay records under the v2 storage domain. Either record
+   may be absent. A pending mailbox epoch cannot be published. If missing,
+   include the document when it fits the query limit. Larger documents
+   require ordinary STORE first.
 3. The holder consumes the challenge within five seconds including suspend.
    It verifies the signature, document and device authority independently.
    First placement observes normal admission, identity and origin quotas,
    canonical key and revocation rules. If configured witnesses are offline,
    a holder may use its own date for storage in an empty slot only. This
    cannot displace another version or trigger an authorization update.
-   Renewal compares the exact bytes
-   and preserves the original byte charge. The signed acknowledgement
+   Each child signature must belong to the same device as the grant.
+   The instance ID must match that device. A child write compares the
+   current parent under lock and cannot replace another key version.
+   Renewal preserves the original byte charge. The signed acknowledgement
    names the fingerprint. Reconnect invalidates outstanding challenges.
 4. Retention uses elapsed age, charging the challenge round trip. Forwarded
    copies carry their age. Re-reading or forwarding an identical document
    cannot restart the lease. Legacy replicas can lose the age on forwarding.
+
+## Restart without a fresh witness sample
+
+The mailbox seed is derived locally. A device can remember its last
+confirmed rotation number in an authenticated checkpoint. This is separate
+from the local-calendar checkpoint, with distinct filenames, storage keys
+and MAC domains. Embedded nodes wait for a durable host acknowledgment
+before using a new rotation. A missing sample can restore the confirmed
+key, never an unacknowledged proposal or a provisional epoch. An older
+sample cannot roll back a confirmed epoch for the same rotation period.
+
+When the publisher lacks a fresh date, the independent lease can carry
+keys restricted to the signed parent window. Only the issuer determines
+that window. Verification still checks the effective intersection of
+document, device and child validity. No holder-supplied calendar value
+is written into a portable key or a local clock checkpoint.
 
 ## Authority boundary
 

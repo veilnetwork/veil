@@ -24,7 +24,7 @@
 use std::sync::Arc;
 
 use super::{NodeRuntime, lock_tasks, supervised_spawn};
-use crate::identity_local::mlkem_dk::SelectedEpoch;
+use crate::identity_local::mlkem_dk::confirmed_epoch;
 use crate::identity_local::mlkem_epoch_clock::{EpochClock, EpochStore};
 
 impl NodeRuntime {
@@ -102,12 +102,10 @@ impl NodeRuntime {
                     _ = interval.tick() => {
                         mlkem_keys.prune();
                         let selected = if let Some(source) = publication_time.as_deref() {
-                            let Some(time) = crate::mlkem_resolver::current_certificate_time(
-                                Some(source), &logger,
-                            ).await else {
+                            let Some(epoch) = confirmed_epoch(&veil_dir, rotation_secs, source, &logger).await else {
                                 continue;
                             };
-                            SelectedEpoch::from_unix(time.earliest_unix, rotation_secs)
+                            epoch
                         } else {
                             let selected = (|| {
                                 if local_store.is_none() {

@@ -2772,6 +2772,28 @@ async fn witnessed_mailbox_rotation_restores_the_previous_seed_after_restart() {
         node.stop().await.unwrap();
         witnesses.shutdown().await;
 
+        // A restart without agreement must retain the actual decryption
+        // seed but may not turn a saved epoch into proof of calendar time.
+        let (offline, mut unavailable) =
+            publication_time_fixture([local_now - 3600, local_now, local_now + 3600]).await;
+        config.publication_time = Some(offline);
+        veil_cfg::save_config(&path, &config).unwrap();
+        let mut offline_node = NodeRuntime::start(&path, true).await.unwrap();
+        assert_eq!(offline_node.identity.mlkem_keys.epoch(), epoch - 1);
+        assert!(offline_node.identity.mlkem_keys.has_current_epoch());
+        assert_eq!(offline_node.identity.mlkem_keys.current_ek(), old_key);
+        assert!(
+            offline_node
+                .identity
+                .publication_time
+                .as_ref()
+                .unwrap()
+                .cached_interval()
+                .is_none()
+        );
+        offline_node.stop().await.unwrap();
+        unavailable.shutdown().await;
+
         let after = boundary + 120;
         let (source, mut witnesses) = publication_time_fixture([after, after, local_now]).await;
         config.publication_time = Some(source);
