@@ -2959,6 +2959,17 @@ impl FrameDispatcher {
                         return DispatchResult::NoResponse;
                     };
 
+                    // A probe never opens a listener. The ordinary admission
+                    // budgets and the controller-presence check still apply.
+                    if q.payload == veil_proto::rendezvous::CLOCK_PROBE {
+                        if let Some(resp) = build_signed(veil_proto::rendezvous::clock_reply(
+                            veil_util::unix_secs_now_u64(),
+                        )) {
+                            send_response(resp);
+                        }
+                        return DispatchResult::NoResponse;
+                    }
+
                     // Spawn a task so the async controller call doesn't
                     // block the dispatch hot path.  send_response moves
                     // through the closure capture above.
@@ -3259,7 +3270,18 @@ impl FrameDispatcher {
 
         // Correlate with the pending query, parse the payload according to the
         // original query_type, then signal the initiator.
-        let pending = lock!(self.pending_recursive).remove(&resp.query_id);
+        let pending = {
+            let mut table = lock!(self.pending_recursive);
+            // A nearby DHT replica cannot speak for the endpoint owner.
+            // Leave the challenge pending for the real target.
+            if let Some(p) = table.get(&resp.query_id)
+                && p.query_type == recursive_query_type::RENDEZVOUS_REQUEST
+                && p.target_key != claimed_responder_id
+            {
+                return DispatchResult::NoResponse;
+            }
+            table.remove(&resp.query_id)
+        };
         if let Some(p) = pending {
             // follow-up: a valid signature only proves the responder
             // owns their long-term key — it does not prove they are close to
@@ -5103,6 +5125,77 @@ mod slice8_rendezvous_integration_tests {
             *weak_slot = Some(Arc::downgrade(&controller));
         }
         (dispatcher, controller, tx_registry)
+    }
+
+    #[tokio::test]
+    async fn rendezvous_target_clock_only_accepts_current_owner_and_challenge() {
+        use ed25519_dalek::Signer;
+        use veil_proto::rendezvous::{CLOCK_PROBE, decode_clock_reply};
+        let key = SigningKey::from_bytes(&[42; 32]);
+        let target_key = *blake3::hash(&key.verifying_key().to_bytes()).as_bytes();
+        let calls = Arc::new(Mutex::new(Vec::new()));
+        let (server, _controller, registry) =
+            dispatcher_with_rendezvous(key, target_key, calls.clone());
+        let hop = [77; 32];
+        let mut frames = registry.write().unwrap().register(hop);
+        let client = make_test_dispatcher(NodeRole::Core);
+        client
+            .adaptive_params
+            .write()
+            .unwrap()
+            .min_responder_prefix_bits = 0;
+        let query_id = [63; 16];
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        let query_type = recursive_query_type::RENDEZVOUS_REQUEST;
+        client.pending_recursive.lock().unwrap().insert(
+            query_id,
+            crate::PendingRecursive {
+                target_key,
+                query_type,
+                tx,
+            },
+        );
+        let q = RecursiveQueryPayload {
+            query_id,
+            target_key,
+            query_type,
+            reply_to: client.local_node_id,
+            ttl: 20,
+            reply_port: 0,
+            payload: CLOCK_PROBE.to_vec(),
+        };
+        let before = veil_util::unix_secs_now_u64();
+        let _ = server.handle_recursive_query(&q.encode(), NodeId::from(hop));
+        let frame = tokio::time::timeout(Duration::from_secs(2), frames.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        let bytes: &[u8] = frame.1.as_ref();
+        let body = &bytes[HEADER_SIZE..];
+        let mut bad = RecursiveResponsePayload::decode(body).unwrap();
+        let impostor = SigningKey::from_bytes(&[55; 32]);
+        bad.responder_pubkey = impostor.verifying_key().to_bytes();
+        bad.signature = impostor.sign(&bad.signable_bytes()).to_bytes();
+        let _ = client.handle_recursive_response(&bad.encode(), NodeId::from(hop));
+        assert!(
+            client
+                .pending_recursive
+                .lock()
+                .unwrap()
+                .contains_key(&query_id)
+        );
+        let mut replay = RecursiveResponsePayload::decode(body).unwrap();
+        replay.query_id[0] ^= 1;
+        let _ = client.handle_recursive_response(&replay.encode(), NodeId::from(hop));
+        let _ = client.handle_recursive_response(body, NodeId::from(hop));
+        let received = tokio::time::timeout(Duration::from_secs(1), rx)
+            .await
+            .unwrap()
+            .unwrap();
+        let stamp = decode_clock_reply(&received).unwrap();
+        assert!((before..=veil_util::unix_secs_now_u64()).contains(&stamp));
+        assert!(calls.lock().unwrap().is_empty());
+        assert_eq!(decode_clock_reply(&received[1..]), None);
     }
 
     /// Full end-to-end: signed request → dispatcher → controller → bind

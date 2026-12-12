@@ -41,6 +41,21 @@ pub const RESPONSE_SIG_DOMAIN: &[u8] = b"veil-rendezvous-response:v1\0";
 /// that shares the BLAKE3 primitive.
 pub const POW_DOMAIN: &[u8] = b"veil-rendezvous-pow:v1\0";
 
+/// Optional short RENDEZVOUS_REQUEST body. Legacy relays forward it unchanged.
+/// The signed RecursiveResponse binds a random query ID to this domain and
+/// the target's big-endian u64 seconds. Never use as certificate evidence.
+pub const CLOCK_PROBE: &[u8] = b"veil-rendezvous-clock:v1";
+
+pub fn clock_reply(seconds: u64) -> Vec<u8> {
+    [CLOCK_PROBE, &seconds.to_be_bytes()].concat()
+}
+
+pub fn decode_clock_reply(bytes: &[u8]) -> Option<u64> {
+    Some(u64::from_be_bytes(
+        bytes.strip_prefix(CLOCK_PROBE)?.try_into().ok()?,
+    ))
+}
+
 /// Replay-tolerance window (seconds).  Requests with `|now - timestamp|`
 /// outside this window are silently dropped — anti-replay protection
 /// for long-captured PoW solutions.  Symmetric around `now` to be
@@ -669,6 +684,34 @@ mod tests {
             &requester_sk,
         );
         (signed, requester_sk, target_node_id)
+    }
+
+    #[test]
+    fn rendezvous_target_clock_skew_matrix_preserves_replay_window() {
+        let local = 1_800_000_000;
+        for delta in [120, 3600, 86400, 31536000, 315360000] {
+            for target in [local - delta, local + delta] {
+                let timestamp = decode_clock_reply(&clock_reply(target)).unwrap();
+                let (request, _, _) =
+                    build_request_with_low_difficulty(42, 55, MIN_POW_DIFFICULTY, timestamp);
+                verify_request_ephemeral_endpoint(&request, MIN_POW_DIFFICULTY, target + 2)
+                    .unwrap();
+                assert!(
+                    verify_request_ephemeral_endpoint(
+                        &request,
+                        MIN_POW_DIFFICULTY,
+                        target + REPLAY_WINDOW_SECS + 1
+                    )
+                    .is_err()
+                );
+                if delta > REPLAY_WINDOW_SECS {
+                    assert!(
+                        verify_request_ephemeral_endpoint(&request, MIN_POW_DIFFICULTY, local)
+                            .is_err()
+                    );
+                }
+            }
+        }
     }
 
     // ── pow_leading_zero_bits ──────────────────────────────────────

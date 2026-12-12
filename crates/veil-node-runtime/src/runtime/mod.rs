@@ -482,6 +482,42 @@ pub struct AttachedDebugSession {
 /// per-gateway status row returned by `mesh_gateway_status`.
 ///
 /// Captures everything an operator needs to answer "why am I (not)
+// Charge both network trips and mining against the target's lease.
+fn rendezvous_upper_time(
+    unix: u64,
+    start: std::time::Duration,
+    end: std::time::Duration,
+) -> Option<u64> {
+    let age = end.checked_sub(start)?;
+    if age.as_secs() >= veil_proto::rendezvous::REPLAY_WINDOW_SECS {
+        return None;
+    }
+    unix.checked_add(age.as_secs() + u64::from(age.subsec_nanos() != 0))
+}
+
+#[test]
+fn rendezvous_target_clock_bounds() {
+    use std::time::Duration as D;
+    let start = D::from_secs(100);
+    for delta in [120, 3600, 86400, 31536000, 315360000] {
+        for target in [1800000000 - delta, 1800000000 + delta] {
+            assert_eq!(
+                rendezvous_upper_time(target, start, start + D::from_millis(1001)),
+                Some(target + 2)
+            );
+        }
+    }
+    assert_eq!(
+        rendezvous_upper_time(u64::MAX, start, start + D::from_secs(1)),
+        None
+    );
+    assert_eq!(rendezvous_upper_time(42, start, D::ZERO), None);
+    assert_eq!(
+        rendezvous_upper_time(42, start, start + D::from_secs(300)),
+        None
+    );
+}
+
 /// PoW-Gated Rendezvous endpoint returned by
 /// [`NodeRuntime::request_rendezvous_endpoint`].  Caller dials
 /// `transport_uri` with the embedded `psk` as the obfs4 pre-shared key;
@@ -493,7 +529,7 @@ pub struct RendezvousEndpoint {
     pub transport_uri: String,
     /// Per-request 32-byte PSK for the obfs4 handshake.
     pub psk: [u8; 32],
-    /// Unix-timestamp expiry of the on-demand listener slot.
+    /// Expiry on the target's clock. Do not compare with local wall time.
     pub valid_until_unix: u64,
 }
 
@@ -1570,6 +1606,47 @@ impl NodeRuntime {
         pow_difficulty: u32,
         timeout: std::time::Duration,
     ) -> std::result::Result<RendezvousEndpoint, RendezvousClientError> {
+        self.rendezvous_inner(
+            target_node_id,
+            target_pubkey,
+            requester_signing_key,
+            pow_difficulty,
+            timeout,
+            false,
+        )
+        .await
+    }
+
+    /// Opt in for targets supporting the clock probe. Only this operation
+    /// uses the target's clock. No fallback to a local calendar on failure.
+    pub async fn request_rendezvous_endpoint_on_target_clock(
+        &self,
+        target_node_id: [u8; 32],
+        target_pubkey: [u8; 32],
+        requester_signing_key: &ed25519_dalek::SigningKey,
+        pow_difficulty: u32,
+        timeout: std::time::Duration,
+    ) -> std::result::Result<RendezvousEndpoint, RendezvousClientError> {
+        self.rendezvous_inner(
+            target_node_id,
+            target_pubkey,
+            requester_signing_key,
+            pow_difficulty,
+            timeout,
+            true,
+        )
+        .await
+    }
+
+    async fn rendezvous_inner(
+        &self,
+        target_node_id: [u8; 32],
+        target_pubkey: [u8; 32],
+        requester_signing_key: &ed25519_dalek::SigningKey,
+        pow_difficulty: u32,
+        timeout: std::time::Duration,
+        target_clock: bool,
+    ) -> std::result::Result<RendezvousEndpoint, RendezvousClientError> {
         use ed25519_dalek::VerifyingKey;
         use veil_proto::rendezvous::{
             EphemeralEndpointResponsePayload, MAX_POW_DIFFICULTY, MIN_POW_DIFFICULTY,
@@ -1590,6 +1667,12 @@ impl NodeRuntime {
         // Sanity: target_node_id MUST equal BLAKE3(target_pubkey).
         let expected_nid = *blake3::hash(&target_pubkey).as_bytes();
         if expected_nid != target_node_id {
+            return Err(RendezvousClientError::TargetIdentityMismatch);
+        }
+
+        let target = VerifyingKey::from_bytes(&target_pubkey)
+            .map_err(|e| RendezvousClientError::Verify(format!("bad target_pubkey: {e}")))?;
+        if target.is_weak() {
             return Err(RendezvousClientError::TargetIdentityMismatch);
         }
 
@@ -1618,10 +1701,33 @@ impl NodeRuntime {
         // is already range-checked above (MIN..=MAX), which caps expected work.
         let deadline = tokio::time::Instant::now() + timeout;
         let requester_pk = requester_signing_key.verifying_key().to_bytes();
-        let timestamp_unix = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map(|d| d.as_secs())
-            .unwrap_or(0);
+        let sample = || {
+            veil_util::suspend_clock::sample()
+                .map(|s| s.including_suspend)
+                .ok_or_else(|| RendezvousClientError::Verify("elapsed clock unavailable".into()))
+        };
+        let start = if target_clock { Some(sample()?) } else { None };
+        let timestamp_unix = if let Some(started) = start {
+            let bytes = self
+                .rendezvous_exchange(
+                    target_node_id,
+                    &peers,
+                    veil_proto::rendezvous::CLOCK_PROBE.to_vec(),
+                    deadline.min(tokio::time::Instant::now() + std::time::Duration::from_secs(5)),
+                )
+                .await?;
+            let remote = veil_proto::rendezvous::decode_clock_reply(&bytes)
+                .ok_or_else(|| RendezvousClientError::Decode("bad target clock reply".into()))?;
+            if sample()?
+                .checked_sub(started)
+                .is_none_or(|d| d > std::time::Duration::from_secs(5))
+            {
+                return Err(RendezvousClientError::Timeout);
+            }
+            remote
+        } else {
+            veil_util::unix_secs_now_u64()
+        };
         let draft = RequestEphemeralEndpointPayload {
             target_node_id,
             requester_pubkey: requester_pk,
@@ -1659,6 +1765,10 @@ impl NodeRuntime {
                 }
             }
         };
+        if let Some(started) = start {
+            rendezvous_upper_time(timestamp_unix, started, sample()?)
+                .ok_or(RendezvousClientError::Timeout)?;
+        }
         let signed = sign_request_ephemeral_endpoint(
             target_node_id,
             requester_pk,
@@ -1669,6 +1779,33 @@ impl NodeRuntime {
         );
         let inner_bytes = signed.encode().to_vec();
 
+        let payload = self
+            .rendezvous_exchange(target_node_id, &peers, inner_bytes, deadline)
+            .await?;
+        let inner = EphemeralEndpointResponsePayload::decode(&payload)
+            .map_err(|e| RendezvousClientError::Decode(format!("inner: {e}")))?;
+        let now_unix = if let Some(started) = start {
+            rendezvous_upper_time(timestamp_unix, started, sample()?)
+                .ok_or(RendezvousClientError::Timeout)?
+        } else {
+            veil_util::unix_secs_now_u64()
+        };
+        verify_ephemeral_endpoint_response(&inner, &target_pubkey, &requester_pk, now_unix)
+            .map_err(|e| RendezvousClientError::Verify(format!("inner: {e}")))?;
+        Ok(RendezvousEndpoint {
+            transport_uri: inner.transport_uri,
+            psk: inner.psk,
+            valid_until_unix: inner.valid_until_unix,
+        })
+    }
+
+    async fn rendezvous_exchange(
+        &self,
+        target_node_id: [u8; 32],
+        peers: &[[u8; 32]],
+        inner_bytes: Vec<u8>,
+        deadline: tokio::time::Instant,
+    ) -> std::result::Result<Vec<u8>, RendezvousClientError> {
         // Stage 2: wrap in RecursiveQuery + register pending.
         let local_node_id = *self.identity.local_identity.node_id.as_bytes();
         let query_id: [u8; 16] = {
@@ -1732,26 +1869,6 @@ impl NodeRuntime {
             }
         }
 
-        // Stage 4: await response + dispatcher's outer-envelope sig was
-        // ALREADY verified in `handle_recursive_response` (line 2369-2383
-        // — `claimed_responder_id == BLAKE3(responder_pubkey)` +
-        // ed25519 sig over `query_id || payload`).  So `payload` here
-        // is trusted-from-the-claimed-responder, but we still must:
-        // (a) confirm the responder_pubkey we expected matched, and
-        // (b) verify the INNER `EphemeralEndpointResponsePayload`.
-        //
-        // Subtle: `handle_recursive_response` doesn't pass the
-        // responder_pubkey back through the oneshot — only `resp.payload`.
-        // So we cannot enforce (a) here.  Inner sig + identity-binding
-        // checks below close the gap: inner is sig'd by target_sk and
-        // the identity binding ensures BLAKE3(inner_responder) ==
-        // target_node_id.  A wrong-target response would fail the
-        // inner verify.  Defense-in-depth — the outer envelope's sig
-        // helps mediators reject forgeries at relay time, but the
-        // initiator's source-of-truth is the inner identity binding.
-        // Share the operation `deadline` with the mining stage: the network
-        // wait gets whatever time remains after mining, so total wall-clock is
-        // bounded by `timeout` rather than (mining + timeout).
         let payload = match tokio::time::timeout_at(deadline, rx).await {
             Ok(Ok(p)) if !p.is_empty() => p,
             Ok(Ok(_)) => {
@@ -1763,25 +1880,7 @@ impl NodeRuntime {
             Err(_) => return Err(RendezvousClientError::Timeout),
         };
 
-        let inner = EphemeralEndpointResponsePayload::decode(&payload)
-            .map_err(|e| RendezvousClientError::Decode(format!("inner: {e}")))?;
-        let now_unix = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map(|d| d.as_secs())
-            .unwrap_or(0);
-        verify_ephemeral_endpoint_response(&inner, &target_pubkey, &requester_pk, now_unix)
-            .map_err(|e| RendezvousClientError::Verify(format!("inner: {e}")))?;
-        // Defense-in-depth: also enforce target_pubkey is the right
-        // shape (already covered by verify_ephemeral_endpoint_response
-        // through `from_bytes` but we double-check).
-        let _ = VerifyingKey::from_bytes(&target_pubkey)
-            .map_err(|e| RendezvousClientError::Verify(format!("bad target_pubkey: {e}")))?;
-
-        Ok(RendezvousEndpoint {
-            transport_uri: inner.transport_uri,
-            psk: inner.psk,
-            valid_until_unix: inner.valid_until_unix,
-        })
+        Ok(payload)
     }
 
     /// try NAT traversal toward `target_node_id`
