@@ -934,8 +934,8 @@ pub fn verify_session_identity_proof_frame(
     recipient_ephemeral_key: &[u8; 32],
     now_unix_secs: u64,
 ) -> Result<ValidatedIdentity, FrameProofError> {
-    verify_session_proof_frame(
-        body,
+    verify_bound_session_proof(
+        &IdentityProof::decode(body)?,
         sender_ephemeral_key,
         recipient_ephemeral_key,
         calendar_instant(now_unix_secs),
@@ -948,21 +948,39 @@ pub fn verify_session_identity_proof_frame_at_publication_time(
     recipient_ephemeral_key: &[u8; 32],
     time: &VerifiedPublicationTime,
 ) -> Result<ValidatedIdentity, FrameProofError> {
-    verify_session_proof_frame(
-        body,
+    verify_bound_session_proof(
+        &IdentityProof::decode(body)?,
         sender_ephemeral_key,
         recipient_ephemeral_key,
         time.current_interval()?,
     )
 }
 
-fn verify_session_proof_frame(
+/// Check the signatures and fresh key binding only. The signed lower
+/// bound tests internal consistency of the delegation. It supplies no
+/// evidence of current validity, so no identity or rights are returned.
+/// Callers must authenticate the transport independently.
+pub fn check_transport_session_signature(
     body: &[u8],
+    sender_ephemeral_key: &[u8; 32],
+    recipient_ephemeral_key: &[u8; 32],
+) -> Result<(), FrameProofError> {
+    let proof = IdentityProof::decode(body)?;
+    verify_bound_session_proof(
+        &proof,
+        sender_ephemeral_key,
+        recipient_ephemeral_key,
+        calendar_instant(proof.key_valid_from_unix),
+    )
+    .map(|_| ())
+}
+
+fn verify_bound_session_proof(
+    proof: &IdentityProof,
     sender_ephemeral_key: &[u8; 32],
     recipient_ephemeral_key: &[u8; 32],
     now: PublicationTimeInterval,
 ) -> Result<ValidatedIdentity, FrameProofError> {
-    let proof = IdentityProof::decode(body)?;
     if proof.proof_valid_until_unix != 0
         || proof.freshness_hour != 0
         || proof.ephemeral_x25519_pk
@@ -970,7 +988,7 @@ fn verify_session_proof_frame(
     {
         return Err(FrameProofError::InvalidSessionBinding);
     }
-    Ok(verify_identity_proof_with_freshness(&proof, now, false)?)
+    Ok(verify_identity_proof_with_freshness(proof, now, false)?)
 }
 
 // ── Tests ────────────────────────────────────────────────────────────────────

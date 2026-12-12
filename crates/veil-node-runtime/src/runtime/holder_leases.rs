@@ -32,6 +32,8 @@ fn lease_keys(
         .as_ref()
         .and_then(|source| source.cached_interval());
     let from = evidence.map_or(start, |time| time.earliest_unix);
+    // A long-lived delegation cannot extend the ordinary child lifetime.
+    let end = end.min(from.saturating_add(super::identity_publish::KEY_LIFETIME_SECS));
     let instance = identity.active_instance_id();
     let kem = dispatcher
         .crypto

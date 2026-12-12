@@ -8774,3 +8774,128 @@ async fn topology_repair_keeps_the_signed_bundle_after_the_old_republish_deadlin
         "already-served session got duplicate records"
     );
 }
+
+/// Only the direct lease can move the keys here. The original boot has no
+/// peers, then the publisher loses its witnesses before its first session.
+/// The reader joins after the publisher has gone away.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn one_holder_serves_confirmed_keys_after_witness_outage() {
+    use veil_cfg::{BootstrapPeer, NodeRole};
+    use veil_proto::{mlkem_cert::MlKemKeyCert, relay_key::RelayKeyRecord};
+    let core_dir = tempfile::tempdir().unwrap();
+    let pub_dir = tempfile::tempdir().unwrap();
+    let reader_dir = tempfile::tempdir().unwrap();
+    let core_path = core_dir.path().join("node.toml");
+    let pub_path = pub_dir.path().join("node.toml");
+    let reader_path = reader_dir.path().join("node.toml");
+    let core_cfg =
+        isolated_certificate_network_config(test_support::valid_identity(), NodeRole::Core);
+    let mut pub_cfg =
+        isolated_certificate_network_config(certificate_network_test_identity(), NodeRole::Leaf);
+    let mut reader_cfg =
+        isolated_certificate_network_config(certificate_network_test_identity(), NodeRole::Leaf);
+    pub_cfg.anonymity.receive_anonymous = true;
+    let now = veil_util::unix_secs_now_u64();
+    let (source, mut witnesses) = publication_time_fixture([now - 4, now - 4, now + 3600]).await;
+    pub_cfg.publication_time = Some(source);
+    veil_cfg::save_config(&pub_path, &pub_cfg).unwrap();
+    let mut first = NodeRuntime::start(&pub_path, true).await.unwrap();
+    let sov = first.sovereign_identity().unwrap();
+    let id = *sov.node_id();
+    let instance = sov.active_instance_id();
+    let epoch = first.identity.mlkem_keys.epoch();
+    let ek = first.identity.mlkem_keys.current_ek();
+    let relay = first.anonymity_x25519_pk().unwrap();
+    first.stop().await.unwrap();
+    drop(first);
+    witnesses.shutdown().await;
+    // Lose any previous boot calendar sample, leaving the mailbox epoch intact.
+    let sample = pub_dir.path().join("publication-time-v1");
+    if sample.exists() {
+        fs::remove_file(sample).unwrap();
+    }
+    let (unavailable, mut failed) = publication_time_fixture([now - 3600, now, now + 3600]).await;
+    pub_cfg.publication_time = Some(unavailable);
+    veil_cfg::save_config(&core_path, &core_cfg).unwrap();
+    let mut core = NodeRuntime::start(&core_path, true).await.unwrap();
+    let identity = core_cfg.identity.as_ref().unwrap();
+    let addr = core
+        .listens()
+        .into_iter()
+        .find_map(|l| l.local_addr)
+        .unwrap();
+    let seed = BootstrapPeer {
+        transport: format!("tcp://{addr}"),
+        public_key: identity.public_key.clone(),
+        nonce: identity.nonce.clone(),
+        algo: identity.algo,
+        tls_cert: None,
+        tls_ca_cert: None,
+    };
+    pub_cfg.bootstrap_peers = vec![seed.clone()];
+    reader_cfg.bootstrap_peers = vec![seed];
+    veil_cfg::save_config(&pub_path, &pub_cfg).unwrap();
+    veil_cfg::save_config(&reader_path, &reader_cfg).unwrap();
+    let mut publisher = NodeRuntime::start(&pub_path, true).await.unwrap();
+    let kem_key = MlKemKeyCert::dht_key(&id, &instance);
+    let relay_key = RelayKeyRecord::dht_key(&id);
+    let no_portable = publisher.dht_get_local(&kem_key).is_none()
+        && publisher.dht_get_local(&relay_key).is_none();
+    let placed = timeout(Duration::from_secs(16), async {
+        loop {
+            if let (Some(k), Some(r)) =
+                (core.dht_get_local(&kem_key), core.dht_get_local(&relay_key))
+            {
+                break (k, r);
+            }
+            sleep(Duration::from_millis(50)).await;
+        }
+    })
+    .await;
+    let restored = publisher.identity.mlkem_keys.has_current_epoch()
+        && publisher.identity.mlkem_keys.epoch() == epoch
+        && publisher
+            .identity
+            .publication_time
+            .as_ref()
+            .unwrap()
+            .cached_interval()
+            .is_none();
+    publisher.stop().await.unwrap();
+    failed.shutdown().await;
+    let mut reader = NodeRuntime::start(&reader_path, true).await.unwrap();
+    let resolved = timeout(Duration::from_secs(12), async {
+        while !reader
+            .sessions()
+            .iter()
+            .any(|s| s.state == SessionState::Active)
+        {
+            sleep(Duration::from_millis(50)).await;
+        }
+        reader
+            .proxy_mlkem_ek_resolver()
+            .resolve_cert_for_instance(id, instance)
+            .await
+    })
+    .await;
+    reader.stop().await.unwrap();
+    core.stop().await.unwrap();
+    assert!(
+        restored,
+        "confirmed rotation survived without restoring the calendar"
+    );
+    assert!(
+        no_portable,
+        "a portable publication would invalidate the outage fixture"
+    );
+    let (k, r) = placed.expect("single holder received both independently signed key records");
+    assert_eq!(MlKemKeyCert::decode(&k).unwrap().mlkem_pubkey, ek);
+    assert_eq!(RelayKeyRecord::decode(&r).unwrap().relay_kem_pk, relay);
+    assert_eq!(
+        resolved
+            .unwrap()
+            .expect("cold reader resolves through one holder")
+            .mlkem_ek,
+        ek
+    );
+}

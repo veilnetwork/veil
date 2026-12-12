@@ -81,3 +81,19 @@ The verifier still applies its own certificate policy, including configured
 witness requirements. A cold verifier without trustworthy elapsed history
 cannot establish absolute expiry from an arbitrary peer. Storage success
 alone does not establish that peers will accept a device or its ML-KEM key.
+
+## Reaching a single holder during an outage
+
+When the configured time sources cannot agree, a direct transport key
+whose hash matches the advertised node ID can still bootstrap a session.
+Both endpoints must negotiate the fresh two-key challenge. Signatures and
+the transcript are checked. The verifier lacking time returns no validated
+sovereign identity, so the session cannot populate its delegated identity
+cache. A transport claiming someone else's node ID still needs a currently
+valid delegation. Legacy proofs still need time. A confirmed expiry never
+activates the transport-only fallback.
+
+New child signatures are capped at 30 days and at the parent expiry. If
+the publisher lacks a date and has no reusable record, that window starts
+at the later of the parent and device issuance dates. A holder cannot
+select a future validity window for another verifier.

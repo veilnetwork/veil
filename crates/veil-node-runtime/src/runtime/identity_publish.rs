@@ -26,6 +26,8 @@ use veil_identity::publication_time::PublicationTimeError;
 use veil_identity::publication_time_transport::PublicationTimeSource;
 use veil_identity::sovereign::SovereignIdentity;
 
+pub(super) const KEY_LIFETIME_SECS: u64 = 30 * 86_400;
+
 impl crate::runtime::NodeRuntime {
     /// Re-read the identity document from disk and tell the network about it.
     ///
@@ -191,7 +193,7 @@ pub(super) async fn publish_delegated_keys(
         }
         None => veil_util::unix_secs_now_u64(),
     };
-    let until = from.saturating_add(30 * 86_400);
+    let until = from.saturating_add(KEY_LIFETIME_SECS);
     let relay_record = keys
         .relay_x25519_pk
         .map(|relay| sov.sign_relay_key(relay.to_vec(), from, until, 1));

@@ -1511,15 +1511,25 @@ where
                 "OVL1 IDENTITY_PROOF{label_suffix}: publication time: {error}"
             ))
         };
-        let time = match ctx.publication_time {
-            Some(source) => Some(source.current().await.map_err(time_error)?),
-            None => None,
+        let session_proof = caps.session_identity_proof_negotiated(&remote_capabilities);
+        // A self-certifying transport can bootstrap storage without granting
+        // any sovereign rights. Delegated IDs and legacy proofs require time.
+        let (time, transport_only) = match ctx.publication_time {
+            Some(source) => match source.current().await {
+                Ok(time) => (Some(time), false),
+                Err(veil_identity::publication_time::PublicationTimeError::NoQuorum)
+                    if session_proof && binding_direct =>
+                {
+                    (None, true)
+                }
+                Err(error) => return Err(time_error(error)),
+            },
+            None => (None, false),
         };
         let now = match &time {
             Some(time) => time.current_interval().map_err(time_error)?.earliest_unix,
             None => ctx.now_unix_secs,
         };
-        let session_proof = caps.session_identity_proof_negotiated(&remote_capabilities);
         let (challenge, valid_until, freshness_hour) = if session_proof {
             (
                 session_identity_proof_challenge(&local_pubkey_bytes, &remote_pubkey),
@@ -1579,42 +1589,59 @@ where
             );
         }
         remote_transcript.update(&body);
-        let checked = match (session_proof, time.as_deref()) {
-            (true, Some(time)) => verify_session_identity_proof_frame_at_publication_time(
+        if transport_only {
+            veil_identity::verify::check_transport_session_signature(
                 &body,
                 &remote_pubkey,
                 &local_pubkey_bytes,
-                time,
-            ),
-            (true, None) => {
-                verify_session_identity_proof_frame(&body, &remote_pubkey, &local_pubkey_bytes, now)
-            }
-            (false, Some(time)) => {
-                verify_identity_proof_frame_at_publication_time(&body, &remote_pubkey, time)
-            }
-            (false, None) => verify_identity_proof_frame(&body, &remote_pubkey, now),
-        };
-        let validated = checked.map_err(|e| {
-            HandshakeError(format!(
-                "OVL1 IDENTITY_PROOF{label_suffix}: peer proof rejected: {e}"
-            ))
-        })?;
-        // Scoped to the deferred case ON PURPOSE. When the hash binding already
-        // held, the proof is an ADDITIONAL statement — this crate lets a node's
-        // sovereign identity be independent of its transport key, and two tests
-        // encode exactly that. Demanding equality there would retire a shape
-        // the protocol supports. Where the binding did NOT hold, the proof is
-        // the only thing standing between "a device of this identity" and "a
-        // stranger wearing its node_id", so it must name that identity.
-        if !binding_direct && validated.node_id != remote_identity.node_id {
-            return Err(HandshakeError(format!(
-                "OVL1 IDENTITY_PROOF{label_suffix}: proof is for {} but IDENTITY \
+            )
+            .map_err(|e| {
+                HandshakeError(format!(
+                    "OVL1 IDENTITY_PROOF{label_suffix}: peer signature rejected: {e}"
+                ))
+            })?;
+            None
+        } else {
+            let checked = match (session_proof, time.as_deref()) {
+                (true, Some(time)) => verify_session_identity_proof_frame_at_publication_time(
+                    &body,
+                    &remote_pubkey,
+                    &local_pubkey_bytes,
+                    time,
+                ),
+                (true, None) => verify_session_identity_proof_frame(
+                    &body,
+                    &remote_pubkey,
+                    &local_pubkey_bytes,
+                    now,
+                ),
+                (false, Some(time)) => {
+                    verify_identity_proof_frame_at_publication_time(&body, &remote_pubkey, time)
+                }
+                (false, None) => verify_identity_proof_frame(&body, &remote_pubkey, now),
+            };
+            let validated = checked.map_err(|e| {
+                HandshakeError(format!(
+                    "OVL1 IDENTITY_PROOF{label_suffix}: peer proof rejected: {e}"
+                ))
+            })?;
+            // Scoped to the deferred case ON PURPOSE. When the hash binding already
+            // held, the proof is an ADDITIONAL statement — this crate lets a node's
+            // sovereign identity be independent of its transport key, and two tests
+            // encode exactly that. Demanding equality there would retire a shape
+            // the protocol supports. Where the binding did NOT hold, the proof is
+            // the only thing standing between "a device of this identity" and "a
+            // stranger wearing its node_id", so it must name that identity.
+            if !binding_direct && validated.node_id != remote_identity.node_id {
+                return Err(HandshakeError(format!(
+                    "OVL1 IDENTITY_PROOF{label_suffix}: proof is for {} but IDENTITY \
                  claimed {} — peer rejected",
-                veil_util::hex_short(&validated.node_id),
-                veil_util::hex_short(&remote_identity.node_id),
-            )));
+                    veil_util::hex_short(&validated.node_id),
+                    veil_util::hex_short(&remote_identity.node_id),
+                )));
+            }
+            Some(validated)
         }
-        Some(validated)
     } else {
         None
     };
@@ -2799,6 +2826,31 @@ mod tests {
                 assert_eq!(alice_res.session_keys.tx_key, bob_res.session_keys.rx_key);
             }
         }
+        witnesses.shutdown().await;
+
+        // A direct transport remains independently authenticatable. No
+        // sovereign identity may be cached on the side without a date.
+        let (source, mut witnesses) = time_source(now, [-3600, 0, 3600]).await;
+        let (a, b) = duplex(64 * 1024);
+        let (alice_res, bob_res) = tokio::join!(
+            run(
+                a,
+                &alice,
+                &alice_sov,
+                now + TEN_YEARS as u64,
+                true,
+                Some(&source)
+            ),
+            run(b, &bob, &bob_sov, now, false, None),
+        );
+        let transport = alice_res.unwrap();
+        let receiver = bob_res.unwrap();
+        assert!(transport.validated_sovereign_identity.is_none());
+        assert_eq!(
+            receiver.validated_sovereign_identity.unwrap().node_id,
+            alice_id
+        );
+        assert_eq!(transport.session_keys.tx_key, receiver.session_keys.rx_key);
         witnesses.shutdown().await;
 
         // A plausible local date cannot override the verified expiry or an
