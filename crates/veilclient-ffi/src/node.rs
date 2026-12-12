@@ -1174,7 +1174,46 @@ pub unsafe extern "C" fn veil_node_publication_time(
     earliest_unix: *mut u64,
     latest_unix: *mut u64,
 ) -> c_int {
-    use veil_node_runtime::admin::{AdminCommand, AdminResult, send_request};
+    unsafe {
+        read_publication_time(
+            node,
+            earliest_unix,
+            latest_unix,
+            veil_node_runtime::admin::AdminCommand::PublicationTime,
+        )
+    }
+}
+
+/// Read verified calendar bounds valid for a host-side elapsed-time window.
+/// The horizon is at most 30 seconds. Measure its deadline from before this
+/// call. Return codes match [`veil_node_publication_time`].
+///
+/// # Safety
+/// `node` is a live opaque handle. Both output pointers must be writable.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn veil_node_publication_time_window(
+    node: *const VeilNode,
+    horizon_ms: u64,
+    earliest_unix: *mut u64,
+    latest_unix: *mut u64,
+) -> c_int {
+    unsafe {
+        read_publication_time(
+            node,
+            earliest_unix,
+            latest_unix,
+            veil_node_runtime::admin::AdminCommand::PublicationTimeWindow { horizon_ms },
+        )
+    }
+}
+
+unsafe fn read_publication_time(
+    node: *const VeilNode,
+    earliest_unix: *mut u64,
+    latest_unix: *mut u64,
+    command: veil_node_runtime::admin::AdminCommand,
+) -> c_int {
+    use veil_node_runtime::admin::{AdminResult, send_request};
 
     if earliest_unix.is_null() || latest_unix.is_null() {
         return -1;
@@ -1192,14 +1231,11 @@ pub unsafe extern "C" fn veil_node_publication_time(
         return -1;
     };
     let result = runtime.block_on(async {
-        tokio::time::timeout(
-            Duration::from_secs(2),
-            send_request(socket, AdminCommand::PublicationTime),
-        )
-        .await
-        .ok()?
-        .ok()?
-        .result
+        tokio::time::timeout(Duration::from_secs(2), send_request(socket, command))
+            .await
+            .ok()?
+            .ok()?
+            .result
     });
     match result {
         Some(AdminResult::PublicationTime {

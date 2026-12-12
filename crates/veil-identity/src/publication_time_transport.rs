@@ -143,6 +143,21 @@ impl PublicationTimeSource {
         time
     }
 
+    /// A snapshot for synchronous host verification over a bounded period.
+    pub fn cached_window_or_request(
+        self: &Arc<Self>,
+        horizon: Duration,
+    ) -> Option<PublicationTimeInterval> {
+        let evidence = self.cached_evidence();
+        let window = evidence
+            .as_ref()
+            .and_then(|time| time.interval_for(horizon).ok());
+        if window.is_none() || evidence.is_some_and(|time| !time.fresh_for(horizon)) {
+            self.request_receive_refresh();
+        }
+        window
+    }
+
     fn request_receive_refresh(self: &Arc<Self>) {
         let Ok(runtime) = tokio::runtime::Handle::try_current() else {
             return;

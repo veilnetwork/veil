@@ -83,6 +83,9 @@ pub enum AdminCommand {
     Health,
     /// Project this node's verified publication time and request refresh if needed.
     PublicationTime,
+    PublicationTimeWindow {
+        horizon_ms: u64,
+    },
     Listens,
     Sessions,
     DebugPeerConnect {
@@ -2725,6 +2728,17 @@ async fn execute_admin_command(
             let source = runtime.lock().await.identity.publication_time.clone();
             let interval = source
                 .and_then(|source| source.cached_or_request())
+                .map(|time| (time.earliest_unix, time.latest_unix));
+            Ok(AdminResult::PublicationTime { interval })
+        }
+        AdminCommand::PublicationTimeWindow { horizon_ms } => {
+            let source = runtime.lock().await.identity.publication_time.clone();
+            let interval = (horizon_ms <= 30_000)
+                .then(|| source)
+                .flatten()
+                .and_then(|source| {
+                    source.cached_window_or_request(std::time::Duration::from_millis(horizon_ms))
+                })
                 .map(|time| (time.earliest_unix, time.latest_unix));
             Ok(AdminResult::PublicationTime { interval })
         }

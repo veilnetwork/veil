@@ -3319,6 +3319,25 @@ int veil_local_delegation_calendar_window(const uint8_t *doc_ptr,
 
 #if defined(VEIL_FFI_NODE_EMBEDDED)
 /**
+ * Verify the signed identity and device binding, and report the interval
+ * in which the document vouches for historical authorship by this key.
+ * The caller must intersect the result with authenticated current time.
+ *
+ * # Safety
+ * Same pointer requirements as [`veil_local_delegation_calendar_window`].
+ */
+
+int veil_identity_authorship_window(const uint8_t *doc_ptr,
+                                    size_t doc_len,
+                                    const uint8_t *node_id_32,
+                                    const uint8_t *pubkey_32,
+                                    uint64_t *out_not_before,
+                                    uint64_t *out_valid_until)
+;
+#endif
+
+#if defined(VEIL_FFI_NODE_EMBEDDED)
+/**
  * Does the current, verified document of `node_id_32` explicitly revoke
  * `device_id_32`? Returns 1 for a tombstone, 0 otherwise, and -1 for invalid
  * arguments or a document that cannot be verified for this identity.
@@ -3334,6 +3353,22 @@ int veil_identity_document_device_revoked(const uint8_t *doc_ptr,
                                           size_t doc_len,
                                           const uint8_t *node_id_32,
                                           const uint8_t *device_id_32)
+;
+#endif
+
+#if defined(VEIL_FFI_NODE_EMBEDDED)
+/**
+ * Verify a permanent tombstone in the identity's locally held document.
+ * A positive result can only deny the named device; it grants no access.
+ *
+ * # Safety
+ * Same pointer requirements as [`veil_identity_document_device_revoked`].
+ */
+
+int veil_local_identity_document_device_revoked(const uint8_t *doc_ptr,
+                                                size_t doc_len,
+                                                const uint8_t *node_id_32,
+                                                const uint8_t *device_id_32)
 ;
 #endif
 
@@ -3705,6 +3740,23 @@ int veil_node_apply_config(const VeilNode *node,
 int veil_node_publication_time(const VeilNode *node,
                                uint64_t *earliest_unix,
                                uint64_t *latest_unix)
+;
+#endif
+
+#if defined(VEIL_FFI_NODE_EMBEDDED)
+/**
+ * Read verified calendar bounds valid for a host-side elapsed-time window.
+ * The horizon is at most 30 seconds. Measure its deadline from before this
+ * call. Return codes match [`veil_node_publication_time`].
+ *
+ * # Safety
+ * `node` is a live opaque handle. Both output pointers must be writable.
+ */
+
+int veil_node_publication_time_window(const VeilNode *node,
+                                      uint64_t horizon_ms,
+                                      uint64_t *earliest_unix,
+                                      uint64_t *latest_unix)
 ;
 #endif
 

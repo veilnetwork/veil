@@ -243,6 +243,41 @@ impl VerifiedPublicationTime {
         self.interval_at(elapsed_now()?)
     }
 
+    /// Bounds that cover the entire requested period on the elapsed clock.
+    /// The upper bound and the holdover allowance come from the end of the
+    /// period, so a host can reuse the interval without extending the sample.
+    pub fn interval_for(
+        &self,
+        horizon: Duration,
+    ) -> Result<PublicationTimeInterval, PublicationTimeError> {
+        self.interval_for_at(elapsed_now()?, horizon)
+    }
+
+    fn interval_for_at(
+        &self,
+        now: Duration,
+        horizon: Duration,
+    ) -> Result<PublicationTimeInterval, PublicationTimeError> {
+        let end = now
+            .checked_add(horizon)
+            .ok_or(PublicationTimeError::ElapsedClock)?;
+        let latest_unix = self.interval_at(end)?.latest_unix;
+        let start_age = now
+            .checked_sub(self.observed)
+            .ok_or(PublicationTimeError::ElapsedClock)?;
+        let end_age = end - self.observed;
+        let earliest_unix = self
+            .interval
+            .earliest_unix
+            .checked_add(start_age.as_secs())
+            .ok_or(PublicationTimeError::CalendarRange)?
+            .saturating_sub(holdover_drift(end_age));
+        Ok(PublicationTimeInterval {
+            earliest_unix,
+            latest_unix,
+        })
+    }
+
     /// Refresh with the original cadence even though the same sample can
     /// cover a short outage. A refresh attempt cannot extend that deadline.
     pub(crate) fn fresh_for(&self, horizon: Duration) -> bool {
@@ -268,11 +303,7 @@ impl VerifiedPublicationTime {
         }
         // The fresh interval already rounds both the witness's reading and
         // the elapsed projection. Widen it additionally during holdover.
-        let drift = if age > FRESH_EVIDENCE_AGE {
-            ceil_seconds(age).div_ceil(ELAPSED_SECS_PER_DRIFT_SEC)
-        } else {
-            0
-        };
+        let drift = holdover_drift(age);
         Ok(PublicationTimeInterval {
             earliest_unix: self
                 .interval
@@ -286,6 +317,14 @@ impl VerifiedPublicationTime {
                 .checked_add(ceil_seconds(age) + drift)
                 .ok_or(PublicationTimeError::CalendarRange)?,
         })
+    }
+}
+
+fn holdover_drift(age: Duration) -> u64 {
+    if age > FRESH_EVIDENCE_AGE {
+        ceil_seconds(age).div_ceil(ELAPSED_SECS_PER_DRIFT_SEC)
+    } else {
+        0
     }
 }
 
@@ -395,6 +434,28 @@ mod tests {
         assert!(!just_after_refresh.is_covered_by(UNIX + 31, UNIX + 34));
         assert!(!just_after_refresh.is_covered_by(UNIX + 30, UNIX + 33));
         assert!(time.interval_at(START + MAX_EVIDENCE_AGE).is_ok());
+    }
+
+    #[test]
+    fn host_window_covers_holdover_and_cannot_extend_the_original_evidence() {
+        let time = VerifiedPublicationTime {
+            interval: PublicationTimeInterval {
+                earliest_unix: UNIX - 1,
+                latest_unix: UNIX + 1,
+            },
+            observed: START,
+        };
+        let start = START + FRESH_EVIDENCE_AGE - Duration::from_millis(100);
+        let horizon = Duration::from_secs(2);
+        let window = time.interval_for_at(start, horizon).unwrap();
+        for offset in [Duration::ZERO, Duration::from_millis(200), horizon] {
+            let interval = time.interval_at(start + offset).unwrap();
+            assert!(interval.is_covered_by(window.earliest_unix, window.latest_unix));
+        }
+        assert_eq!(
+            time.interval_for_at(START + MAX_EVIDENCE_AGE, horizon),
+            Err(PublicationTimeError::Expired),
+        );
     }
 
     #[test]

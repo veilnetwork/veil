@@ -282,6 +282,56 @@ pub unsafe extern "C" fn veil_local_delegation_calendar_window(
     out_not_before: *mut u64,
     out_valid_until: *mut u64,
 ) -> c_int {
+    unsafe {
+        signed_authorization_window(
+            doc_ptr,
+            doc_len,
+            node_id_32,
+            pubkey_32,
+            out_not_before,
+            out_valid_until,
+            true,
+        )
+    }
+}
+
+/// Verify the signed identity and device binding, and report the interval
+/// in which the document vouches for historical authorship by this key.
+/// The caller must intersect the result with authenticated current time.
+///
+/// # Safety
+/// Same pointer requirements as [`veil_local_delegation_calendar_window`].
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn veil_identity_authorship_window(
+    doc_ptr: *const u8,
+    doc_len: size_t,
+    node_id_32: *const u8,
+    pubkey_32: *const u8,
+    out_not_before: *mut u64,
+    out_valid_until: *mut u64,
+) -> c_int {
+    unsafe {
+        signed_authorization_window(
+            doc_ptr,
+            doc_len,
+            node_id_32,
+            pubkey_32,
+            out_not_before,
+            out_valid_until,
+            false,
+        )
+    }
+}
+
+unsafe fn signed_authorization_window(
+    doc_ptr: *const u8,
+    doc_len: size_t,
+    node_id_32: *const u8,
+    pubkey_32: *const u8,
+    out_not_before: *mut u64,
+    out_valid_until: *mut u64,
+    check_device_window: bool,
+) -> c_int {
     if doc_ptr.is_null()
         || node_id_32.is_null()
         || pubkey_32.is_null()
@@ -312,15 +362,13 @@ pub unsafe extern "C" fn veil_local_delegation_calendar_window(
     let Some(active) = doc.identity_keys.get(verified.active_key_idx as usize) else {
         return SIGN_ERR;
     };
-    let not_before = doc
-        .issued_at_unix
-        .max(own.valid_from_unix)
-        .max(active.valid_from_unix)
-        .saturating_sub(veil_identity::verify::TIME_VALIDITY_SKEW_SECS);
-    let until = doc
-        .valid_until_unix
-        .min(own.valid_until_unix)
-        .min(active.valid_until_unix);
+    let mut not_before = doc.issued_at_unix.max(active.valid_from_unix);
+    let mut until = doc.valid_until_unix.min(active.valid_until_unix);
+    if check_device_window {
+        not_before = not_before.max(own.valid_from_unix);
+        until = until.min(own.valid_until_unix);
+    }
+    let not_before = not_before.saturating_sub(veil_identity::verify::TIME_VALIDITY_SKEW_SECS);
     if until == 0 || not_before > until {
         return SIGN_ERR;
     }
@@ -347,6 +395,31 @@ pub unsafe extern "C" fn veil_identity_document_device_revoked(
     node_id_32: *const u8,
     device_id_32: *const u8,
 ) -> c_int {
+    unsafe { identity_document_device_revoked(doc_ptr, doc_len, node_id_32, device_id_32, true) }
+}
+
+/// Verify a permanent tombstone in the identity's locally held document.
+/// A positive result can only deny the named device; it grants no access.
+///
+/// # Safety
+/// Same pointer requirements as [`veil_identity_document_device_revoked`].
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn veil_local_identity_document_device_revoked(
+    doc_ptr: *const u8,
+    doc_len: size_t,
+    node_id_32: *const u8,
+    device_id_32: *const u8,
+) -> c_int {
+    unsafe { identity_document_device_revoked(doc_ptr, doc_len, node_id_32, device_id_32, false) }
+}
+
+unsafe fn identity_document_device_revoked(
+    doc_ptr: *const u8,
+    doc_len: size_t,
+    node_id_32: *const u8,
+    device_id_32: *const u8,
+    check_current_time: bool,
+) -> c_int {
     if doc_ptr.is_null() || node_id_32.is_null() || device_id_32.is_null() {
         return SIGN_ERR;
     }
@@ -356,10 +429,15 @@ pub unsafe extern "C" fn veil_identity_document_device_revoked(
     let Ok(doc) = veil_proto::identity_document::IdentityDocument::decode(bytes) else {
         return SIGN_ERR;
     };
-    let now = veil_util::unix_secs_now_u64();
-    if doc.node_id != identity
-        || veil_identity::verify::verify_identity_document(&doc, now).is_err()
-    {
+    if doc.node_id != identity {
+        return SIGN_ERR;
+    }
+    let verified = if check_current_time {
+        veil_identity::verify::verify_identity_document(&doc, veil_util::unix_secs_now_u64())
+    } else {
+        veil_identity::verify::verify_identity_document_bindings(&doc)
+    };
+    if verified.is_err() {
         return SIGN_ERR;
     }
     c_int::from(
@@ -472,6 +550,61 @@ mod tests {
         let mut subkey = [0u8; 32];
         subkey.copy_from_slice(&sov.document.identity_keys[0].pubkey);
         (sov.document.encode(), *sov.node_id(), subkey)
+    }
+
+    #[test]
+    fn historical_window_is_distinct_from_the_devices_live_window() {
+        use veil_identity::sovereign_flow::{DelegateDeviceOptions, MasterSecret, delegate_device};
+
+        let dir = tempfile::tempdir().unwrap();
+        let device_seed = [3u8; 32];
+        let seed = veil_util::sensitive_bytes::SensitiveBytesN::<32>::from_bytes(device_seed);
+        let start = 1_000_000;
+        veil_identity::sovereign_flow::save_standalone_identity_to_dir(
+            dir.path(),
+            &seed,
+            start,
+            start + 10_000,
+        )
+        .unwrap();
+        let sibling = ed25519_dalek::SigningKey::from_bytes(&[4; 32])
+            .verifying_key()
+            .to_bytes();
+        let result = delegate_device(DelegateDeviceOptions {
+            veil_dir: dir.path().to_path_buf(),
+            master: MasterSecret::SigningKey(zeroize::Zeroizing::new(device_seed)),
+            device_pubkey: sibling.to_vec(),
+            now_unix: start,
+            valid_until_unix: start + 100,
+            out_path: None,
+        })
+        .unwrap();
+        let doc = result.document;
+        let bytes = doc.encode();
+        let (mut lower, mut upper) = (0, 0);
+        for (window, expected_end) in [
+            (
+                veil_local_delegation_calendar_window
+                    as unsafe extern "C" fn(_, _, _, _, _, _) -> _,
+                start + 100,
+            ),
+            (veil_identity_authorship_window, start + 10_000),
+        ] {
+            assert_eq!(
+                unsafe {
+                    window(
+                        bytes.as_ptr(),
+                        bytes.len(),
+                        doc.node_id.as_ptr(),
+                        sibling.as_ptr(),
+                        &mut lower,
+                        &mut upper,
+                    )
+                },
+                0
+            );
+            assert_eq!(upper, expected_end);
+        }
     }
 
     fn authorizes(doc: &[u8], node_id: &[u8; 32], pubkey: &[u8; 32]) -> c_int {
