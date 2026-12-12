@@ -16,4 +16,5 @@ pub use veil_identity::{
 
 pub mod anonymity_x25519;
 pub mod mlkem_dk;
+pub(crate) mod mlkem_epoch_clock;
 pub mod publisher_dht;

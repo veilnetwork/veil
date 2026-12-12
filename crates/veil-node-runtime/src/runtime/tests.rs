@@ -2692,6 +2692,47 @@ async fn standalone_issuance_and_maintenance_use_witnessed_time() {
 }
 
 #[tokio::test(flavor = "current_thread")]
+async fn local_mailbox_epoch_survives_runtime_restart_with_a_different_calendar() {
+    use crate::identity_local::mlkem_epoch_clock::{EpochClock, EpochStore};
+    use veil_cfg::sovereign_flow::save_standalone_identity_to_dir;
+
+    let mut config = runtime_config_with_listen();
+    config.peers.clear();
+    config.global.builtin_seed_policy = veil_cfg::BuiltinSeedPolicy::Never;
+    config.global.meeting_points = veil_cfg::MeetingPoints::Only(Vec::new());
+    let period = config.global.mlkem_rotation_secs;
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("node.toml");
+    let now = veil_util::unix_secs_now_u64();
+    let local_key = super::load_signing_key(&config).unwrap();
+    let seed = veil_util::sensitive_bytes::SensitiveBytesN::from_bytes(local_key.to_bytes());
+    save_standalone_identity_to_dir(dir.path(), &seed, now - 60, now + 86_400).unwrap();
+    veil_cfg::save_config(&path, &config).unwrap();
+    // The durable key was selected while the device's calendar was far ahead.
+    let before = now + 3650 * 86_400;
+    let store = EpochStore::open(dir.path()).unwrap();
+    assert!(EpochClock::load(&store, period, before).unwrap().is_some());
+
+    let mut first = NodeRuntime::start(&path, true).await.unwrap();
+    let id = *first.identity.sovereign_identity.get().unwrap().node_id();
+    assert_eq!(first.identity.mlkem_keys.epoch(), before / period);
+    let ek = first.identity.mlkem_keys.current_ek();
+    let blob = first
+        .mailbox_crypto()
+        .seal(id, [0x53; 32], 1, b"saved before the correction")
+        .await
+        .unwrap();
+    first.stop().await.unwrap();
+    let mut second = NodeRuntime::start(&path, true).await.unwrap();
+    assert_eq!(second.identity.mlkem_keys.current_ek(), ek);
+    assert_eq!(
+        second.mailbox_crypto().open(&blob, 1).await.unwrap().data,
+        b"saved before the correction"
+    );
+    second.stop().await.unwrap();
+}
+
+#[tokio::test(flavor = "current_thread")]
 async fn witnessed_mailbox_rotation_restores_the_previous_seed_after_restart() {
     let local_now = veil_util::unix_secs_now_u64();
     let decade = 3650 * 86_400;

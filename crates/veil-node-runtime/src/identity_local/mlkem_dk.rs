@@ -25,6 +25,7 @@ use veil_e2e::{
 };
 use veil_identity::publication_time_transport::PublicationTimeSource;
 
+use super::mlkem_epoch_clock::EpochStore;
 use crate::error::NodeError;
 
 /// The rotation epoch in force at `now_unix`.
@@ -51,6 +52,13 @@ pub(crate) struct SelectedEpoch {
 }
 
 impl SelectedEpoch {
+    pub(super) fn new(epoch: u64, predecessor_budget: Duration) -> Self {
+        Self {
+            epoch,
+            predecessor_budget,
+        }
+    }
+
     pub fn from_unix(now: u64, rotation_secs: u64) -> Self {
         let epoch = rotation_epoch(now, rotation_secs);
         Self {
@@ -91,9 +99,43 @@ pub(crate) async fn select_start_epoch(
     {
         return Some(SelectedEpoch::from_unix(0, 0));
     }
-    crate::mlkem_resolver::current_certificate_time(source, logger)
-        .await
-        .map(|time| SelectedEpoch::from_unix(time.earliest_unix, rotation_secs))
+    if let Some(source) = source {
+        return crate::mlkem_resolver::current_certificate_time(Some(source), logger)
+            .await
+            .map(|time| SelectedEpoch::from_unix(time.earliest_unix, rotation_secs));
+    }
+
+    let result = async {
+        let store = EpochStore::open(veil_dir)?;
+        // The embedded host can commit the initial proposal while apply-config
+        // is running. A still-pending record leaves publication disabled;
+        // the rotation task will observe the eventual acknowledgment.
+        for _ in 0..20 {
+            if let Some(selected) = store.select_for_start(rotation_secs)? {
+                return Ok(Some(selected));
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        Ok::<_, std::io::Error>(None)
+    }
+    .await;
+    match result {
+        Ok(Some(selected)) => Some(selected),
+        Ok(None) => {
+            logger.info(
+                "node.mlkem_dk.epoch_checkpoint_pending",
+                "waiting for the host to save the mailbox epoch",
+            );
+            None
+        }
+        Err(error) => {
+            logger.warn(
+                "node.mlkem_dk.epoch_checkpoint_unavailable",
+                error.to_string(),
+            );
+            None
+        }
+    }
 }
 
 pub(crate) fn build_derived_ring(

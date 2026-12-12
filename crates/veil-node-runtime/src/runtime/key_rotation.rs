@@ -25,6 +25,7 @@ use std::sync::Arc;
 
 use super::{NodeRuntime, lock_tasks, supervised_spawn};
 use crate::identity_local::mlkem_dk::SelectedEpoch;
+use crate::identity_local::mlkem_epoch_clock::{EpochClock, EpochStore};
 
 impl NodeRuntime {
     /// Replace the node's long-term ML-KEM mailbox key once per configured
@@ -87,9 +88,6 @@ impl NodeRuntime {
         let mut shutdown_rx = shutdown_tx.subscribe();
         let mlkem_keys = Arc::clone(&self.identity.mlkem_keys);
         let publication_time = self.identity.publication_time.clone();
-        let local_unix_start = veil_util::unix_secs_now_u64();
-        let local_elapsed_start = std::time::Instant::now();
-        let local_suspend_start = veil_util::suspend_clock::sample();
         let republish_now = Arc::clone(&self.mlkem_republish_now);
         let handle = supervised_spawn(Arc::clone(&self.logger), "mlkem_key_rotation", async move {
             // Poll far more often than the interval: the cost is an integer
@@ -97,32 +95,41 @@ impl NodeRuntime {
             // publishes a key its own clock says is stale.
             const POLL: std::time::Duration = std::time::Duration::from_secs(60);
             let mut interval = tokio::time::interval(POLL);
+            let mut local_clock = None;
+            let mut local_store = None;
             loop {
                 tokio::select! {
                     _ = interval.tick() => {
                         mlkem_keys.prune();
-                        let now = if let Some(source) = publication_time.as_deref() {
+                        let selected = if let Some(source) = publication_time.as_deref() {
                             let Some(time) = crate::mlkem_resolver::current_certificate_time(
                                 Some(source), &logger,
                             ).await else {
                                 continue;
                             };
-                            time.earliest_unix
+                            SelectedEpoch::from_unix(time.earliest_unix, rotation_secs)
                         } else {
-                            // Legacy calendar selection at startup, then only
-                            // elapsed time. An OS clock edit cannot jump epochs.
-                            let age = match local_suspend_start {
-                                Some(start) => {
-                                    let Some(now) = veil_util::suspend_clock::sample() else {
-                                        continue;
-                                    };
-                                    now.including_suspend.saturating_sub(start.including_suspend)
+                            let selected = (|| {
+                                if local_store.is_none() {
+                                    local_store = Some(EpochStore::open(&veil_dir)?);
                                 }
-                                None => local_elapsed_start.elapsed(),
-                            };
-                            local_unix_start.saturating_add(age.as_secs())
+                                let store = local_store.as_ref().unwrap();
+                                if local_clock.is_none() {
+                                    local_clock = EpochClock::load(
+                                        store, rotation_secs, veil_util::unix_secs_now_u64(),
+                                    )?;
+                                }
+                                local_clock.as_mut().map(|clock| clock.poll(store, rotation_secs)).transpose()
+                            })();
+                            match selected {
+                                Ok(Some(epoch)) => epoch,
+                                Ok(None) => continue,
+                                Err(error) => {
+                                    logger.warn("node.mlkem_dk.epoch_checkpoint_unavailable", error.to_string());
+                                    continue;
+                                }
+                            }
                         };
-                        let selected = SelectedEpoch::from_unix(now, rotation_secs);
                         let want = selected.epoch;
                         let previous = mlkem_keys.epoch();
                         let ready = mlkem_keys.has_current_epoch();
