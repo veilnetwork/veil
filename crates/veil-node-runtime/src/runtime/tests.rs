@@ -2414,13 +2414,46 @@ async fn exchanged_peer_waits_for_a_fallback_slot_before_connecting() {
     let _ = fs::remove_file(path);
 }
 
+async fn publication_time_fixture(
+    reports: [u64; 3],
+) -> (
+    veil_identity::publication_time_transport::PublicationTimeConfig,
+    tokio::task::JoinSet<()>,
+) {
+    use veil_identity::publication_time_transport::{
+        PublicationTimeConfig, PublicationTimeWitnessConfig, answer_publication_time,
+    };
+
+    let scope = [0x54; 32];
+    let mut witnesses = Vec::new();
+    let mut servers = tokio::task::JoinSet::new();
+    for (index, report) in reports.into_iter().enumerate() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let key = ed25519_dalek::SigningKey::from_bytes(&[index as u8 + 1; 32]);
+        witnesses.push(PublicationTimeWitnessConfig {
+            address: listener.local_addr().unwrap(),
+            public_key: veil_util::hex_str(&key.verifying_key().to_bytes()),
+        });
+        servers.spawn(async move {
+            let (stream, _) = listener.accept().await.unwrap();
+            answer_publication_time(stream, &scope, &key, || Some((report, 0)))
+                .await
+                .unwrap();
+        });
+    }
+    (
+        PublicationTimeConfig {
+            scope: veil_util::hex_str(&scope),
+            witnesses: witnesses.try_into().unwrap(),
+        },
+        servers,
+    )
+}
+
 #[tokio::test(flavor = "current_thread")]
 async fn applied_publication_time_is_used_at_the_live_listener() {
     use base64::{Engine as _, engine::general_purpose::STANDARD};
     use veil_cfg::sovereign_flow::{CreateIdentityOptions, create_identity, load_identity_sk};
-    use veil_identity::publication_time_transport::{
-        PublicationTimeConfig, PublicationTimeWitnessConfig, answer_publication_time,
-    };
     use veil_identity::sovereign::SovereignIdentity;
     use veil_session::handshake::SovereignHandshakeCtx;
 
@@ -2449,27 +2482,8 @@ async fn applied_publication_time_is_used_at_the_live_listener() {
         nonce: veil_cfg::default_nonce_base64(),
         node_id: NodeId::from(*remote.node_id()),
     };
-
-    let scope = [0x54; 32];
-    let mut witnesses = Vec::new();
-    let mut servers = tokio::task::JoinSet::new();
-    for (index, report) in [witnessed_now, witnessed_now, local_now]
-        .into_iter()
-        .enumerate()
-    {
-        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let key = ed25519_dalek::SigningKey::from_bytes(&[index as u8 + 1; 32]);
-        witnesses.push(PublicationTimeWitnessConfig {
-            address: listener.local_addr().unwrap(),
-            public_key: veil_util::hex_str(&key.verifying_key().to_bytes()),
-        });
-        servers.spawn(async move {
-            let (stream, _) = listener.accept().await.unwrap();
-            answer_publication_time(stream, &scope, &key, || Some((report, 0)))
-                .await
-                .unwrap();
-        });
-    }
+    let (time_config, mut servers) =
+        publication_time_fixture([witnessed_now, witnessed_now, local_now]).await;
 
     let mut config = runtime_config_with_listen();
     config.peers.clear();
@@ -2484,10 +2498,7 @@ async fn applied_publication_time_is_used_at_the_live_listener() {
 
     for configured in [false, true] {
         if configured {
-            config.publication_time = Some(PublicationTimeConfig {
-                scope: veil_util::hex_str(&scope),
-                witnesses: witnesses.clone().try_into().unwrap(),
-            });
+            config.publication_time = Some(time_config.clone());
             let updated = local_dir.path().join("replacement.toml");
             veil_cfg::save_config(&updated, &config).unwrap();
             NodeRuntime::apply_config_bytes_via_arc(
@@ -2550,6 +2561,132 @@ async fn applied_publication_time_is_used_at_the_live_listener() {
     }
     while let Some(joined) = servers.join_next().await {
         joined.unwrap();
+    }
+    runtime.lock().await.stop().await.unwrap();
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn standalone_issuance_and_maintenance_use_witnessed_time() {
+    use veil_cfg::sovereign_flow::{IDENTITY_DOCUMENT_FILE, save_standalone_identity_to_dir};
+    use veil_proto::identity_document::{DELEGATION_VALIDITY_SECS, IdentityDocument};
+
+    let local_now = veil_util::unix_secs_now_u64();
+    let ten_years = 3650 * 86_400;
+    for (offset, renewal) in [
+        (-ten_years, false),
+        (-ten_years, true),
+        (ten_years, false),
+        (ten_years, true),
+    ] {
+        let witnessed_now = local_now.checked_add_signed(offset).unwrap();
+        let (source, mut servers) =
+            publication_time_fixture([witnessed_now, witnessed_now, local_now]).await;
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("node.toml");
+        let document = dir.path().join(IDENTITY_DOCUMENT_FILE);
+        let mut config = runtime_config_with_listen();
+        config.peers.clear();
+        config.global.builtin_seed_policy = veil_cfg::BuiltinSeedPolicy::Never;
+        config.global.meeting_points = veil_cfg::MeetingPoints::Only(Vec::new());
+        config.publication_time = Some(source);
+        veil_cfg::save_config(&path, &config).unwrap();
+        if renewal {
+            let key = super::load_signing_key(&config).unwrap();
+            let seed = veil_util::sensitive_bytes::SensitiveBytesN::from_bytes(key.to_bytes());
+            save_standalone_identity_to_dir(
+                dir.path(),
+                &seed,
+                witnessed_now - DELEGATION_VALIDITY_SECS * 3 / 4,
+                witnessed_now + DELEGATION_VALIDITY_SECS / 4,
+            )
+            .unwrap();
+        }
+        let mut runtime = NodeRuntime::start(&path, true).await.unwrap();
+        let issued = timeout(Duration::from_secs(8), async {
+            loop {
+                if let Some(sov) = runtime.identity.sovereign_identity.get()
+                    && sov.document.issued_at_unix == witnessed_now
+                {
+                    break sov;
+                }
+                sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("a certificate issued under witnessed time is active");
+        assert_eq!(
+            IdentityDocument::decode(&fs::read(document).unwrap()).unwrap(),
+            issued.document
+        );
+        assert_eq!(
+            issued.document.valid_until_unix,
+            witnessed_now + DELEGATION_VALIDITY_SECS
+        );
+        assert_eq!(
+            issued.node_id(),
+            runtime.identity.local_identity.node_id.as_bytes()
+        );
+        while let Some(joined) = servers.join_next().await {
+            joined.unwrap();
+        }
+        runtime.stop().await.unwrap();
+    }
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn missing_publication_time_preserves_the_deferred_node_during_promotion() {
+    use veil_cfg::sovereign_flow::IDENTITY_DOCUMENT_FILE;
+
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("stub.toml");
+    let stub = veil_cfg::build_stub_config_with_ephemeral_identity(false).unwrap();
+    veil_cfg::save_config(&path, &stub).unwrap();
+    let original_config = fs::read(&path).unwrap();
+    let runtime = Arc::new(tokio::sync::Mutex::new(
+        NodeRuntime::start_marked(&path, true, true).await.unwrap(),
+    ));
+    let initial_identity = runtime.lock().await.identity.local_identity.node_id;
+    let now = veil_util::unix_secs_now_u64();
+    for agreement in [false, true] {
+        let reports = if agreement {
+            [now, now, now + 3600]
+        } else {
+            [now - 3600, now, now + 3600]
+        };
+        let (source, mut servers) = publication_time_fixture(reports).await;
+        let mut config = runtime_config_with_listen();
+        config.peers.clear();
+        config.global.builtin_seed_policy = veil_cfg::BuiltinSeedPolicy::Never;
+        config.global.meeting_points = veil_cfg::MeetingPoints::Only(Vec::new());
+        config.publication_time = Some(source);
+        let updated = dir.path().join("promotion.toml");
+        veil_cfg::save_config(&updated, &config).unwrap();
+        let promoted = NodeRuntime::apply_config_bytes_via_arc(
+            Arc::clone(&runtime),
+            &fs::read_to_string(updated).unwrap(),
+            true,
+        )
+        .await;
+        while let Some(joined) = servers.join_next().await {
+            joined.unwrap();
+        }
+        let current = runtime.lock().await;
+        if agreement {
+            promoted.unwrap();
+            let sovereign = current.identity.sovereign_identity.get().unwrap();
+            assert_eq!(sovereign.document.issued_at_unix, now);
+            assert!(dir.path().join(IDENTITY_DOCUMENT_FILE).is_file());
+            assert_ne!(current.identity.local_identity.node_id, initial_identity);
+        } else {
+            assert!(matches!(promoted, Err(NodeError::PublicationTime(_))));
+            assert_eq!(current.identity.local_identity.node_id, initial_identity);
+            assert!(
+                current.shutdown_tx.is_some(),
+                "failed promotion leaves tasks running"
+            );
+            assert!(!dir.path().join(IDENTITY_DOCUMENT_FILE).exists());
+            assert_eq!(fs::read(&path).unwrap(), original_config);
+        }
     }
     runtime.lock().await.stop().await.unwrap();
 }
@@ -6251,7 +6388,7 @@ async fn deferred_diagnostic_log_survives_identity_promotion() {
     real.global.log_file = stub.global.log_file;
     let stopped = rt.take_stop_tasks_context();
     NodeRuntime::do_stop_tasks(stopped).await;
-    rt.apply_reload_after_stop(real).await.unwrap();
+    rt.apply_reload_after_stop(real, None).await.unwrap();
     assert!(
         std::fs::read_to_string(&log)
             .unwrap()
@@ -6283,7 +6420,7 @@ async fn reload_bundle_without_a_network_repair(deferred: bool) -> (bool, bool) 
     let before = reload_identity_bundle_ready(&rt);
     let stopped = rt.take_stop_tasks_context();
     NodeRuntime::do_stop_tasks(stopped).await;
-    rt.apply_reload_after_stop(real).await.unwrap();
+    rt.apply_reload_after_stop(real, None).await.unwrap();
     // No sleep, peer, injected DHT value or forced maintenance tick. Capture
     // before stop so teardown cannot accidentally make this assertion green.
     let after = reload_identity_bundle_ready(&rt);

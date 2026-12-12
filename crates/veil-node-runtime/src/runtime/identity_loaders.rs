@@ -87,8 +87,12 @@ pub fn build_standalone_sovereign_identity(
     veil_dir: &std::path::Path,
     config: &Config,
     logger: &Arc<NodeLogger>,
-) -> Option<Arc<SovereignIdentity>> {
-    use veil_cfg::sovereign_flow::save_standalone_identity_to_dir;
+    publication_time: Option<&veil_identity::publication_time::VerifiedPublicationTime>,
+) -> crate::error::Result<Option<Arc<SovereignIdentity>>> {
+    use crate::error::NodeError;
+    use veil_cfg::sovereign_flow::{
+        build_standalone_identity_document, save_identity_sk, save_standalone_identity_to_dir,
+    };
     use veil_proto::identity_document::DELEGATION_VALIDITY_SECS;
 
     // Need an Ed25519 device SK.  Falcon-512 + missing identity blocks
@@ -99,7 +103,7 @@ pub fn build_standalone_sovereign_identity(
             "no Ed25519 [identity] keypair — running as legacy \
              node_id-keyed (no sovereign identity)",
         );
-        return None;
+        return Ok(None);
     };
 
     let sk_bytes = sk_arc.to_bytes();
@@ -107,25 +111,37 @@ pub fn build_standalone_sovereign_identity(
     let device_sk_seed: veil_util::sensitive_bytes::SensitiveBytesN<32> =
         veil_util::sensitive_bytes::SensitiveBytesN::from_bytes(sk_bytes);
 
-    let now = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|d| d.as_secs())
-        .unwrap_or(0);
-    let valid_until = now.saturating_add(DELEGATION_VALIDITY_SECS);
-
-    let _doc = match save_standalone_identity_to_dir(veil_dir, &device_sk_seed, now, valid_until) {
-        Ok(d) => d,
-        Err(e) => {
+    if let Some(time) = publication_time {
+        let now = time.current_interval()?.earliest_unix;
+        let valid_until = now
+            .checked_add(DELEGATION_VALIDITY_SECS)
+            .ok_or(veil_identity::publication_time::PublicationTimeError::CalendarRange)?;
+        let doc = build_standalone_identity_document(&device_sk_seed, now, valid_until)
+            .map_err(|error| NodeError::Identity(error.to_string()))?;
+        veil_identity::verify::verify_identity_document_at_publication_time(&doc, time)
+            .map_err(|error| NodeError::Identity(error.to_string()))?;
+        std::fs::create_dir_all(veil_dir)?;
+        // Make the device key durable before publishing its signed document.
+        save_identity_sk(veil_dir, &device_sk_seed)?;
+        veil_util::atomic_write(
+            &veil_dir.join(veil_identity::sovereign::IDENTITY_DOCUMENT_FILE),
+            &doc.encode(),
+        )?;
+    } else {
+        let now = veil_util::unix_secs_now_u64();
+        if let Err(e) = save_standalone_identity_to_dir(
+            veil_dir,
+            &device_sk_seed,
+            now,
+            now.saturating_add(DELEGATION_VALIDITY_SECS),
+        ) {
             logger.warn(
                 "node.sovereign_identity.standalone_build_failed",
-                format!(
-                    "could not build degenerate standalone identity: {e} \
-                         — running as legacy node_id-keyed"
-                ),
+                format!("could not build degenerate standalone identity: {e}"),
             );
-            return None;
+            return Ok(None);
         }
-    };
+    }
 
     match SovereignIdentity::load_from_dir(veil_dir) {
         Ok(sov) => {
@@ -137,9 +153,12 @@ pub fn build_standalone_sovereign_identity(
                     veil_util::bytes_to_hex(sov.node_id()),
                 ),
             );
-            Some(Arc::new(sov))
+            Ok(Some(Arc::new(sov)))
         }
         Err(e) => {
+            if publication_time.is_some() {
+                return Err(NodeError::Identity(e.to_string()));
+            }
             logger.warn(
                 "node.sovereign_identity.standalone_load_failed",
                 format!(
@@ -147,7 +166,7 @@ pub fn build_standalone_sovereign_identity(
                      {e} — running as legacy node_id-keyed"
                 ),
             );
-            None
+            Ok(None)
         }
     }
 }

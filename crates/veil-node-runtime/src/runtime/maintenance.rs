@@ -22,6 +22,10 @@
 
 use std::sync::atomic::Ordering;
 use std::sync::{Arc, Mutex, RwLock};
+use std::time::Duration;
+use veil_identity::publication_time::VerifiedPublicationTime;
+use veil_identity::publication_time_transport::PublicationTimeSource;
+use veil_proto::identity_document::DELEGATION_VALIDITY_SECS;
 use veil_util::{lock, rlock, wlock};
 
 use veil_types::{NodeIdBytes, PeerPubkeysCache};
@@ -175,6 +179,82 @@ fn held_by_a_sibling(
 }
 
 impl NodeRuntime {
+    fn spawn_witnessed_delegation_renewal(&self, source: Arc<PublicationTimeSource>) {
+        let Some(shutdown) = &self.shutdown_tx else {
+            return;
+        };
+        let cell = self.identity.sovereign_identity.clone();
+        if !cell.get().is_some_and(|sov| sov.is_standalone()) {
+            return;
+        }
+        let mut shutdown = shutdown.subscribe();
+        let veil_dir = self.identity_dir.clone();
+        let logger = Arc::clone(&self.logger);
+        let handle = tokio::spawn(async move {
+            let mut tick = tokio::time::interval(Duration::from_secs(60));
+            tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+            let mut next_check: Option<(u64, Duration)> = None;
+            loop {
+                tokio::select! {
+                    biased;
+                    _ = shutdown.changed() => break,
+                    _ = tick.tick() => {}
+                }
+                let Some(sov) = cell.get().filter(|sov| sov.is_standalone()) else {
+                    continue;
+                };
+                let elapsed = veil_util::suspend_clock::sample().map(|s| s.including_suspend);
+                if let (Some((valid_until, scheduled)), Some(elapsed)) = (next_check, elapsed)
+                    && valid_until == sov.document.valid_until_unix
+                    && elapsed < scheduled
+                {
+                    continue;
+                }
+                let time = tokio::select! {
+                    biased;
+                    _ = shutdown.changed() => break,
+                    time = source.current() => time,
+                };
+                let time = match time {
+                    Ok(time) => time,
+                    Err(error) => {
+                        logger.warn(
+                            "node.sovereign_identity.reissue_clock_unavailable",
+                            error.to_string(),
+                        );
+                        continue;
+                    }
+                };
+                let Ok(interval) = time.current_interval() else {
+                    continue;
+                };
+                // A reload can finish while the time query is in flight.
+                // Read the current certificate again before signing.
+                let current = cell.get();
+                if let Some(reissued) = Self::tick_reissue_local_delegation(
+                    current.as_ref(),
+                    &veil_dir,
+                    &logger,
+                    Some(&time),
+                ) {
+                    cell.set(reissued);
+                }
+                if let (Some(current), Some(elapsed)) = (cell.get(), elapsed) {
+                    let valid_until = current.document.valid_until_unix;
+                    let delay = valid_until
+                        .saturating_sub(
+                            interval
+                                .latest_unix
+                                .saturating_add(DELEGATION_VALIDITY_SECS / 2),
+                        )
+                        .clamp(60, 3600);
+                    next_check = Some((valid_until, elapsed + Duration::from_secs(delay)));
+                }
+            }
+        });
+        lock_tasks(&self.tasks).sessions.push(handle);
+    }
+
     pub fn spawn_maintenance_tick(
         &mut self,
         cleanup_interval: std::time::Duration,
@@ -190,6 +270,10 @@ impl NodeRuntime {
         let Some(shutdown_tx) = &self.shutdown_tx else {
             return;
         };
+        let use_system_time_for_delegation = self.identity.publication_time.is_none();
+        if let Some(source) = &self.identity.publication_time {
+            self.spawn_witnessed_delegation_renewal(Arc::clone(source));
+        }
         let mut shutdown_rx = shutdown_tx.subscribe();
         let gateway = Arc::clone(&self.gateway);
         let discovery = Arc::clone(&self.discovery);
@@ -480,11 +564,14 @@ impl NodeRuntime {
                         // half-validity (standalone mode only). No-op when
                         // the doc still has > half its window remaining or
                         // when this node runs in multi-device mode.
-                        if let Some(reissued) = Self::tick_reissue_local_delegation(
-                            sovereign_identity_for_reissue.get().as_ref(),
-                            &veil_dir_for_reissue,
-                            &reissue_logger,
-                        ) {
+                        if use_system_time_for_delegation
+                            && let Some(reissued) = Self::tick_reissue_local_delegation(
+                                sovereign_identity_for_reissue.get().as_ref(),
+                                &veil_dir_for_reissue,
+                                &reissue_logger,
+                                None,
+                            )
+                        {
                             // Swap the SHARED cell so every holder — the
                             // per-handshake SovereignHandshakeCtx above all —
                             // presents the extended delegation from the next
@@ -1730,9 +1817,8 @@ impl NodeRuntime {
         sovereign_identity: Option<&Arc<veil_identity::sovereign::SovereignIdentity>>,
         veil_dir: &std::path::Path,
         logger: &Arc<NodeLogger>,
+        publication_time: Option<&VerifiedPublicationTime>,
     ) -> Option<Arc<veil_identity::sovereign::SovereignIdentity>> {
-        use veil_proto::identity_document::DELEGATION_VALIDITY_SECS;
-
         let sov = sovereign_identity?;
         if !sov.is_standalone() {
             // Multi-device: master_sk lives elsewhere — the on-change
@@ -1741,17 +1827,20 @@ impl NodeRuntime {
             return None;
         }
 
-        let now_unix = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map(|d| d.as_secs())
-            .unwrap_or(0);
+        let now_unix = match publication_time {
+            Some(time) => time.current_interval().ok()?.earliest_unix,
+            None => veil_util::unix_secs_now_u64(),
+        };
 
         let active_idx = sov.sig_key_idx as usize;
         let active_key = sov.document.identity_keys.get(active_idx)?;
         let valid_until = active_key.valid_until_unix;
         let half_validity = DELEGATION_VALIDITY_SECS / 2;
-        if now_unix + half_validity < valid_until {
+        if now_unix.saturating_add(half_validity) < valid_until {
             return None; // > half the validity window still remains; cheap no-op
+        }
+        if publication_time.is_some() && now_unix < sov.document.issued_at_unix {
+            return None;
         }
 
         let new_valid_until = now_unix.saturating_add(DELEGATION_VALIDITY_SECS);
@@ -1769,6 +1858,16 @@ impl NodeRuntime {
             }
         };
 
+        if let Some(time) = publication_time
+            && let Err(error) =
+                veil_identity::verify::verify_identity_document_at_publication_time(&new_doc, time)
+        {
+            logger.warn(
+                "node.sovereign_identity.reissue_time_rejected",
+                error.to_string(),
+            );
+            return None;
+        }
         let path = veil_dir.join(veil_identity::sovereign::IDENTITY_DOCUMENT_FILE);
         if let Err(e) = veil_util::atomic_write(&path, &new_doc.encode()) {
             logger.warn(
@@ -2053,7 +2152,7 @@ mod tests {
         let logger = Arc::new(NodeLogger::new_noop());
 
         let reissued =
-            NodeRuntime::tick_reissue_local_delegation(cell.get().as_ref(), &dir, &logger)
+            NodeRuntime::tick_reissue_local_delegation(cell.get().as_ref(), &dir, &logger, None)
                 .expect("past half-validity — tick must re-issue");
         // The production loop swaps the shared cell with the result.
         cell.set(reissued);
@@ -2069,7 +2168,7 @@ mod tests {
         );
         // A fresh window means the next tick is a cheap no-op.
         assert!(
-            NodeRuntime::tick_reissue_local_delegation(cell.get().as_ref(), &dir, &logger)
+            NodeRuntime::tick_reissue_local_delegation(cell.get().as_ref(), &dir, &logger, None)
                 .is_none(),
             "freshly re-issued delegation must not re-issue again"
         );

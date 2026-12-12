@@ -26,6 +26,8 @@ pub enum NodeError {
     /// used — a document that fails to load, or one naming somebody else.
     #[error("identity error: {0}")]
     Identity(String),
+    #[error("identity publication time: {0}")]
+    PublicationTime(#[from] veil_identity::publication_time::PublicationTimeError),
 }
 
 pub type Result<T> = std::result::Result<T, NodeError>;

@@ -675,7 +675,7 @@ impl NodeRuntime {
     /// so that concurrent admin commands are not starved.
     pub async fn reload_via_arc(rt: Arc<tokio::sync::Mutex<NodeRuntime>>) -> Result<()> {
         // (brief lock): load config and extract stop-tasks context.
-        let (config, stop_ctx) = {
+        let (config, publication_time, stop_ctx) = {
             let mut s = rt.lock().await;
             let config = veil_cfg::load_config(&s.config_path)?;
             s.validate_configured_private_reload(&config)?;
@@ -683,8 +683,9 @@ impl NodeRuntime {
             // (audit cycle-9 reload-zombie) — `?` returns here with the running
             // node fully intact if the new config can't be applied.
             Self::validate_reloadable_config(&config)?;
+            let publication_time = s.prepare_reload_publication_time(&config).await?;
             let stop_ctx = s.take_stop_tasks_context();
-            (config, stop_ctx)
+            (config, publication_time, stop_ctx)
         };
         // (no lock): task teardown — avoids holding the outer lock
         // during the 200 ms graceful-shutdown sleep + task abort.
@@ -692,7 +693,10 @@ impl NodeRuntime {
         // (lock held): apply new config and restart all tasks.
         // Remaining async work (init_mesh_realm, spawn_listeners
         // spawn_metrics_exporter) consists of network bind calls — typically < 50 ms.
-        rt.lock().await.apply_reload_after_stop(config).await
+        rt.lock()
+            .await
+            .apply_reload_after_stop(config, publication_time)
+            .await
     }
 
     /// **Push a config to the running daemon without going through the
@@ -744,9 +748,6 @@ impl NodeRuntime {
         // config's flag, matching `load_config`).
         let config_path = rt.lock().await.config_path.clone();
         let config = veil_cfg::load_config_str(toml_content, &config_path)?;
-        rt.lock()
-            .await
-            .validate_configured_private_reload(&config)?;
         let validation = veil_cfg::validate(&config);
         if !validation.is_valid() {
             return Err(crate::error::NodeError::Config(
@@ -759,23 +760,22 @@ impl NodeRuntime {
         // persisted or any task is torn down (audit cycle-9 reload-zombie).
         Self::validate_reloadable_config(&config)?;
 
-        // Phase 2 — optional persistence.  Done BEFORE the
-        // stop-swap-restart cycle so a crash mid-cycle leaves either
-        // the OLD running config OR the persisted-but-not-yet-applied
-        // new config on disk (next daemon start picks up the new one).
-        if persist {
-            persist_applied_config(&config_path, toml_content, &config)?;
-        }
-
-        // Phase 3 — stop the running services and apply the new config
-        // via the existing reload pipeline.  Reuses `apply_reload_after_stop`
-        // verbatim so behavior matches `Reload` exactly from this point on.
-        let stop_ctx = {
+        let (publication_time, stop_ctx) = {
             let mut s = rt.lock().await;
-            s.take_stop_tasks_context()
+            s.validate_configured_private_reload(&config)?;
+            let publication_time = s.prepare_reload_publication_time(&config).await?;
+            // Validate witness availability before persisting a change that
+            // requires issuing a new identity and before stopping services.
+            if persist {
+                persist_applied_config(&config_path, toml_content, &config)?;
+            }
+            (publication_time, s.take_stop_tasks_context())
         };
         Self::do_stop_tasks(stop_ctx).await;
-        rt.lock().await.apply_reload_after_stop(config).await
+        rt.lock()
+            .await
+            .apply_reload_after_stop(config, publication_time)
+            .await
     }
 
     pub fn access(&self) -> NodeServices {

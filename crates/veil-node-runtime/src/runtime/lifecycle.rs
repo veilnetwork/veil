@@ -25,6 +25,7 @@ use tokio::{
 
 #[allow(unused_imports)]
 use veil_cfg::{self, Config};
+use veil_identity::publication_time_transport::PublicationTimeSource;
 
 #[allow(unused_imports)]
 use crate::error::{NodeError, Result};
@@ -414,22 +415,68 @@ impl NodeRuntime {
         let config = veil_cfg::load_config(&self.config_path)?;
         self.validate_configured_private_reload(&config)?;
         Self::validate_reloadable_config(&config)?;
+        let publication_time = self.prepare_reload_publication_time(&config).await?;
         let stop_ctx = self.take_stop_tasks_context();
         Self::do_stop_tasks(stop_ctx).await;
-        self.apply_reload_after_stop(config).await
+        self.apply_reload_after_stop(config, publication_time).await
     }
 
-    /// Apply new config and restart all tasks after `do_stop_tasks` has torn down
-    /// the old ones. Called by both `reload` and `reload_via_arc`.
-    pub async fn apply_reload_after_stop(&mut self, config: veil_cfg::Config) -> Result<()> {
-        self.validate_configured_private_reload(&config)?;
+    pub(super) async fn prepare_reload_publication_time(
+        &self,
+        config: &Config,
+    ) -> Result<Option<Arc<PublicationTimeSource>>> {
         // The live onion service is pinned at boot. A reload cannot authorize
         // a direct time query by changing the requested anonymity settings.
-        let publication_time = if self.anonymity.onion_service_hops.is_none() {
-            config.publication_time_source()?.map(Arc::new)
-        } else {
-            None
-        };
+        if self.anonymity.onion_service_hops.is_some() {
+            return Ok(None);
+        }
+        let source = config.publication_time_source()?.map(Arc::new);
+        if let Some(source) = &source {
+            let local = HandshakeIdentity::from_config(config)?;
+            let identity_dir = config.identity_dir_for(&self.config_path);
+            let doc_exists = identity_dir
+                .join(veil_identity::sovereign::IDENTITY_DOCUMENT_FILE)
+                .exists();
+            if self.needs_standalone_on_reload(config, &local, &identity_dir, doc_exists) {
+                // Query before stopping the old services or persisting an
+                // applied configuration. The new issuer shares this sample.
+                source.current().await?;
+            }
+        }
+        Ok(source)
+    }
+
+    fn needs_standalone_on_reload(
+        &self,
+        config: &Config,
+        local: &HandshakeIdentity,
+        identity_dir: &std::path::Path,
+        doc_exists: bool,
+    ) -> bool {
+        if local.algo != veil_cfg::SignatureAlgorithm::Ed25519
+            || config.ephemeral_identity
+            || (config.global.identity_dir.is_some() && doc_exists)
+        {
+            return false;
+        }
+        match self.identity.sovereign_identity.get() {
+            Some(sov) => {
+                sov.is_standalone()
+                    && (!doc_exists
+                        || self.identity_dir != identity_dir
+                        || self.identity.local_identity.node_id != local.node_id)
+            }
+            None => !doc_exists,
+        }
+    }
+
+    /// Apply the prepared config and restart the services.
+    pub(super) async fn apply_reload_after_stop(
+        &mut self,
+        config: Config,
+        publication_time: Option<Arc<PublicationTimeSource>>,
+    ) -> Result<()> {
+        self.validate_configured_private_reload(&config)?;
         self.transport_ctx = Arc::new(veil_cfg::transport_glue::context_from_config(&config)?);
         // Δ2-a: the `[anonymity]` section is NOT re-applied on reload — the live
         // AnonymityState (relay_capable, advertised_bps, onion_service, x25519
@@ -505,7 +552,16 @@ impl NodeRuntime {
         // construction pointed at veil's own per-boot staging directory. Every
         // read below — and every later republish, re-issue and name-claim scan
         // that uses this field — has to be against the promoted answer.
-        self.identity_dir = config.identity_dir_for(&self.config_path);
+        let identity_dir = config.identity_dir_for(&self.config_path);
+        let doc_path = identity_dir.join(veil_identity::sovereign::IDENTITY_DOCUMENT_FILE);
+        let doc_exists = doc_path.exists();
+        let needs_standalone = self.needs_standalone_on_reload(
+            &config,
+            &new_local_identity,
+            &identity_dir,
+            doc_exists,
+        );
+        self.identity_dir = identity_dir;
 
         // A provisioned document the construction pass COULD NOT have seen: it
         // tested for one in the staging directory, which by definition holds
@@ -528,10 +584,7 @@ impl NodeRuntime {
         // separates "a document someone put here" from "a document we just
         // generated for a key that is about to stop existing".
         let named_dir = config.global.identity_dir.is_some();
-        let doc_path = self
-            .identity_dir
-            .join(veil_identity::sovereign::IDENTITY_DOCUMENT_FILE);
-        let provisioned = if named_dir && doc_path.exists() {
+        let provisioned = if named_dir && doc_exists {
             match veil_identity::sovereign::SovereignIdentity::load_from_dir(&self.identity_dir) {
                 Ok(sov) => {
                     self.logger.info(
@@ -561,21 +614,23 @@ impl NodeRuntime {
             None
         };
 
-        let new_sovereign = match (provisioned, self.identity.sovereign_identity.get()) {
-            (Some(loaded), _) => Some(loaded),
-            (None, Some(sov)) if sov.is_standalone() => {
-                build_standalone_sovereign_identity(&self.identity_dir, &config, &self.logger)
-                    .or(Some(sov))
-            }
-            // A marked deferred boot deliberately has NO placeholder document.
-            // When its real Ed25519 key arrives, apply the same standalone
-            // bootstrap as a normal start. Keep its existing address/keypair;
-            // never replace a provisioned document that failed to load.
-            (None, None) if !config.ephemeral_identity && !doc_path.exists() => {
-                build_standalone_sovereign_identity(&self.identity_dir, &config, &self.logger)
-            }
-            (None, other) => other,
+        let issued = if needs_standalone {
+            let time = match &publication_time {
+                Some(source) => Some(source.current().await?),
+                None => None,
+            };
+            build_standalone_sovereign_identity(
+                &self.identity_dir,
+                &config,
+                &self.logger,
+                time.as_deref(),
+            )?
+        } else {
+            None
         };
+        let new_sovereign = provisioned
+            .or(issued)
+            .or_else(|| self.identity.sovereign_identity.get());
         // Reuse the SAME shared cell across the reload (only refresh its
         // contents): long-lived holders — the maintenance re-issue tick
         // above all — captured this cell at spawn, and a fresh cell here

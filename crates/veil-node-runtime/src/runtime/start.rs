@@ -261,7 +261,20 @@ impl NodeRuntime {
                 // no document on disk — try the standalone
                 // branch. We need an Ed25519 device SK; the config's
                 // `[identity]` block carries one for normal nodes.
-                build_standalone_sovereign_identity(&veil_dir_path, &config, &logger)
+                let time = match &publication_time {
+                    Some(source)
+                        if local_identity.algo == veil_cfg::SignatureAlgorithm::Ed25519 =>
+                    {
+                        Some(source.current().await?)
+                    }
+                    _ => None,
+                };
+                build_standalone_sovereign_identity(
+                    &veil_dir_path,
+                    &config,
+                    &logger,
+                    time.as_deref(),
+                )?
             }
         };
 
