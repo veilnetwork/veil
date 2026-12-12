@@ -217,9 +217,13 @@ pub enum RatchetSpliceError {
     CertificateExpired {
         /// End of the window the owner signed.
         valid_until_unix: u64,
-        /// The local clock the refusal was made against.
+        /// The authorization time used for this check.
         now_unix: u64,
     },
+
+    /// A certificate cannot authorize sending until its entire time window is known.
+    #[error("peer certificate validity could not be established")]
+    CertificateTimeUnavailable,
 
     /// This node has no sovereign device identity, so it has no instance a
     /// peer could address and no ratchet key it could have published. Running
@@ -1583,21 +1587,31 @@ pub fn seal(
     app_payload: &[u8],
     now_unix: u64,
 ) -> Result<(Vec<u8>, [u8; ACK_KEY_LEN]), RatchetSpliceError> {
-    seal_for_attachment(store, me, peer, app_payload, now_unix, None)
+    seal_for_attachment(store, me, peer, app_payload, now_unix, now_unix, None)
 }
 
 /// Seal for one host attachment, checking ownership under the same lock as
 /// key consumption. A request already queued by an old owner cannot borrow a
-/// successor's committed floors.
+/// successor's committed floors. The authorization time is independent of the
+/// local timestamps used for conversation bookkeeping.
 pub fn seal_for_host(
     store: &RatchetStore,
     me: &RatchetIdentity,
     peer: PeerRatchetKeys<'_>,
     app_payload: &[u8],
     now_unix: u64,
+    authorization_unix: u64,
     expected_epoch: u64,
 ) -> Result<(Vec<u8>, [u8; ACK_KEY_LEN]), RatchetSpliceError> {
-    seal_for_attachment(store, me, peer, app_payload, now_unix, Some(expected_epoch))
+    seal_for_attachment(
+        store,
+        me,
+        peer,
+        app_payload,
+        now_unix,
+        authorization_unix,
+        Some(expected_epoch),
+    )
 }
 
 fn seal_for_attachment(
@@ -1606,6 +1620,7 @@ fn seal_for_attachment(
     peer: PeerRatchetKeys<'_>,
     app_payload: &[u8],
     now_unix: u64,
+    authorization_unix: u64,
     expected_epoch: Option<u64>,
 ) -> Result<(Vec<u8>, [u8; ACK_KEY_LEN]), RatchetSpliceError> {
     let mut ack_key = [0u8; ACK_KEY_LEN];
@@ -1616,8 +1631,16 @@ fn seal_for_attachment(
     let mut plaintext = Zeroizing::new(Vec::with_capacity(ACK_KEY_LEN + app_payload.len()));
     plaintext.extend_from_slice(&ack_key);
     plaintext.extend_from_slice(app_payload);
-    seal_inner(store, me, peer, &plaintext, now_unix, expected_epoch)
-        .map(|payload| (payload, ack_key))
+    seal_inner(
+        store,
+        me,
+        peer,
+        &plaintext,
+        now_unix,
+        authorization_unix,
+        expected_epoch,
+    )
+    .map(|payload| (payload, ack_key))
 }
 
 fn seal_inner(
@@ -1626,6 +1649,7 @@ fn seal_inner(
     peer: PeerRatchetKeys<'_>,
     plaintext: &[u8],
     now_unix: u64,
+    authorization_unix: u64,
     expected_epoch: Option<u64>,
 ) -> Result<Vec<u8>, RatchetSpliceError> {
     if peer.ratchet_pk == &[0u8; 32] {
@@ -1647,10 +1671,10 @@ fn seal_inner(
     // place every caller passes through. Fail-closed: the conversation is not
     // touched, so a later send with a current certificate finds the state it
     // left behind.
-    if now_unix > peer.authorized_until_unix {
+    if authorization_unix > peer.authorized_until_unix {
         return Err(RatchetSpliceError::CertificateExpired {
             valid_until_unix: peer.authorized_until_unix,
-            now_unix,
+            now_unix: authorization_unix,
         });
     }
     let key = ConversationKey {
@@ -1708,11 +1732,12 @@ fn seal_inner(
     // and it has to be judged now, because using the entry means sealing our
     // plaintext to whoever announced that key. A stranger who got a prologue
     // in first would otherwise receive every message we send to this contact.
-    if let Some((matches_certificate, proven)) = g
-        .entries
-        .get(&key)
-        .map(|e| (e.peer_ik == *peer.ratchet_pk, e.is_authenticated(now_unix)))
-        && !proven
+    if let Some((matches_certificate, proven)) = g.entries.get(&key).map(|e| {
+        (
+            e.peer_ik == *peer.ratchet_pk,
+            e.is_authenticated(authorization_unix),
+        )
+    }) && !proven
     {
         if matches_certificate {
             // The announcement was true. Only the holder of that key's secret
@@ -6501,7 +6526,15 @@ mod tests {
             .unwrap();
         let (ek, pk) = (b.ek(), b.ratchet_pk());
         assert!(matches!(
-            seal_for_host(&a.store, &a.me(), keys(&b, &ek, &pk), b"retired", NOW, old),
+            seal_for_host(
+                &a.store,
+                &a.me(),
+                keys(&b, &ek, &pk),
+                b"retired",
+                NOW,
+                NOW,
+                old
+            ),
             Err(RatchetSpliceError::HostPublicationClosed)
         ));
         assert_eq!(a.store.send_position(&key).unwrap(), at);
@@ -6511,6 +6544,7 @@ mod tests {
                 &a.me(),
                 keys(&b, &ek, &pk),
                 b"current",
+                NOW,
                 NOW,
                 epoch
             )
@@ -6551,6 +6585,7 @@ mod tests {
                 &a.me(),
                 keys(&b, &ek, &pk),
                 b"after turn",
+                NOW,
                 NOW,
                 epoch
             ),
@@ -7148,6 +7183,7 @@ mod tests {
             keys(&b, &ek, &pk),
             &plaintext,
             NOW + 60,
+            NOW + 60,
             None,
         )
         .expect("seal");
@@ -7285,8 +7321,16 @@ mod tests {
         let mut plaintext = old_ack.to_vec();
         plaintext.extend_from_slice(b"from an older build");
         let (ek, pk) = (b.ek(), b.ratchet_pk());
-        let payload =
-            seal_inner(&a.store, &a.me(), keys(&b, &ek, &pk), &plaintext, NOW, None).expect("seal");
+        let payload = seal_inner(
+            &a.store,
+            &a.me(),
+            keys(&b, &ek, &pk),
+            &plaintext,
+            NOW,
+            NOW,
+            None,
+        )
+        .expect("seal");
         open_from(&b, &a, &payload);
         assert!(!peer_supports_tree(&b));
 

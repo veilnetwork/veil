@@ -32,7 +32,7 @@ use veil_proto::{
     AppIpcRtSendPayload, AppIpcSendPayload, AppRtDataPayload, AppSendPayload, FrameFamily,
     FrameHeader, LocalAppMsg, codec, ipc_send_err,
 };
-use veil_types::FrameBroadcaster;
+use veil_types::{FrameBroadcaster, MlKemEkResolver, VerifiedPeerCert};
 use veil_util::{lock, rlock, wlock};
 
 use crate::IpcMetrics;
@@ -856,13 +856,8 @@ async fn send_family_relay_copies(
             request_host_epoch,
             family_deadline,
             &me,
-            veil_e2e::PeerRatchetKeys {
-                node_id: &cert.node_id,
-                instance_id: &cert.instance_id,
-                mlkem_ek: &cert.mlkem_ek,
-                ratchet_pk: &cert.ratchet_x25519_pk,
-                authorized_until_unix: cert.valid_until_unix,
-            },
+            resolver,
+            &cert,
             &send.data,
         )
         .await;
@@ -1263,13 +1258,14 @@ async fn seal_with_host_floor(
     expected_epoch: u64,
     deadline: tokio::time::Instant,
     me: &veil_e2e::RatchetIdentity,
-    peer: veil_e2e::PeerRatchetKeys<'_>,
+    resolver: &dyn MlKemEkResolver,
+    cert: &VerifiedPeerCert,
     data: &[u8],
 ) -> Result<(Vec<u8>, [u8; 32]), veil_e2e::RatchetSpliceError> {
     let key = veil_e2e::ConversationKey {
         local_instance_id: me.local_instance_id,
-        peer_node_id: *peer.node_id,
-        peer_instance_id: *peer.instance_id,
+        peer_node_id: cert.node_id,
+        peer_instance_id: cert.instance_id,
     };
     let mut waiting = false;
     loop {
@@ -1283,19 +1279,26 @@ async fn seal_with_host_floor(
             tokio::time::sleep(std::time::Duration::from_millis(10)).await;
             continue;
         }
+        let local_unix = veil_util::unix_secs_now_u64();
+        // Recheck after a host-floor wait and before consuming a chain step.
+        let time = resolver
+            .cached_certificate_time(local_unix)
+            .filter(|time| !time.is_empty() && *time.start() >= cert.valid_from_unix)
+            .ok_or(veil_e2e::RatchetSpliceError::CertificateTimeUnavailable)?;
         let keys = veil_e2e::PeerRatchetKeys {
-            node_id: peer.node_id,
-            instance_id: peer.instance_id,
-            mlkem_ek: peer.mlkem_ek,
-            ratchet_pk: peer.ratchet_pk,
-            authorized_until_unix: peer.authorized_until_unix,
+            node_id: &cert.node_id,
+            instance_id: &cert.instance_id,
+            mlkem_ek: &cert.mlkem_ek,
+            ratchet_pk: &cert.ratchet_x25519_pk,
+            authorized_until_unix: cert.valid_until_unix,
         };
         match veil_e2e::ratchet::seal_for_host(
             store,
             me,
             keys,
             data,
-            veil_util::unix_secs_now_u64(),
+            local_unix,
+            *time.end(),
             expected_epoch,
         ) {
             Err(veil_e2e::RatchetSpliceError::HostReservationRequired)
@@ -1316,13 +1319,35 @@ async fn try_ratchet_seal_checked(
     cached_only: bool,
     expected_epoch: u64,
     host_deadline: tokio::time::Instant,
-) -> Result<Option<RatchetSeal>, ()> {
+) -> Result<Option<RatchetSeal>, u16> {
+    let Some(ratchet) = ctx.ratchet.as_ref() else {
+        return Ok(None);
+    };
+    let check_host = || {
+        let state = ratchet.store.host_publication_state();
+        if state.epoch != expected_epoch || (state.epoch != 0 && !state.active) {
+            return Err(ipc_send_err::RATCHET_NOT_DURABLE);
+        }
+        Ok(())
+    };
+    check_host()?;
+    let (Some(me), Some(resolver)) = (ratchet.identity(), ctx.mlkem_ek_resolver.as_deref()) else {
+        return Ok(None);
+    };
+    let local_unix = veil_util::unix_secs_now_u64();
+    let time = match resolver.cached_certificate_time(local_unix) {
+        Some(time) => Some(time),
+        None if cached_only => None,
+        None => {
+            tokio::time::timeout_at(host_deadline, resolver.refresh_certificate_time(local_unix))
+                .await
+                .ok()
+                .flatten()
+        }
+    }
+    .filter(|time| !time.is_empty())
+    .ok_or(ipc_send_err::NO_E2E_KEY)?;
     let resolved = async {
-        let ratchet = ctx.ratchet.as_ref()?;
-        // Cheap gate before anything expensive: no device identity, no ratchet.
-        let me = ratchet.identity()?;
-        let resolver = ctx.mlkem_ek_resolver.as_deref()?;
-
         // Which device of the recipient's family? Before defect №35 two answers
         // to that question were given independently: the cert below by the
         // resolver's `max_by_key(last_seen_unix_ms)` over registry rows that all
@@ -1371,9 +1396,7 @@ async fn try_ratchet_seal_checked(
         let may_use_delegation =
             session_pairing.is_none_or(|pairing| pairing.identity == *dst_node_id);
         let mut certificate_pairing = may_use_delegation
-            .then(|| {
-                ratchet.verified_pairing_for_device(dst_node_id, veil_util::unix_secs_now_u64())
-            })
+            .then(|| ratchet.verified_pairing_for_device(dst_node_id, *time.end()))
             .flatten();
         let mut cold_cert = None;
         if may_use_delegation
@@ -1390,9 +1413,12 @@ async fn try_ratchet_seal_checked(
                 .await
                 .ok()?
             };
-            let now = veil_util::unix_secs_now_u64();
+            let current = resolver.cached_certificate_time(veil_util::unix_secs_now_u64())?;
             let mut matching = certs.into_iter().filter(|(device, cert)| {
-                device == dst_node_id && cert.node_id == identity && now <= cert.valid_until_unix
+                device == dst_node_id
+                    && cert.node_id == identity
+                    && *current.start() >= cert.valid_from_unix
+                    && *current.end() <= cert.valid_until_unix
             });
             let (_, cert) = matching.next()?;
             if matching.any(|(_, other)| other.instance_id != cert.instance_id) {
@@ -1414,7 +1440,7 @@ async fn try_ratchet_seal_checked(
                     .as_deref()
                     .and_then(|lookup| lookup.session_instance(dst_node_id))
             })
-            .or_else(|| ratchet.reply_instance(dst_node_id, veil_util::unix_secs_now_u64()));
+            .or_else(|| ratchet.reply_instance(dst_node_id, *time.end()));
         // What a CERTIFICATE is looked up under. The destination remains what the
         // frame is routed to; only the key changes, and only when a session or a
         // current verified device certificate has proved the identity binding.
@@ -1465,16 +1491,11 @@ async fn try_ratchet_seal_checked(
             );
         }
 
-        Some((ratchet, me, cert))
+        Some(cert)
     }
     .await;
-    if let Some(ratchet) = &ctx.ratchet {
-        let state = ratchet.store.host_publication_state();
-        if state.epoch != expected_epoch || (state.epoch != 0 && !state.active) {
-            return Err(());
-        }
-    }
-    let Some((ratchet, me, cert)) = resolved else {
+    check_host()?;
+    let Some(cert) = resolved else {
         return Ok(None);
     };
     match seal_with_host_floor(
@@ -1482,13 +1503,8 @@ async fn try_ratchet_seal_checked(
         expected_epoch,
         host_deadline,
         &me,
-        veil_e2e::PeerRatchetKeys {
-            node_id: &cert.node_id,
-            instance_id: &cert.instance_id,
-            mlkem_ek: &cert.mlkem_ek,
-            ratchet_pk: &cert.ratchet_x25519_pk,
-            authorized_until_unix: cert.valid_until_unix,
-        },
+        resolver,
+        &cert,
         data,
     )
     .await
@@ -1497,10 +1513,11 @@ async fn try_ratchet_seal_checked(
         Err(
             veil_e2e::RatchetSpliceError::HostReservationRequired
             | veil_e2e::RatchetSpliceError::HostPublicationClosed,
-        ) => Err(()),
-        Err(veil_e2e::RatchetSpliceError::CertificateExpired { .. }) if expected_epoch != 0 => {
-            Err(())
-        }
+        ) => Err(ipc_send_err::RATCHET_NOT_DURABLE),
+        Err(
+            veil_e2e::RatchetSpliceError::CertificateTimeUnavailable
+            | veil_e2e::RatchetSpliceError::CertificateExpired { .. },
+        ) => Err(ipc_send_err::NO_E2E_KEY),
         Err(e) => {
             log::debug!(
                 "ratchet.seal_failed dst={} {e}",
@@ -1870,14 +1887,18 @@ async fn handle_ipc_send_inner(
             .is_none()
         && ctx.ratchet.as_ref().is_some_and(|ratchet| {
             ratchet.identity().is_some()
-                && (ratchet
-                    .verified_pairing_for_device(&send.dst_node_id, veil_util::unix_secs_now_u64())
-                    .is_some()
-                    || ctx
-                        .mlkem_ek_resolver
-                        .as_deref()
-                        .and_then(|resolver| resolver.identity_hint_for_device(&send.dst_node_id))
-                        .is_some())
+                && ctx.mlkem_ek_resolver.as_deref().is_some_and(|resolver| {
+                    resolver
+                        .cached_certificate_time(veil_util::unix_secs_now_u64())
+                        .is_some_and(|time| {
+                            ratchet
+                                .verified_pairing_for_device(&send.dst_node_id, *time.end())
+                                .is_some()
+                        })
+                        || resolver
+                            .identity_hint_for_device(&send.dst_node_id)
+                            .is_some()
+                })
         });
 
     // THE PATH BEFORE THE SEAL. A ratchet seal spends a step of the sending
@@ -2092,7 +2113,7 @@ async fn handle_ipc_send_inner(
                 .await
                 {
                     Ok(sealed) => sealed,
-                    Err(()) => return (*device, false, ipc_send_err::RATCHET_NOT_DURABLE, 0),
+                    Err(code) => return (*device, false, code, 0),
                 };
                 let seal_ms = seal_started.elapsed().as_millis();
                 if !device_matches_identity(ctx, device, &request.dst_node_id) {
@@ -2290,7 +2311,7 @@ async fn handle_ipc_send_inner(
         .await
         {
             Ok(sealed) => sealed,
-            Err(()) => return app_send_error(sink, ipc_send_err::RATCHET_NOT_DURABLE).await,
+            Err(code) => return app_send_error(sink, code).await,
         }
     } else {
         None
@@ -2704,10 +2725,14 @@ async fn handle_ipc_send_inner(
                     // Only while its owner still vouches for it; an expired
                     // one is a miss, and a miss walks the DHT for a current
                     // certificate (report20 V18-M12).
-                    let now_unix = veil_util::unix_secs_now_u64();
+                    let resolver = ctx.mlkem_ek_resolver.as_deref();
                     let mut recipient_ek = rlock!(keys)
                         .get(&send.dst_node_id)
-                        .and_then(|(key, _)| key.usable_at(now_unix).map(<[u8]>::to_vec));
+                        .filter(|(key, _)| key.valid_until_unix.is_none() || resolver.is_none())
+                        .and_then(|(key, _)| {
+                            key.usable_at(veil_util::unix_secs_now_u64())
+                                .map(<[u8]>::to_vec)
+                        });
                     timing.fallback_key_status.set(if recipient_ek.is_some() {
                         "cached"
                     } else {
@@ -2734,11 +2759,10 @@ async fn handle_ipc_send_inner(
                         // stale after key rotation this copy merely fails to
                         // decrypt, while the parallel ordinary/durable lane
                         // performs the full fresh resolve and retries.
-                        recipient_ek = if relay_control_compat {
-                            resolver.resolve_ek_cached(send.dst_node_id)
-                        } else {
-                            resolver.resolve_ek(send.dst_node_id).await
-                        };
+                        recipient_ek = resolver.resolve_ek_cached(send.dst_node_id);
+                        if !relay_control_compat && recipient_ek.is_none() {
+                            recipient_ek = resolver.resolve_ek(send.dst_node_id).await;
+                        }
                         timing.fallback_key_status.set(if recipient_ek.is_some() {
                             "resolved"
                         } else {
@@ -4635,6 +4659,105 @@ mod ratchet_send_tests {
         }
     }
 
+    struct WitnessedCert {
+        cert: VerifiedPeerCert,
+        time: Option<std::ops::RangeInclusive<u64>>,
+    }
+
+    impl MlKemEkResolver for WitnessedCert {
+        fn cached_certificate_time(&self, _: u64) -> Option<std::ops::RangeInclusive<u64>> {
+            self.time.clone()
+        }
+
+        fn resolve_cert_cached(&self, target: [u8; 32]) -> Option<VerifiedPeerCert> {
+            // Deliberately hand out the cached row even at the boundary. The
+            // last check before consuming ratchet state must stand on its own.
+            (target == self.cert.node_id).then(|| self.cert.clone())
+        }
+
+        fn resolve_cert(
+            &self,
+            target: [u8; 32],
+        ) -> std::pin::Pin<
+            Box<dyn std::future::Future<Output = Option<VerifiedPeerCert>> + Send + '_>,
+        > {
+            Box::pin(async move { self.resolve_cert_cached(target) })
+        }
+    }
+
+    #[tokio::test]
+    async fn direct_and_relay_seals_require_the_whole_witnessed_certificate_window() {
+        let wall = veil_util::unix_secs_now_u64();
+        let decade = 10 * 365 * 24 * 60 * 60;
+        for live in [PEER, RELAY] {
+            for trusted in [wall - decade, wall + decade] {
+                let mut fx = fixture(vec![live]);
+                let cert = VerifiedPeerCert {
+                    valid_from_unix: trusted - 60,
+                    valid_until_unix: trusted + 60,
+                    ..fx.certs.resolve_cert_cached(PEER).unwrap()
+                };
+                fx.certs = Arc::new(WitnessedCert {
+                    cert: cert.clone(),
+                    time: Some(trusted - 1..=trusted + 1),
+                });
+
+                let message = payload(false, b"witnessed certificate");
+                let (tx, mut rx) = mpsc::channel(2);
+                handle_ipc_send(&mut SendReply::Offloop(tx), &message, &fx.ctx(true))
+                    .await
+                    .unwrap();
+                assert!(rx.try_recv().is_err(), "unexpected send refusal");
+                let sent = fx.taken();
+                let [(destination, frame)] = sent.as_slice() else {
+                    panic!("expected exactly one sealed frame");
+                };
+                assert_eq!(*destination, live);
+                let body = &frame[veil_proto::HEADER_SIZE..];
+                let encrypted = if live == PEER {
+                    veil_proto::app::AppSendPayload::decode(body)
+                        .unwrap()
+                        .data
+                        .to_vec()
+                } else {
+                    veil_proto::delivery::ForwardPayload::decode(body)
+                        .unwrap()
+                        .envelope
+                        .payload
+                };
+                let received = fx.peer.open_payload(&ME, &encrypted, wall).unwrap();
+                assert!(received.authenticated);
+                assert_eq!(received.plaintext, b"witnessed certificate");
+
+                let key = fx.me.store.keys()[0];
+                let position = fx.me.store.send_position(&key);
+                for time in [
+                    None,
+                    Some(cert.valid_from_unix - 1..=trusted),
+                    Some(trusted..=cert.valid_until_unix + 1),
+                ] {
+                    fx.certs = Arc::new(WitnessedCert {
+                        cert: cert.clone(),
+                        time,
+                    });
+                    let (tx, mut rx) = mpsc::channel(2);
+                    handle_ipc_send(&mut SendReply::Offloop(tx), &message, &fx.ctx(true))
+                        .await
+                        .unwrap();
+                    let Some(crate::server::LoopReply::Frame(refusal)) = rx.recv().await else {
+                        panic!("missing key refusal");
+                    };
+                    assert_eq!(
+                        refusal,
+                        crate::frame_io::encode_send_error(0, ipc_send_err::NO_E2E_KEY)
+                    );
+                    assert!(fx.taken().is_empty());
+                    assert_eq!(fx.me.store.send_position(&key), position);
+                }
+            }
+        }
+    }
+
     #[tokio::test]
     async fn current_own_device_document_overrides_a_pre_link_session_identity() {
         let mut fx = fixture(vec![RELAY]);
@@ -4649,6 +4772,7 @@ mod ratchet_send_tests {
             mlkem_ek: peer_ring.current_ek().to_vec(),
             ratchet_x25519_pk: peer_ring.current_ratchet_pk(),
             cert_version: 1,
+            valid_from_unix: 0,
             valid_until_unix: u64::MAX,
         }));
         let mut ctx = fx.ctx(true);
@@ -4820,6 +4944,7 @@ mod ratchet_send_tests {
             mlkem_ek: peer_ring.current_ek().to_vec(),
             ratchet_x25519_pk: peer_ring.current_ratchet_pk(),
             cert_version: 1,
+            valid_from_unix: 0,
             valid_until_unix: u64::MAX,
         };
         let route_cache = RwLock::new(veil_routing::RouteCache::new(
@@ -5003,6 +5128,7 @@ mod ratchet_send_tests {
             mlkem_ek: peer_ring.current_ek().to_vec(),
             ratchet_x25519_pk: peer_ring.current_ratchet_pk(),
             cert_version: 1,
+            valid_from_unix: 0,
             valid_until_unix: u64::MAX,
         };
         let sibling_row = veil_types::VerifiedPeerCert {
@@ -5011,6 +5137,7 @@ mod ratchet_send_tests {
             mlkem_ek: sibling_ring.current_ek().to_vec(),
             ratchet_x25519_pk: sibling_ring.current_ratchet_pk(),
             cert_version: 1,
+            valid_from_unix: 0,
             valid_until_unix: u64::MAX,
         };
         let my_ratchet_pk = fx.me.seed_ring.read().expect("ring").current_ratchet_pk();
@@ -7795,6 +7922,7 @@ mod ratchet_send_tests {
                 mlkem_ek: ring.current_ek().to_vec(),
                 ratchet_x25519_pk: ring.current_ratchet_pk(),
                 cert_version: 1,
+                valid_from_unix: 0,
                 valid_until_unix: u64::MAX,
             }
         };

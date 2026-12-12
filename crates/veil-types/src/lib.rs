@@ -440,7 +440,23 @@ impl KeyLookupFailureCounts {
     }
 }
 
+pub type CertificateTimeFuture<'a> = std::pin::Pin<
+    Box<dyn std::future::Future<Output = Option<std::ops::RangeInclusive<u64>>> + Send + 'a>,
+>;
+
 pub trait MlKemEkResolver: Send + Sync {
+    /// Time for certificate authorization only. With a configured witness
+    /// source a cache miss carries no authority to use the host clock.
+    fn cached_certificate_time(&self, local_unix: u64) -> Option<std::ops::RangeInclusive<u64>> {
+        Some(local_unix..=local_unix)
+    }
+
+    /// Refresh the witness cache on demand for a reliable send.
+    fn refresh_certificate_time(&self, local_unix: u64) -> CertificateTimeFuture<'_> {
+        let time = self.cached_certificate_time(local_unix);
+        Box::pin(async move { time })
+    }
+
     /// Optional lifetime counters of this resolver, not the outcome of the
     /// current send. Concurrent lookups may contribute to the snapshot.
     fn key_lookup_failure_counts(&self) -> Option<KeyLookupFailureCounts> {
@@ -588,6 +604,8 @@ pub struct VerifiedPeerCert {
     pub ratchet_x25519_pk: [u8; 32],
     /// Monotonic rotation counter, for choosing between replicas.
     pub cert_version: u64,
+    /// Earliest instant covered by the certificate and its delegation.
+    pub valid_from_unix: u64,
     /// When the certificate this row was built from stops vouching for the
     /// key — already clipped to the delegation and document behind it.
     ///

@@ -2972,11 +2972,24 @@ fn to_peer_cert(cert: VerifiedMlkemCert) -> veil_types::VerifiedPeerCert {
         mlkem_ek: cert.mlkem_pubkey,
         ratchet_x25519_pk: cert.ratchet_x25519_pubkey,
         cert_version: cert.cert_version,
+        valid_from_unix: cert.valid_from_unix,
         valid_until_unix: cert.valid_until_unix,
     }
 }
 
 impl MlKemEkResolver for DhtMlKemEkResolver {
+    fn cached_certificate_time(&self, _local_unix: u64) -> Option<std::ops::RangeInclusive<u64>> {
+        let time = self.cached_time()?;
+        Some(time.earliest_unix..=time.latest_unix)
+    }
+
+    fn refresh_certificate_time(&self, _local_unix: u64) -> veil_types::CertificateTimeFuture<'_> {
+        Box::pin(async {
+            let time = self.current_time().await?;
+            Some(time.earliest_unix..=time.latest_unix)
+        })
+    }
+
     fn key_lookup_failure_counts(&self) -> Option<KeyLookupFailureCounts> {
         let get = |stage: KeyLookupFailure| {
             self.key_lookup_failures[stage as usize].load(Ordering::Relaxed)
