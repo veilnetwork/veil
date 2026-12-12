@@ -1688,4 +1688,48 @@ mod tests {
         let err = verify_identity_proof_frame(&body, &eph_pk, now + 301).unwrap_err();
         assert!(matches!(err, FrameProofError::Verify(_)), "{err:?}");
     }
+
+    #[test]
+    fn session_proof_checks_both_keys_and_delegation_dates() {
+        use crate::verify::{
+            FrameProofError, ProofVerifyError, TIME_VALIDITY_SKEW_SECS,
+            session_identity_proof_challenge, verify_identity_proof_frame,
+            verify_session_identity_proof_frame,
+        };
+        let (out, sk) = fresh_identity();
+        let key = &out.document.identity_keys[0];
+        let now = key.valid_from_unix;
+        let sender = veil_crypto::kex::generate_ephemeral().public_key;
+        let recipient = veil_crypto::kex::generate_ephemeral().public_key;
+        let another_recipient = veil_crypto::kex::generate_ephemeral().public_key;
+        let challenge = session_identity_proof_challenge(&sender, &recipient);
+        let proof = sign_identity_proof(&out.document, 0, &sk, challenge, 0, 0).unwrap();
+        let body = proof.encode();
+        let verify = |when| verify_session_identity_proof_frame(&body, &sender, &recipient, when);
+        assert_eq!(verify(now).unwrap().active_device_id, key.device_id);
+        assert!(verify(key.valid_until_unix).is_ok());
+        assert!(matches!(
+            verify(key.valid_until_unix + 1),
+            Err(FrameProofError::Verify(ProofVerifyError::KeyExpired { .. }))
+        ));
+        assert!(matches!(
+            verify(now - TIME_VALIDITY_SKEW_SECS - 1),
+            Err(FrameProofError::Verify(
+                ProofVerifyError::KeyNotYetValid { .. }
+            ))
+        ));
+        for (remote, local) in [(&sender, &another_recipient), (&recipient, &sender)] {
+            assert!(matches!(
+                verify_session_identity_proof_frame(&body, remote, local, now),
+                Err(FrameProofError::InvalidSessionBinding)
+            ));
+        }
+        let legacy = build_proof_frame_body(&out, &sk, sender, now);
+        assert!(verify_identity_proof_frame(&legacy, &sender, now).is_ok());
+        assert!(matches!(
+            verify_session_identity_proof_frame(&legacy, &sender, &recipient, now),
+            Err(FrameProofError::InvalidSessionBinding)
+        ));
+        assert!(verify_identity_proof_frame(&body, &sender, now).is_err());
+    }
 }

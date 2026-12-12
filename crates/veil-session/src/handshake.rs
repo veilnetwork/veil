@@ -113,7 +113,10 @@ impl<T: LocalHandshakeIdentity + ?Sized> LocalHandshakeIdentity for std::sync::A
 use crate::manager::RemoteRole;
 use veil_identity::{
     sovereign::SovereignIdentity,
-    verify::{ValidatedIdentity, verify_identity_proof_frame},
+    verify::{
+        ValidatedIdentity, session_identity_proof_challenge, verify_identity_proof_frame,
+        verify_session_identity_proof_frame,
+    },
 };
 
 // ── sovereign-identity handshake context ────────────────────────
@@ -137,9 +140,8 @@ use veil_identity::{
 /// the exchange automatically.
 pub struct SovereignHandshakeCtx<'a> {
     pub sovereign: &'a SovereignIdentity,
-    /// Canonical `now` the handshake uses for proof freshness checks
-    /// and for stamping the proof's `valid_until`. Injected so tests
-    /// can pin clock state.
+    /// Calendar used for signed delegation validity and legacy proof dates.
+    /// Injected so tests can pin clock state.
     pub now_unix_secs: u64,
 
     /// local ML-KEM-768 decapsulation seed.
@@ -1205,6 +1207,7 @@ fn local_capabilities(
     // the bit will trigger the IdentityProof-frame exchange below.
     if sovereign_ctx.is_some() {
         caps.flags |= cap_flags::SUPPORTS_SOVEREIGN_IDENTITY;
+        caps.extra_flags3 |= veil_proto::session::cap_extra_flags3::SUPPORTS_SESSION_IDENTITY_PROOF;
     }
     // advertise ANONYMITY_RELAY iff the operator opted in
     // via `[anonymity].relay_capable = true`. Without the bit set
@@ -1487,10 +1490,8 @@ where
 
     //IDENTITY_PROOF ----------------------------------------
     // Exchanged iff BOTH sides advertised SUPPORTS_SOVEREIGN_IDENTITY.
-    // Emits this side's IdentityProof bound to `local_pubkey_bytes` (the
-    // KA ephemeral pk), and verifies the peer's against `remote_pubkey`
-    // (cross-checks proof.ephemeral_x25519_pk == KA pk, runs full cert
-    // chain + freshness + local-cache revocation ladder).
+    // Both capable peers bind the proof to the fresh pair of KA keys. The
+    // legacy exchange binds to the sender's key and applies proof dates.
     let validated_sovereign_identity = if caps.sovereign_identity_negotiated(&remote_capabilities) {
         let ctx = sovereign_ctx.ok_or_else(|| {
             HandshakeError(format!(
@@ -1498,13 +1499,26 @@ where
                  but no local SovereignIdentity material was provided"
             ))
         })?;
-        // 1. Sign + send our proof bound to the local KA ephemeral pk.
+        // 1. Sign + send the proof in the negotiated mode. Capability
+        // negotiation is covered by the final transcript confirmation.
         let now = ctx.now_unix_secs;
-        let valid_until = now + 300;
-        let freshness_hour = (now / 3600) as u32;
+        let session_proof = caps.session_identity_proof_negotiated(&remote_capabilities);
+        let (challenge, valid_until, freshness_hour) = if session_proof {
+            (
+                session_identity_proof_challenge(&local_pubkey_bytes, &remote_pubkey),
+                0,
+                0,
+            )
+        } else {
+            (
+                local_pubkey_bytes,
+                now.saturating_add(300),
+                (now / 3600) as u32,
+            )
+        };
         let proof = ctx
             .sovereign
-            .sign_proof(local_pubkey_bytes, valid_until, freshness_hour)
+            .sign_proof(challenge, valid_until, freshness_hour)
             .map_err(|e| {
                 HandshakeError(format!(
                     "OVL1 IDENTITY_PROOF{label_suffix}: sign_proof failed: {e}"
@@ -1529,7 +1543,7 @@ where
         }
         local_transcript.update(&proof_wire);
 
-        // 2. Read + verify the peer's proof against the remote KA pk.
+        // 2. Read + verify the peer's proof in the same mode.
         let (hdr, body) = read_frame(stream).await?;
         if hdr.msg_type != SessionMsg::IdentityProof as u16 {
             return Err(HandshakeError(format!(
@@ -1548,7 +1562,12 @@ where
             );
         }
         remote_transcript.update(&body);
-        let validated = verify_identity_proof_frame(&body, &remote_pubkey, now).map_err(|e| {
+        let checked = if session_proof {
+            verify_session_identity_proof_frame(&body, &remote_pubkey, &local_pubkey_bytes, now)
+        } else {
+            verify_identity_proof_frame(&body, &remote_pubkey, now)
+        };
+        let validated = checked.map_err(|e| {
             HandshakeError(format!(
                 "OVL1 IDENTITY_PROOF{label_suffix}: peer proof rejected: {e}"
             ))
@@ -2613,104 +2632,93 @@ mod tests {
         let bob_id = *bob_sov.node_id();
         assert_ne!(alice_id, bob_id);
 
-        // Each side has its own revocation cache (node-level concern).
-
-        let now: u64 = 1_700_000_050;
-        let (a, b) = duplex(64 * 1024);
-
-        let alice_task = tokio::spawn(async move {
-            let mut stream = a;
-            // Alice answers with HER OWN key while claiming the IDENTITY's
-            // node_id — the shape the hash binding refuses and the delegation
-            // proof exists to establish.
-            let identity = device_identity(0xAA, alice_id);
-            let ctx = SovereignHandshakeCtx {
-                sovereign: &alice_sov,
-                now_unix_secs: now,
-                local_mlkem_dk_seed: None,
-            };
-            // alice = outbound (writes HELLO first).
+        async fn run(
+            mut stream: tokio::io::DuplexStream,
+            identity: &impl LocalHandshakeIdentity,
+            sovereign: &SovereignIdentity,
+            now: u64,
+            outbound: bool,
+        ) -> Result<OvlHandshakeResult> {
             perform_ovl1_handshake(
                 &mut stream,
-                &identity,
+                identity,
                 NodeRole::Core,
                 veil_cfg::DiscoveryMode::Public,
                 None,
                 None,
                 None,
-                Some([0u8; 32]),
+                outbound.then_some([0u8; 32]),
                 None,
                 None,
-                Some(ctx),
+                Some(SovereignHandshakeCtx {
+                    sovereign,
+                    now_unix_secs: now,
+                    local_mlkem_dk_seed: None,
+                }),
                 &[],
                 false,
-                true, // dht_service: a test node serves, like any default node
+                true,
                 None,
-                None, // P-Net: no network gate in test fixture
-                None, // S3: no peer_observed_addr in test fixture
+                None,
+                None,
             )
             .await
-            .expect("alice handshake ok")
-        });
+        }
 
-        let bob_task = tokio::spawn(async move {
-            let mut stream = b;
-            let identity = test_identity(0xBB);
-            let ctx = SovereignHandshakeCtx {
-                sovereign: &bob_sov,
-                now_unix_secs: now,
-                local_mlkem_dk_seed: None,
-            };
-            // bob = inbound (reads HELLO first).
-            perform_ovl1_handshake(
-                &mut stream,
-                &identity,
-                NodeRole::Core,
-                veil_cfg::DiscoveryMode::Public,
-                None,
-                None,
-                None,
-                None,
-                None,
-                None,
-                Some(ctx),
-                &[],
-                false,
-                true, // dht_service: a test node serves, like any default node
-                None,
-                None, // P-Net: no network gate in test fixture
-                None, // S3: no peer_observed_addr in test fixture
-            )
-            .await
-            .expect("bob handshake ok")
-        });
-
-        let (alice_res, bob_res) = tokio::join!(alice_task, bob_task);
-        let alice_res = alice_res.unwrap();
-        let bob_res = bob_res.unwrap();
-
-        // Each side advertised SUPPORTS_SOVEREIGN_IDENTITY.
-        assert!(alice_res.remote_capabilities.supports_sovereign_identity());
-        assert!(bob_res.remote_capabilities.supports_sovereign_identity());
-
-        // Each side has a verified peer identity. Alice must see Bob
-        // Bob must see Alice.
-        let alice_view = alice_res
-            .validated_sovereign_identity
-            .expect("alice sees bob");
-        let bob_view = bob_res
-            .validated_sovereign_identity
-            .expect("bob sees alice");
-        assert_eq!(alice_view.node_id, bob_id, "alice learns bob's node_id");
-        assert_eq!(bob_view.node_id, alice_id, "bob learns alice's node_id");
-
-        // Session keys still match — handshake completed the normal
-        // CONFIRM + ATTACH tail after the proof exchange.
-        assert_eq!(
-            alice_res.session_keys.session_id,
-            bob_res.session_keys.session_id
-        );
-        assert_eq!(alice_res.session_keys.tx_key, bob_res.session_keys.rx_key);
+        // The sender's transport key is distinct from its claimed identity.
+        let alice = device_identity(0xAA, alice_id);
+        let bob = test_identity(0xBB);
+        let now = 1_700_000_000u64 + 2 * 86_400;
+        for magnitude in [120i64, 300, 1800, 3600, 86_400, 365 * 86_400, 3650 * 86_400] {
+            for offset in [-magnitude, magnitude] {
+                let (a, b) = duplex(64 * 1024);
+                let bob_now = now.checked_add_signed(offset).unwrap();
+                let (alice_res, bob_res) =
+                    tokio::time::timeout(std::time::Duration::from_secs(5), async {
+                        tokio::join!(
+                            run(a, &alice, &alice_sov, now, true),
+                            run(b, &bob, &bob_sov, bob_now, false),
+                        )
+                    })
+                    .await
+                    .unwrap_or_else(|error| {
+                        panic!("handshake timed out at offset {offset}: {error}")
+                    });
+                if magnitude > 86_400 {
+                    let err = bob_res.unwrap_err();
+                    let reason = if offset < 0 {
+                        "future-dated delegation"
+                    } else {
+                        "delegation expired"
+                    };
+                    assert!(err.0.contains(reason), "offset {offset}: {err}");
+                    assert!(
+                        alice_res.is_err(),
+                        "peer accepted after delegation refusal at offset {offset}"
+                    );
+                    continue;
+                }
+                let alice_res =
+                    alice_res.unwrap_or_else(|err| panic!("alice offset {offset}: {err}"));
+                let bob_res = bob_res.unwrap_or_else(|err| panic!("bob offset {offset}: {err}"));
+                assert!(alice_res.remote_capabilities.supports_sovereign_identity());
+                assert!(bob_res.remote_capabilities.supports_sovereign_identity());
+                assert_eq!(
+                    alice_res.validated_sovereign_identity.unwrap().node_id,
+                    bob_id
+                );
+                assert_eq!(
+                    bob_res.validated_sovereign_identity.unwrap().node_id,
+                    alice_id
+                );
+                assert_eq!(
+                    alice_res.session_keys.session_id,
+                    bob_res.session_keys.session_id
+                );
+                assert_eq!(alice_res.session_keys.tx_key, bob_res.session_keys.rx_key);
+            }
+        }
+        std::fs::remove_dir_all(&base_dir).unwrap();
     }
 
     #[tokio::test]

@@ -578,6 +578,14 @@ pub fn verify_identity_proof(
     proof: &IdentityProof,
     now_unix_secs: u64,
 ) -> Result<ValidatedIdentity, ProofVerifyError> {
+    verify_identity_proof_with_freshness(proof, now_unix_secs, true)
+}
+
+fn verify_identity_proof_with_freshness(
+    proof: &IdentityProof,
+    now_unix_secs: u64,
+    verify_proof_calendar: bool,
+) -> Result<ValidatedIdentity, ProofVerifyError> {
     use veil_crypto::identity::compute_node_id;
 
     // 1. node_id binds to master_pubkey.
@@ -590,7 +598,7 @@ pub fn verify_identity_proof(
     }
 
     // 2. Validity window upper bound (proof itself).
-    if now_unix_secs > proof.proof_valid_until_unix {
+    if verify_proof_calendar && now_unix_secs > proof.proof_valid_until_unix {
         return Err(ProofVerifyError::Expired {
             now: now_unix_secs,
             valid_until: proof.proof_valid_until_unix,
@@ -616,7 +624,7 @@ pub fn verify_identity_proof(
     // 4'. Per-delegation lower bound.
     // Same legacy-zero handling as in `verify_identity_document`.
     if proof.key_valid_from_unix > 0
-        && now_unix_secs + TIME_VALIDITY_SKEW_SECS < proof.key_valid_from_unix
+        && now_unix_secs.saturating_add(TIME_VALIDITY_SKEW_SECS) < proof.key_valid_from_unix
     {
         return Err(ProofVerifyError::KeyNotYetValid {
             now: now_unix_secs,
@@ -640,7 +648,7 @@ pub fn verify_identity_proof(
     // Producers carrying `freshness_hour == 0` predate this field
     // (legacy / uninitialized) and are accepted silently — same
     // "0-as-sentinel" rule as the other lower-bound fields.
-    if proof.freshness_hour > 0 {
+    if verify_proof_calendar && proof.freshness_hour > 0 {
         let actual_hour = now_unix_secs / 3600;
         let declared_hour = proof.freshness_hour as u64;
         let drift = actual_hour.abs_diff(declared_hour);
@@ -819,6 +827,8 @@ pub enum FrameProofError {
          ephemeral_pubkey — proof is for a different session (possible replay)"
     )]
     EphemeralPkMismatch,
+    #[error("identity_proof frame: invalid session binding or calendar fields")]
+    InvalidSessionBinding,
     #[error("identity_proof frame: verifier rejected the proof: {0}")]
     Verify(#[from] ProofVerifyError),
 }
@@ -852,6 +862,40 @@ pub fn verify_identity_proof_frame(
 
     let validated = verify_identity_proof(&proof, now_unix_secs)?;
     Ok(validated)
+}
+
+/// Directional challenge for a negotiated session-bound identity proof.
+pub fn session_identity_proof_challenge(
+    sender_ephemeral_key: &[u8; 32],
+    recipient_ephemeral_key: &[u8; 32],
+) -> [u8; 32] {
+    let mut challenge = blake3::Hasher::new_derive_key("veil/ovl1/session-identity-proof/v1");
+    challenge.update(sender_ephemeral_key);
+    challenge.update(recipient_ephemeral_key);
+    *challenge.finalize().as_bytes()
+}
+
+/// Verify the proof for this handshake's key pair. The receiving node still
+/// checks the signed device delegation against its own protocol calendar.
+pub fn verify_session_identity_proof_frame(
+    body: &[u8],
+    sender_ephemeral_key: &[u8; 32],
+    recipient_ephemeral_key: &[u8; 32],
+    now_unix_secs: u64,
+) -> Result<ValidatedIdentity, FrameProofError> {
+    let proof = IdentityProof::decode(body)?;
+    if proof.proof_valid_until_unix != 0
+        || proof.freshness_hour != 0
+        || proof.ephemeral_x25519_pk
+            != session_identity_proof_challenge(sender_ephemeral_key, recipient_ephemeral_key)
+    {
+        return Err(FrameProofError::InvalidSessionBinding);
+    }
+    Ok(verify_identity_proof_with_freshness(
+        &proof,
+        now_unix_secs,
+        false,
+    )?)
 }
 
 // ── Tests ────────────────────────────────────────────────────────────────────

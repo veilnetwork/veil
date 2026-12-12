@@ -4,8 +4,7 @@
 //! counterpart can verify — **without** any DHT round-trip — that:
 //!
 //! 1. The peer owns the `identity_sk` matching the `identity_pubkey`
-//! (the peer signs the session's X25519 ephemeral pk with it →
-//! anti-MITM binding).
+//! (the peer signs the session's key-agreement challenge).
 //! 2. `identity_pubkey` is master-certified under `node_id` (the
 //! inline `master_sig` covers the same message shape that
 //! [`IdentityKey::certify_message`] produces in the full document).
@@ -41,12 +40,12 @@
 //! [..] master_sig_len u16 BE
 //! [..] master_sig bytes (master_sk.sign(certify_message))
 //!
-//! # Proof validity window + replay guard.
+//! # Legacy proof dates (both zero for session-bound proofs).
 //! [..] proof_valid_until_unix u64 BE
 //! [..] freshness_hour u32 BE (within FRESHNESS_HOUR_SKEW
 //! of now/3600)
 //!
-//! # Anti-MITM: identity_sk binds the session's X25519 ephemeral pk.
+//! # The signed challenge: sender key or directional hash of both keys.
 //! [..] ephemeral_x25519_pk [u8; 32]
 //! [..] ephemeral_sig_len u16 BE
 //! [..] ephemeral_sig bytes
@@ -66,9 +65,10 @@
 //! || ephemeral_x25519_pk (32 B)
 //! ```
 //!
-//! which binds the ephemeral key to this specific identity *and* to a
-//! bounded time window — a harvested proof cannot be replayed onto a
-//! different session or after expiry.
+//! Legacy peers use the sender key and the signed proof expiry.
+//! When both peers negotiate session binding, the challenge depends on
+//! both freshly generated keys. The signed delegation window still
+//! applies in both modes.
 //!
 //! [`IdentityKey::certify_message`]: super::identity_document::IdentityKey::certify_message
 //! [`IdentityDocument`]: super::identity_document::IdentityDocument
@@ -141,17 +141,15 @@ pub struct IdentityProof {
     /// message — lets the peer verify the cert chain inline.
     pub master_sig: Vec<u8>,
 
-    /// Upper bound of this proof's own validity window (set by signer
-    /// — typically `now + a few minutes`). After this timestamp, the
-    /// proof is rejected regardless of cert-chain validity.
+    /// Upper bound of a legacy proof's own validity window. Negotiated
+    /// session-bound proofs set this and `freshness_hour` to zero.
     pub proof_valid_until_unix: u64,
-    /// Replay-guard: hour bucket asserted by the signer (verifier
-    /// requires it to lie within `±FRESHNESS_HOUR_SKEW` of `now/3600`).
+    /// Unsigned calendar sanity check for legacy proofs.
     pub freshness_hour: u32,
 
-    /// Session X25519 ephemeral pk that the `identity_sk` signs. The
-    /// peer uses this to confirm the ephemeral pk observed in the
-    /// handshake transcript belongs to the claimed identity.
+    /// Sender's X25519 ephemeral key for legacy proofs. When both sides
+    /// negotiate session-bound proofs this carries the directional hash
+    /// of the sender and recipient ephemeral keys.
     pub ephemeral_x25519_pk: [u8; 32],
     /// Identity signature over `EPHEMERAL_SIG_CONTEXT || node_id
     /// || proof_valid_until_unix || ephemeral_x25519_pk`.

@@ -440,6 +440,8 @@ pub mod cap_extra_flags3 {
     pub const SUPPORTS_REDUCED_ROUTE_GOSSIP: u8 = 1 << 1;
     /// Receive compact keepalives for an authenticated direct receive circuit.
     pub const SUPPORTS_COMPACT_CIRCUIT_KEEPALIVE: u8 = 1 << 2;
+    /// Bind identity proofs to both fresh key-agreement keys.
+    pub const SUPPORTS_SESSION_IDENTITY_PROOF: u8 = 1 << 3;
 }
 
 #[cfg(test)]
@@ -668,6 +670,14 @@ impl CapabilitiesPayload {
     /// proof-frame exchange: `true` iff BOTH sides advertised support.
     pub fn sovereign_identity_negotiated(&self, peer: &CapabilitiesPayload) -> bool {
         self.supports_sovereign_identity() && peer.supports_sovereign_identity()
+    }
+
+    pub fn session_identity_proof_negotiated(&self, peer: &Self) -> bool {
+        self.sovereign_identity_negotiated(peer)
+            && self.extra_flags3
+                & peer.extra_flags3
+                & cap_extra_flags3::SUPPORTS_SESSION_IDENTITY_PROOF
+                != 0
     }
 
     /// does this peer advertise
@@ -2507,6 +2517,20 @@ mod tests {
                 .unwrap()
                 .supports_reduced_route_gossip()
         );
+    }
+
+    #[test]
+    fn session_identity_proof_requires_both_capabilities_on_both_sides() {
+        let mut current = CapabilitiesPayload::from_node_role(veil_types::NodeRole::Leaf);
+        current.flags |= cap_flags::SUPPORTS_SOVEREIGN_IDENTITY;
+        let legacy = current.clone();
+        current.extra_flags3 |= cap_extra_flags3::SUPPORTS_SESSION_IDENTITY_PROOF;
+        let decoded = CapabilitiesPayload::decode(&current.encode()).unwrap();
+        assert!(current.session_identity_proof_negotiated(&decoded));
+        assert!(!current.session_identity_proof_negotiated(&legacy));
+        assert!(!legacy.session_identity_proof_negotiated(&current));
+        current.flags &= !cap_flags::SUPPORTS_SOVEREIGN_IDENTITY;
+        assert!(!current.session_identity_proof_negotiated(&decoded));
     }
 
     #[test]
