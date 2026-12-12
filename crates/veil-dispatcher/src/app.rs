@@ -414,7 +414,6 @@ impl FrameDispatcher {
                     &envelope,
                     *node_id.as_bytes(),
                     chunk,
-                    veil_util::unix_secs_now_u64(),
                 );
                 if let crate::envelope_chunks::AddChunkResult::Complete(message) = result {
                     self.app_registry.route_ipc_deliver_from_device(

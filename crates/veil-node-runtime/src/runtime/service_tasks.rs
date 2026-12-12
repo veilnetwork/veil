@@ -1964,6 +1964,7 @@ impl NodeRuntime {
                             frames,
                             content_id,
                             attempt,
+                            expires_at,
                         } => {
                             let sealed = {
                                 let pending = lock!(pending_ack);
@@ -2007,6 +2008,7 @@ impl NodeRuntime {
                                     alternative_hop: reroute_hops.get(&dst_node_id).copied(),
                                     frames,
                                     attempt,
+                                    expires_at,
                                 };
                                 retries.push(
                                     async move {
@@ -2037,13 +2039,6 @@ impl NodeRuntime {
                                 else {
                                     continue;
                                 };
-                                if veil_util::unix_secs_now_u64()
-                                    > envelope
-                                        .created_at
-                                        .saturating_add(u64::from(envelope.ttl_secs))
-                                {
-                                    continue;
-                                }
                                 envelope.recipient
                             } else {
                                 veil_proto::recipient::Recipient::any(dst_node_id)

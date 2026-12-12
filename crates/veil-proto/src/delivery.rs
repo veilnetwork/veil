@@ -53,6 +53,36 @@ pub const MAX_TTL_SECS: u32 = 7 * 24 * 3600; // 604 800
 /// ```
 pub const DELIVERY_FLAG_REQUIRE_ACK: u32 = 0x8000_0000;
 
+/// Remaining local work budget after checking the legacy Unix envelope fields.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum EnvelopeLifetime {
+    Live(std::time::Duration),
+    Expired,
+    Future,
+    Invalid,
+}
+
+impl EnvelopeLifetime {
+    pub fn from_wire_time(
+        created_at: u64,
+        ttl_secs: u32,
+        earliest_unix: u64,
+        latest_unix: u64,
+    ) -> Self {
+        let ttl = u64::from(ttl_secs.min(MAX_TTL_SECS));
+        let Some(expires_at) = created_at.checked_add(ttl) else {
+            return Self::Invalid;
+        };
+        if created_at > earliest_unix.saturating_add(crate::budget::MAX_CLOCK_SKEW_SECS) {
+            return Self::Future;
+        }
+        match expires_at.checked_sub(latest_unix) {
+            Some(remaining) => Self::Live(std::time::Duration::from_secs(remaining.min(ttl))),
+            None => Self::Expired,
+        }
+    }
+}
+
 // ── DeliveryEnvelope wire-offset constants ────────────────────────────────────
 //
 // the recipient field is now the
@@ -339,6 +369,14 @@ pub struct ForwardPayload {
 }
 
 impl ForwardPayload {
+    /// Peek at legacy calendar fields without decrypting or copying the payload.
+    pub fn wire_time(buf: &[u8]) -> Result<(u64, u32), ProtoError> {
+        const NEXT_HOP_LEN: usize = 32;
+        let created_at = super::read_u64_be(buf, NEXT_HOP_LEN + OFFSET_CREATED_AT)?;
+        let ttl = super::read_u32_be(buf, NEXT_HOP_LEN + OFFSET_TTL_SECS)?;
+        Ok((created_at, ttl & !DELIVERY_FLAG_REQUIRE_ACK))
+    }
+
     /// Return whether the wire body is safe to carry on the lossy QUIC
     /// realtime lane without allocating or decrypting its envelope.
     ///
@@ -1144,6 +1182,31 @@ impl RelayPathPayload {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn envelope_lifetime_uses_the_bounded_calendar_interval() {
+        use std::time::Duration;
+        assert_eq!(
+            EnvelopeLifetime::from_wire_time(100, 30, 104, 106),
+            EnvelopeLifetime::Live(Duration::from_secs(24))
+        );
+        assert_eq!(
+            EnvelopeLifetime::from_wire_time(100, 30, 129, 131),
+            EnvelopeLifetime::Expired
+        );
+        assert_eq!(
+            EnvelopeLifetime::from_wire_time(401, 30, 100, 102),
+            EnvelopeLifetime::Future
+        );
+        assert_eq!(
+            EnvelopeLifetime::from_wire_time(105, 30, 100, 102),
+            EnvelopeLifetime::Live(Duration::from_secs(30))
+        );
+        assert_eq!(
+            EnvelopeLifetime::from_wire_time(u64::MAX - 1, 30, 100, 101),
+            EnvelopeLifetime::Invalid
+        );
+    }
 
     #[test]
     fn chunked_envelope_round_trip() {

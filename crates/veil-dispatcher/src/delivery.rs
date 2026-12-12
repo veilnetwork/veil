@@ -9,8 +9,8 @@ use veil_identity::publication_time::PublicationTimeInterval;
 use veil_proto::{
     codec::encode_header,
     delivery::{
-        DeliveryEnvelope, DeliveryStatusPayload, ForwardPayload, RecursiveRelayPayload,
-        delivery_status,
+        DeliveryEnvelope, DeliveryStatusPayload, EnvelopeLifetime, ForwardPayload,
+        RecursiveRelayPayload, delivery_status,
     },
     family::{DeliveryMsg, FrameFamily},
     header::FrameHeader,
@@ -596,8 +596,7 @@ impl FrameDispatcher {
     /// backpressure, a self-declared-hop-0 sanity check (defence-in-depth
     /// only — see the note at that block; the load-bearing sender gate is
     /// [`terminal_sender_provenance`] on the terminal path), hop-limit,
-    /// TTL + clock-skew sanity (overflow-safe via `saturating_add`), and
-    /// content-id dedup (zero-id rejected outright).
+    /// Bounded hops and content-id dedup after lifetime admission.
     ///
     /// Returns `Ok(relay_hops_out)` — the incremented hop counter the
     /// caller should stamp on its outgoing frame — or `Err(result)` with
@@ -675,24 +674,6 @@ impl FrameDispatcher {
             )));
         }
         let relay_hops_out = payload.relay_hops.saturating_add(1);
-
-        // TTL check: drop envelope if it has expired or has an implausible timestamp.
-        {
-            use veil_proto::budget::MAX_CLOCK_SKEW_SECS;
-            let now_secs = veil_util::unix_secs_now_u64();
-            if payload.envelope.created_at > now_secs.saturating_add(MAX_CLOCK_SKEW_SECS) {
-                return Err(DispatchResult::Violation(
-                    "DELIVERY_FORWARD: created_at too far in the future".to_owned(),
-                ));
-            }
-            let expires_at = payload
-                .envelope
-                .created_at
-                .saturating_add(payload.envelope.ttl_secs as u64);
-            if now_secs > expires_at {
-                return Err(DispatchResult::NoResponse);
-            }
-        }
 
         // Forward dedup. Legacy frames get one relay pass per terminal
         // content_id. New acknowledged frames carry a bounded delivery-attempt
@@ -1228,13 +1209,22 @@ impl FrameDispatcher {
         };
         let mut candidates = vec![peer];
         candidates.extend(rlock!(self.route_cache).lookup_all(&peer));
+        let Some(time) = self.receive_certificate_time(veil_util::unix_secs_now_u64()) else {
+            return;
+        };
         let sent = self.session_tx_registry.as_ref().is_some_and(|reg| {
             let guard = rlock!(reg);
             let send = |hop: &[u8; 32]| {
                 guard.send_to(
                     hop,
                     veil_proto::header::priority::INTERACTIVE,
-                    relayed_unopenable_frame(self.local_node_id, peer, *hop, &auth),
+                    relayed_unopenable_frame(
+                        self.local_node_id,
+                        peer,
+                        *hop,
+                        &auth,
+                        time.earliest_unix,
+                    ),
                 )
             };
             if send(via.as_bytes()) {
@@ -1301,6 +1291,10 @@ impl FrameDispatcher {
         peer_id: NodeId,
         traffic_class: u8,
     ) -> DispatchResult {
+        let envelope = &payload.envelope;
+        if let Err(result) = self.forward_lifetime(envelope.created_at, envelope.ttl_secs) {
+            return result;
+        }
         self.relay_forward_with_carrier(payload, peer_id, traffic_class, None, false)
     }
 
@@ -1745,11 +1739,14 @@ impl FrameDispatcher {
         // envelopes without the 1 MiB envelope-payload clone that `decode`
         // would perform.
         veil_session::frame_diag::note_chunk_body("receive", Some(&self.local_node_id), body);
-        if self.forward_ttl_already_expired(body) {
-            self.app_registry
-                .note_delivery_stage(Stage::ForwardExpired, 1);
-            return DispatchResult::NoResponse;
-        }
+        let (created_at, ttl) = match ForwardPayload::wire_time(body) {
+            Ok(time) => time,
+            Err(error) => return DispatchResult::Violation(format!("bad Forward: {error}")),
+        };
+        let lifetime = match self.forward_lifetime(created_at, ttl) {
+            Ok(lifetime) => lifetime,
+            Err(result) => return result,
+        };
 
         let payload = match ForwardPayload::decode(body) {
             Ok(p) => p,
@@ -1773,7 +1770,13 @@ impl FrameDispatcher {
         if self.is_local_delivery_recipient(&payload.envelope.recipient) {
             let reverse_peer = (carrier.is_none() && self.relay_delivery_acks.is_some())
                 .then_some(*peer_id.as_bytes());
-            self.terminal_deliver(payload.envelope, peer_id, reverse_peer, None);
+            if payload.envelope.payload.first()
+                == Some(&veil_proto::delivery::CHUNKED_ENVELOPE_MARKER)
+            {
+                self.handle_chunk_envelope(payload.envelope, peer_id, reverse_peer, lifetime);
+            } else {
+                self.terminal_deliver(payload.envelope, peer_id, reverse_peer, None);
+            }
             return DispatchResult::NoResponse;
         }
 
@@ -1786,53 +1789,54 @@ impl FrameDispatcher {
         self.relay_forward_with_carrier(payload, peer_id, traffic_class, carrier, lossy_retry)
     }
 
-    /// Peek the envelope's fixed-offset `created_at`+`ttl_secs` without
-    /// allocating and return `true` iff it is already expired. Saves a full
-    /// envelope-payload memcpy when a flood of stale frames arrives.
-    fn forward_ttl_already_expired(&self, body: &[u8]) -> bool {
-        use veil_proto::delivery::{DELIVERY_FLAG_REQUIRE_ACK, OFFSET_CREATED_AT, OFFSET_TTL_SECS};
-        // ForwardPayload = next_hop_node_id(32) || envelope, so the envelope's
-        // fixed fields live at body[32 + OFFSET_*].
-        const HDR: usize = 32;
-        if body.len() < HDR + OFFSET_TTL_SECS + 4 {
-            return false;
-        }
-        let Ok(created) =
-            <[u8; 8]>::try_from(&body[HDR + OFFSET_CREATED_AT..HDR + OFFSET_CREATED_AT + 8])
-        else {
-            return false;
-        };
-        let Ok(ttl_wire) =
-            <[u8; 4]>::try_from(&body[HDR + OFFSET_TTL_SECS..HDR + OFFSET_TTL_SECS + 4])
-        else {
-            return false;
-        };
-        let created_at = u64::from_be_bytes(created);
-        let ttl_secs = u32::from_be_bytes(ttl_wire) & !DELIVERY_FLAG_REQUIRE_ACK;
-        let now = veil_util::unix_secs_now_u64();
-        let expired = now > created_at.saturating_add(ttl_secs as u64);
-        if expired && veil_session::rt_trace::rt_trace_enabled() {
-            // Generic opaque-envelope diagnostic, not a traffic classifier.
-            // Logarithmic sampling bounds work even for a flood of stale frames.
-            use std::sync::atomic::{AtomicU64, Ordering};
-            static EXPIRED: AtomicU64 = AtomicU64::new(0);
-            let count = EXPIRED.fetch_add(1, Ordering::Relaxed).saturating_add(1);
-            if count.is_power_of_two() {
-                log::info!(
-                    "delivery.rt_trace.forward_expired count={count} age_secs={} ttl_secs={ttl_secs}",
-                    now.saturating_sub(created_at),
-                );
+    /// Convert the legacy wire lifetime to a local budget before reserving
+    /// relay, dedup or reassembly state. Calendar skew alone earns no strike.
+    #[allow(clippy::result_large_err)]
+    fn forward_lifetime(
+        &self,
+        created_at: u64,
+        ttl_secs: u32,
+    ) -> Result<std::time::Duration, DispatchResult> {
+        use veil_proto::ipc::DeliveryDiagnosticStage as Stage;
+        let time = self
+            .receive_certificate_time(veil_util::unix_secs_now_u64())
+            .ok_or(DispatchResult::NoResponse)?;
+        let lifetime = EnvelopeLifetime::from_wire_time(
+            created_at,
+            ttl_secs,
+            time.earliest_unix,
+            time.latest_unix,
+        );
+        match lifetime {
+            EnvelopeLifetime::Live(remaining) => Ok(remaining),
+            EnvelopeLifetime::Invalid => Err(DispatchResult::Violation(
+                "Forward: invalid lifetime".into(),
+            )),
+            EnvelopeLifetime::Future => {
+                self.app_registry
+                    .note_delivery_stage(Stage::ForwardExpired, 1);
+                Err(DispatchResult::NoResponse)
+            }
+            EnvelopeLifetime::Expired => {
+                self.app_registry
+                    .note_delivery_stage(Stage::ForwardExpired, 1);
+                if veil_session::rt_trace::rt_trace_enabled() {
+                    use std::sync::atomic::{AtomicU64, Ordering};
+                    static EXPIRED: AtomicU64 = AtomicU64::new(0);
+                    let count = EXPIRED.fetch_add(1, Ordering::Relaxed).saturating_add(1);
+                    if count.is_power_of_two() {
+                        log::info!(
+                            "delivery.rt_trace.forward_expired count={count} age_secs={} ttl_secs={ttl_secs}",
+                            time.latest_unix.saturating_sub(created_at),
+                        );
+                    }
+                }
+                Err(DispatchResult::NoResponse)
             }
         }
-        expired
     }
 
-    /// Terminal delivery of a `DeliveryEnvelope` addressed to this node. Handles
-    /// (a) relay-chunked envelopes — accumulated in the reassembler until the
-    /// whole message arrives, then re-entered here as the reconstructed original
-    /// envelope — and (b) ordinary envelopes — deduped, E2E-decrypted, delivered
-    /// to the addressed app, and ACKed. Called both from `handle_delivery_forward`
-    /// (a Forward addressed to us) and from chunk reassembly on completion.
+    /// Deliver an ordinary or reassembled envelope that passed ingress.
     fn terminal_deliver(
         &self,
         envelope: DeliveryEnvelope,
@@ -1840,15 +1844,6 @@ impl FrameDispatcher {
         reverse_peer: Option<NodeIdBytes>,
         chunk_receipt: Option<&ChunkReceiptBinding>,
     ) -> TerminalAdmission {
-        // Relay-chunked piece? Divert to reassembly. Only the reassembled
-        // ORIGINAL envelope (payload no longer chunk-marked) proceeds below, so
-        // app_id/endpoint_id/E2E/ACK semantics are preserved instead of being
-        // flattened into an epidemic broadcast.
-        if envelope.payload.first() == Some(&veil_proto::delivery::CHUNKED_ENVELOPE_MARKER) {
-            self.handle_chunk_envelope(envelope, peer_id, reverse_peer);
-            return TerminalAdmission::Complete;
-        }
-
         use veil_proto::ipc::DeliveryDiagnosticStage as Stage;
         self.app_registry
             .note_delivery_stage(Stage::TerminalReceived, 1);
@@ -2116,6 +2111,7 @@ impl FrameDispatcher {
         envelope: DeliveryEnvelope,
         peer_id: NodeId,
         reverse_peer: Option<NodeIdBytes>,
+        lifetime: std::time::Duration,
     ) {
         use crate::envelope_chunks::AddChunkResult;
         use veil_proto::delivery::ChunkedEnvelopePayload;
@@ -2128,12 +2124,11 @@ impl FrameDispatcher {
             }
         };
         let transfer_id = chunk.transfer_id;
-        let now = veil_util::unix_secs_now_u64();
         let (result, receipt) = lock!(self.chunk_reassembler).add_forward(
             &envelope,
             *peer_id.as_bytes(),
             chunk,
-            now,
+            lifetime,
             reverse_peer.is_some(),
         );
         match result {
@@ -2902,6 +2897,7 @@ pub(crate) fn relayed_unopenable_frame(
     peer: [u8; 32],
     next_hop: [u8; 32],
     auth: &veil_proto::AuthAppDeliver,
+    created_at: u64,
 ) -> Vec<u8> {
     use rand_core::RngCore;
     let mut content_id = [0u8; 32];
@@ -2915,7 +2911,7 @@ pub(crate) fn relayed_unopenable_frame(
             app_id: veil_proto::RATCHET_UNOPENABLE_APP_ID,
             endpoint_id: 0,
             content_id,
-            created_at: veil_util::unix_secs_now_u64(),
+            created_at,
             ttl_secs: 30,
             payload: auth.encode(),
             trace_id: 0,
@@ -5829,6 +5825,14 @@ mod ratchet_terminal_tests {
         content_id: [u8; 32],
         payload: Vec<u8>,
     ) -> (veil_proto::header::FrameHeader, Vec<u8>) {
+        forward_frame_at(content_id, payload, veil_util::unix_secs_now_u64())
+    }
+
+    fn forward_frame_at(
+        content_id: [u8; 32],
+        payload: Vec<u8>,
+        created_at: u64,
+    ) -> (veil_proto::header::FrameHeader, Vec<u8>) {
         use veil_proto::delivery::{DeliveryEnvelope, ForwardPayload};
         use veil_proto::family::{DeliveryMsg, FrameFamily};
         use veil_proto::header::FrameHeader;
@@ -5840,7 +5844,7 @@ mod ratchet_terminal_tests {
             app_id: APP,
             endpoint_id: ENDPOINT,
             content_id,
-            created_at: veil_util::unix_secs_now_u64(),
+            created_at,
             ttl_secs: 3600,
             payload,
             trace_id: 0,
@@ -6403,6 +6407,16 @@ mod ratchet_terminal_tests {
     }
 
     fn deliver_sealed(disp: &FrameDispatcher, direct: bool, id: u8, payload: Vec<u8>) {
+        deliver_sealed_at(disp, direct, id, payload, veil_util::unix_secs_now_u64());
+    }
+
+    fn deliver_sealed_at(
+        disp: &FrameDispatcher,
+        direct: bool,
+        id: u8,
+        payload: Vec<u8>,
+        created_at: u64,
+    ) {
         if direct {
             let body = veil_proto::app::AppSendPayload {
                 src_app_id: [0xA1; 32],
@@ -6418,7 +6432,7 @@ mod ratchet_terminal_tests {
             hdr.body_len = body.len() as u32;
             disp.dispatch(&hdr, &body, NodeId::from(ALICE));
         } else {
-            let (hdr, body) = forward_frame([id; 32], payload);
+            let (hdr, body) = forward_frame_at([id; 32], payload, created_at);
             disp.dispatch(&hdr, &body, NodeId::from(RELAY));
         }
     }
@@ -6472,7 +6486,7 @@ mod ratchet_terminal_tests {
                 Arc::make_mut(&mut disp.crypto).publication_time = Some(Arc::clone(&source));
                 let payload = seal(&alice, &bob, b"cold receive");
                 for _ in 0..4 {
-                    deliver_sealed(&disp, direct, 0xE2, payload.clone());
+                    deliver_sealed_at(&disp, direct, 0xE2, payload.clone(), trusted);
                 }
                 assert!(take(&mut rx).is_none());
                 assert!(bob.runtime.store.is_empty());
@@ -6489,12 +6503,40 @@ mod ratchet_terminal_tests {
 
                 // Retry the exact same ciphertext and content ID. A lost
                 // witness sample must not spend any ratchet or dedup state.
-                deliver_sealed(&disp, direct, 0xE2, payload);
+                deliver_sealed_at(&disp, direct, 0xE2, payload, trusted);
                 let (_, provenance, data) = take(&mut rx).expect("cold frame became deliverable");
                 assert_eq!(provenance, SenderProvenance::Signed);
                 assert_eq!(data, b"cold receive");
 
-                deliver_sealed(&disp, direct, 0xE3, seal(&alice, &bob, b"held receive"));
+                let held = seal(&alice, &bob, b"held receive");
+                if direct {
+                    deliver_sealed(&disp, true, 0xE3, held);
+                } else {
+                    let mut relay = crate::make_test_dispatcher(veil_cfg::NodeRole::Core);
+                    relay.local_node_id = RELAY;
+                    Arc::make_mut(&mut relay.crypto).publication_time = Some(Arc::clone(&source));
+                    let mut tx = veil_session::SessionTxRegistry::new();
+                    let mut egress = tx.register(BOB);
+                    relay.session_tx_registry = Some(Arc::new(RwLock::new(tx)));
+                    for timestamp in [trusted - 3601, trusted + 301] {
+                        let (header, bytes) = forward_frame_at([0xE3; 32], held.clone(), timestamp);
+                        let result = relay.dispatch(&header, &bytes, NodeId::from(ALICE));
+                        assert!(matches!(result, DispatchResult::NoResponse));
+                        assert!(
+                            egress.try_recv().is_err(),
+                            "out-of-window envelope reached egress"
+                        );
+                    }
+                    let (header, bytes) = forward_frame_at([0xE3; 32], held, trusted);
+                    relay.dispatch(&header, &bytes, NodeId::from(ALICE));
+                    let (_, frame) = egress.try_recv().expect("relay uses the verified calendar");
+                    let header = veil_proto::codec::decode_header(&frame).unwrap();
+                    disp.dispatch(
+                        &header,
+                        &frame[veil_proto::HEADER_SIZE..],
+                        NodeId::from(RELAY),
+                    );
+                }
                 let (_, provenance, data) = take(&mut rx).expect("held conversation still works");
                 assert_eq!(provenance, SenderProvenance::Signed);
                 assert_eq!(data, b"held receive");
@@ -6514,7 +6556,13 @@ mod ratchet_terminal_tests {
                             validity,
                             Some(ALICE),
                         );
-                    deliver_sealed(&disp, direct, id, seal(&alice, &bob, b"outside window"));
+                    deliver_sealed_at(
+                        &disp,
+                        direct,
+                        id,
+                        seal(&alice, &bob, b"outside window"),
+                        trusted,
+                    );
                     let (_, provenance, _) = take(&mut rx).expect("only transport provenance");
                     assert_ne!(provenance, SenderProvenance::Signed);
                 }
@@ -7418,7 +7466,8 @@ mod ratchet_terminal_tests {
         *lock!(disp.auth_deliver_tx) = Some(tx);
         let deliver = |auth: &veil_proto::AuthAppDeliver| {
             // Built by the same function the replying side uses, from Alice.
-            let bytes = relayed_unopenable_frame(ALICE, BOB, BOB, auth);
+            let bytes =
+                relayed_unopenable_frame(ALICE, BOB, BOB, auth, veil_util::unix_secs_now_u64());
             let hdr = veil_proto::codec::decode_header(&bytes).expect("header");
             disp.dispatch(
                 &hdr,

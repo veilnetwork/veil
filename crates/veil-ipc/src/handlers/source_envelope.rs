@@ -319,6 +319,9 @@ pub(super) async fn admit_direct_sealed(
         Some(_) => return DirectAdmission::Missing,
         None => veil_proto::recipient::Recipient::any(device),
     };
+    let Some(created_at) = ctx.envelope_timestamp(deadline, false).await else {
+        return DirectAdmission::Rejected;
+    };
     let mut content_id = [0; 32];
     rand_core::OsRng.fill_bytes(&mut content_id);
     let envelope = DeliveryEnvelope {
@@ -328,7 +331,7 @@ pub(super) async fn admit_direct_sealed(
         app_id: send.app_id,
         endpoint_id: send.endpoint_id,
         content_id,
-        created_at: veil_util::unix_secs_now_u64(),
+        created_at,
         ttl_secs: 30,
         payload: sealed.to_vec(),
         trace_id: 0,

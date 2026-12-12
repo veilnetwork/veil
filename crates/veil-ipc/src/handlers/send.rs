@@ -622,7 +622,9 @@ async fn forward_ordinary_family_copy(
     let Some(reg) = ctx.session_tx_registry.as_deref() else {
         return DirectAdmission::Missing;
     };
-    let now = veil_util::unix_secs_now_u64();
+    let Some(now) = ctx.envelope_timestamp(family_deadline, false).await else {
+        return DirectAdmission::Rejected;
+    };
     let envelope = DeliveryEnvelope {
         // `device` came from the verified identity/instance registry. Transit
         // cores can discover its transport route without having a sovereign
@@ -787,7 +789,6 @@ async fn send_family_relay_copies(
     let local_node_id = &ctx.local_node_id;
     let route_cache = ctx.route_cache.as_deref();
     let relay_control_compat = mode == FamilyRelayMode::Control;
-    let now = veil_util::unix_secs_now_u64();
     let mut any_sent = false;
     let mut source_failed = false;
     let mut host_failed = false;
@@ -929,6 +930,10 @@ async fn send_family_relay_copies(
             }
             continue;
         }
+        let Some(now) = ctx.envelope_timestamp(family_deadline, true).await else {
+            timing.evidence.source_rejected += 1;
+            continue;
+        };
         for (recipient, hops) in [
             (Recipient::any(device), hops),
             (
@@ -1231,6 +1236,29 @@ pub(crate) struct IpcSendContext {
     /// (defect №35). `None` (tests / minimal setups) keeps the singular,
     /// identity-addressed cert resolve exactly.
     pub(crate) session_instance_lookup: Option<Arc<dyn veil_types::SessionInstanceLookup>>,
+}
+
+impl IpcSendContext {
+    // All hops still read the legacy Unix field. Local queue deadlines are
+    // calculated from elapsed time even when this calendar comes from a quorum.
+    async fn envelope_timestamp(
+        &self,
+        deadline: tokio::time::Instant,
+        cached_only: bool,
+    ) -> Option<u64> {
+        let local = veil_util::unix_secs_now_u64();
+        let Some(resolver) = self.mlkem_ek_resolver.as_deref() else {
+            return Some(local);
+        };
+        let time = match resolver.cached_certificate_time(local) {
+            Some(time) => time,
+            None if cached_only => return None,
+            None => tokio::time::timeout_at(deadline, resolver.refresh_certificate_time(local))
+                .await
+                .ok()??,
+        };
+        (!time.is_empty()).then(|| *time.start())
+    }
 }
 
 // Payload, ACK key, and the identity snapshot that supplied AEAD context.
@@ -2676,11 +2704,6 @@ async fn handle_ipc_send_inner(
             if !forced_relay_hops.is_empty() {
                 use veil_proto::delivery::DeliveryEnvelope;
                 use veil_proto::family::DeliveryMsg;
-                let now = std::time::SystemTime::now()
-                    .duration_since(std::time::UNIX_EPOCH)
-                    .unwrap_or_default()
-                    .as_secs();
-
                 // ── E2E / meta-E2E encryption ───────────────────────────────
                 // Attempt E2E encryption using the recipient's cached ML-KEM
                 // encapsulation key. The key may be absent if the target peer
@@ -2892,6 +2915,17 @@ async fn handle_ipc_send_inner(
                         0
                     }
                 };
+                let stamp_deadline = if relay_realtime {
+                    control_source_deadline
+                } else {
+                    tokio::time::Instant::now() + std::time::Duration::from_secs(30)
+                };
+                let Some(now) = ctx.envelope_timestamp(stamp_deadline, relay_realtime).await else {
+                    timing.relay_status.set("calendar_unavailable");
+                    return app_send_error(sink, ipc_send_err::NO_ROUTE).await;
+                };
+                let envelope_started = tokio::time::Instant::now();
+
                 // For anonymous sends the real sender identity is hidden inside
                 // the meta-E2E ciphertext; zero-out outer envelope fields so that
                 // relays cannot learn who originated the message.
@@ -2932,6 +2966,8 @@ async fn handle_ipc_send_inner(
                     trace_id,
                     require_ack: send.require_ack,
                 };
+                let admission_deadline =
+                    envelope_started + std::time::Duration::from_secs(u64::from(envelope.ttl_secs));
                 // This is the final source stage, so Drop also records early
                 // admission errors/timeouts without borrowing a Cell across await.
                 timing
@@ -2969,14 +3005,7 @@ async fn handle_ipc_send_inner(
                     // (Reassembly is index-deduped, so the partial chunks left on
                     // a hop that dies mid-stream are harmless on retry.)
                     let mut delivered = false;
-                    let remaining_secs = envelope
-                        .created_at
-                        .saturating_add(envelope.ttl_secs as u64)
-                        .saturating_sub(veil_util::unix_secs_now_u64())
-                        .min(30);
-                    let admission_deadline = tokio::time::Instant::now()
-                        + std::time::Duration::from_secs(remaining_secs);
-                    if !relay_realtime && remaining_secs == 0 {
+                    if !relay_realtime && tokio::time::Instant::now() >= admission_deadline {
                         timing.relay_status.set("expired");
                         return app_send_error(sink, ipc_send_err::NO_ROUTE).await;
                     }
@@ -3007,13 +3036,14 @@ async fn handle_ipc_send_inner(
                             delivered = true;
                             timing.relay_status.set("accepted");
                             if want_ack && let Some(tracker) = ctx.pending_ack.as_deref() {
-                                let _ = lock!(tracker).register_batch(
+                                let _ = lock!(tracker).register_batch_until(
                                     orig_content_id,
                                     *next_hop,
                                     send.dst_node_id,
                                     send.src_app_id,
                                     ack_key,
                                     frames,
+                                    Some(admission_deadline.into_std()),
                                 );
                             }
                             break;
@@ -3246,13 +3276,14 @@ async fn handle_ipc_send_inner(
                         if send.require_ack
                             && let Some(tracker) = ctx.pending_ack.as_deref()
                         {
-                            let _ = lock!(tracker).register(
+                            let _ = lock!(tracker).register_until(
                                 content_id,
                                 next_hop,
                                 send.dst_node_id,
                                 send.src_app_id,
                                 ack_key,
                                 fwd_frame,
+                                Some(admission_deadline.into_std()),
                             );
                         }
                         if send.require_ack {
@@ -4720,10 +4751,11 @@ mod ratchet_send_tests {
                         .data
                         .to_vec()
                 } else {
-                    veil_proto::delivery::ForwardPayload::decode(body)
+                    let envelope = veil_proto::delivery::ForwardPayload::decode(body)
                         .unwrap()
-                        .envelope
-                        .payload
+                        .envelope;
+                    assert_eq!(envelope.created_at, trusted - 1);
+                    envelope.payload
                 };
                 let received = fx.peer.open_payload(&ME, &encrypted, wall).unwrap();
                 assert!(received.authenticated);

@@ -53,6 +53,8 @@ struct PendingEntry {
     attempts: u32,
     /// Deadline for the current attempt.
     deadline: Instant,
+    /// Original source admission lifetime, kept across retries and route changes.
+    expires_at: Option<Instant>,
 }
 
 // ── PendingAckTracker ─────────────────────────────────────────────────────────
@@ -70,6 +72,7 @@ pub enum AckTickOutcome {
         dst_node_id: [u8; 32],
         frames: Arc<[Arc<[u8]>]>,
         attempt: u32,
+        expires_at: Option<Instant>,
     },
     /// All attempts exhausted — notify the application.
     Failed {
@@ -164,14 +167,36 @@ impl PendingAckTracker {
         ack_key: [u8; 32],
         frame_bytes: impl Into<Arc<[u8]>>,
     ) -> bool {
-        let frame = frame_bytes.into();
+        self.register_until(
+            content_id,
+            next_hop,
+            dst_node_id,
+            src_app_id,
+            ack_key,
+            frame_bytes,
+            None,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn register_until(
+        &mut self,
+        content_id: [u8; 32],
+        next_hop: [u8; 32],
+        dst_node_id: [u8; 32],
+        src_app_id: [u8; 32],
+        ack_key: [u8; 32],
+        frame: impl Into<Arc<[u8]>>,
+        expires_at: Option<Instant>,
+    ) -> bool {
         self.register_frames(
             content_id,
             next_hop,
             dst_node_id,
             src_app_id,
             ack_key,
-            vec![frame].into(),
+            vec![frame.into()].into(),
+            expires_at,
         )
     }
 
@@ -187,6 +212,28 @@ impl PendingAckTracker {
         ack_key: [u8; 32],
         frames: Vec<Vec<u8>>,
     ) -> bool {
+        self.register_batch_until(
+            content_id,
+            next_hop,
+            dst_node_id,
+            src_app_id,
+            ack_key,
+            frames,
+            None,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn register_batch_until(
+        &mut self,
+        content_id: [u8; 32],
+        next_hop: [u8; 32],
+        dst_node_id: [u8; 32],
+        src_app_id: [u8; 32],
+        ack_key: [u8; 32],
+        frames: Vec<Vec<u8>>,
+        expires_at: Option<Instant>,
+    ) -> bool {
         if frames.is_empty() {
             return false;
         }
@@ -198,9 +245,11 @@ impl PendingAckTracker {
             src_app_id,
             ack_key,
             frames.into(),
+            expires_at,
         )
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn register_frames(
         &mut self,
         content_id: [u8; 32],
@@ -209,6 +258,7 @@ impl PendingAckTracker {
         src_app_id: [u8; 32],
         ack_key: [u8; 32],
         frames: Arc<[Arc<[u8]>]>,
+        expires_at: Option<Instant>,
     ) -> bool {
         let frame_bytes_len = frames
             .iter()
@@ -277,6 +327,7 @@ impl PendingAckTracker {
                 ack_key,
                 attempts: 1,
                 deadline,
+                expires_at,
             },
         );
         self.total_bytes = next_total.expect("validated above");
@@ -357,6 +408,7 @@ impl PendingAckTracker {
     pub fn retry_is_current(&self, content_id: &[u8; 32], attempt: u32) -> bool {
         self.pending.get(content_id).is_some_and(|entry| {
             entry.attempts == attempt
+                && entry.expires_at.is_none_or(|until| Instant::now() < until)
                 && !self
                     .recipient_revocation_check
                     .as_ref()
@@ -397,10 +449,11 @@ impl PendingAckTracker {
 
         self.pending.retain(|&content_id, entry| {
             let revoked = revocation_check.is_some_and(|check| check(&entry.dst_node_id));
-            if !revoked && (now < entry.deadline || in_flight.contains(&content_id)) {
+            let expired = entry.expires_at.is_some_and(|until| now >= until);
+            if !revoked && !expired && (now < entry.deadline || in_flight.contains(&content_id)) {
                 return true;
             }
-            if revoked || entry.attempts >= MAX_DELIVERY_ATTEMPTS {
+            if revoked || expired || entry.attempts >= MAX_DELIVERY_ATTEMPTS {
                 outcomes.push(if revoked {
                     AckTickOutcome::Revoked {
                         content_id,
@@ -433,6 +486,7 @@ impl PendingAckTracker {
                     dst_node_id: entry.dst_node_id,
                     frames: Arc::clone(&entry.frames),
                     attempt: entry.attempts,
+                    expires_at: entry.expires_at,
                 });
                 true
             }
@@ -634,6 +688,36 @@ mod tests {
         t.ack(&[0u8; 32]);
         // Now there should be room again.
         assert!(t.register([0xFE; 32], hop(), dst_a, src(), [0u8; 32], vec![]));
+    }
+
+    #[test]
+    fn original_elapsed_expiry_stops_an_admitted_retry() {
+        let mut tracker = PendingAckTracker::new();
+        let now = Instant::now();
+        let expires_at = now + Duration::from_secs(30);
+        assert!(tracker.register_until(
+            cid(3),
+            hop(),
+            dst(),
+            src(),
+            [0; 32],
+            vec![0xBB],
+            Some(expires_at),
+        ));
+        tracker.pending.get_mut(&cid(3)).unwrap().deadline = now - Duration::from_millis(1);
+        assert!(matches!(
+            tracker.tick().as_slice(),
+            [AckTickOutcome::Retransmit { attempt: 2, expires_at: Some(at), .. }] if *at == expires_at
+        ));
+        assert!(tracker.retry_is_current(&cid(3), 2));
+        tracker.pending.get_mut(&cid(3)).unwrap().expires_at = Some(now - Duration::from_millis(1));
+        assert!(!tracker.retry_is_current(&cid(3), 2));
+        let in_flight = HashSet::from([cid(3)]);
+        assert!(matches!(
+            tracker.tick_with_batch_admission(&in_flight, 0).as_slice(),
+            [AckTickOutcome::Failed { content_id, .. }] if *content_id == cid(3)
+        ));
+        assert!(tracker.is_empty());
     }
 
     #[test]

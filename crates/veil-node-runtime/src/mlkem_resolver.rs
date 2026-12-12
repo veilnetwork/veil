@@ -2978,8 +2978,11 @@ fn to_peer_cert(cert: VerifiedMlkemCert) -> veil_types::VerifiedPeerCert {
 }
 
 impl MlKemEkResolver for DhtMlKemEkResolver {
-    fn cached_certificate_time(&self, _local_unix: u64) -> Option<std::ops::RangeInclusive<u64>> {
-        let time = self.cached_time()?;
+    fn cached_certificate_time(&self, local_unix: u64) -> Option<std::ops::RangeInclusive<u64>> {
+        let time = match &self.publication_time {
+            Some(source) => source.cached_or_request()?,
+            None => local_unix.into(),
+        };
         Some(time.earliest_unix..=time.latest_unix)
     }
 

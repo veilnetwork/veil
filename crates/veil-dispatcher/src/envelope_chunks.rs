@@ -16,6 +16,7 @@
 //! TTL ([`CHUNK_REASSEMBLY_TTL_SECS`]) after which a partial transfer is evicted.
 
 use std::collections::HashMap;
+use std::time::{Duration, Instant};
 
 use veil_proto::budget::{CHUNK_REASSEMBLY_TTL_SECS, MAX_REASSEMBLY_BYTES};
 use veil_proto::delivery::{
@@ -98,7 +99,7 @@ struct TransferState {
     received: Vec<Option<Vec<u8>>>,
     received_count: u32,
     received_bytes: usize,
-    /// Unix-secs deadline after which this partial transfer is evicted.
+    /// Local elapsed deadline after which this partial transfer is evicted.
     deadline: u64,
     /// Preserve the completion replay window independently of the wire TTL.
     replay_deadline: u64,
@@ -116,11 +117,22 @@ struct CompletedTransfer {
 type TransferKey = (Option<[u8; 32]>, TransferId);
 
 /// Bounded reassembler for relay-chunked envelopes and typed direct app chunks.
-#[derive(Default)]
 pub struct EnvelopeChunkReassembler {
+    origin: Instant,
     transfers: HashMap<TransferKey, TransferState>,
     completed: HashMap<TransferKey, CompletedTransfer>,
     total_buffered: usize,
+}
+
+impl Default for EnvelopeChunkReassembler {
+    fn default() -> Self {
+        Self {
+            origin: Instant::now(),
+            transfers: HashMap::new(),
+            completed: HashMap::new(),
+            total_buffered: 0,
+        }
+    }
 }
 
 impl EnvelopeChunkReassembler {
@@ -161,7 +173,7 @@ impl EnvelopeChunkReassembler {
     /// `envelope` is the carrier chunk-envelope — its addressing fields are
     /// snapshotted on first sight and used to rebuild the original message.
     ///
-    /// `now` is the current Unix time in seconds (injected for testability).
+    /// `now` validates the legacy Unix fields. Reassembly uses local elapsed time.
     pub fn add(
         &mut self,
         envelope: &DeliveryEnvelope,
@@ -169,7 +181,32 @@ impl EnvelopeChunkReassembler {
         chunk: ChunkedEnvelopePayload,
         now: u64,
     ) -> AddChunkResult {
-        self.add_forward(envelope, peer_id, chunk, now, false).0
+        self.add_legacy_at(
+            envelope,
+            peer_id,
+            chunk,
+            now,
+            self.origin.elapsed().as_secs(),
+        )
+    }
+
+    fn add_legacy_at(
+        &mut self,
+        envelope: &DeliveryEnvelope,
+        peer_id: [u8; 32],
+        chunk: ChunkedEnvelopePayload,
+        now: u64,
+        elapsed: u64,
+    ) -> AddChunkResult {
+        let Some(remaining) = envelope
+            .created_at
+            .saturating_add(u64::from(envelope.ttl_secs))
+            .checked_sub(now)
+        else {
+            return AddChunkResult::Rejected("expired chunk envelope");
+        };
+        self.add_scoped(envelope, peer_id, chunk, elapsed, remaining, None, false)
+            .0
     }
 
     pub(crate) fn add_forward(
@@ -177,31 +214,58 @@ impl EnvelopeChunkReassembler {
         envelope: &DeliveryEnvelope,
         peer_id: [u8; 32],
         chunk: ChunkedEnvelopePayload,
-        now: u64,
+        lifetime: Duration,
         track_receipt: bool,
     ) -> (AddChunkResult, Option<ChunkReceiptBinding>) {
-        self.add_scoped(envelope, peer_id, chunk, now, None, track_receipt)
+        let now = self.origin.elapsed().as_secs();
+        self.add_scoped(
+            envelope,
+            peer_id,
+            chunk,
+            now,
+            lifetime.as_secs(),
+            None,
+            track_receipt,
+        )
     }
 
-    /// Typed direct AppSend bytes: scoped to the authenticated device and never
-    /// handed to terminal_deliver's payload-marker or cryptographic parser.
+    /// Typed direct AppSend bytes have their own bounded reassembly lifetime.
     pub(crate) fn add_direct_app(
+        &mut self,
+        envelope: &DeliveryEnvelope,
+        peer_id: [u8; 32],
+        chunk: ChunkedEnvelopePayload,
+    ) -> AddChunkResult {
+        self.add_direct_app_at(envelope, peer_id, chunk, self.origin.elapsed().as_secs())
+    }
+
+    fn add_direct_app_at(
         &mut self,
         envelope: &DeliveryEnvelope,
         peer_id: [u8; 32],
         chunk: ChunkedEnvelopePayload,
         now: u64,
     ) -> AddChunkResult {
-        self.add_scoped(envelope, peer_id, chunk, now, Some(peer_id), false)
-            .0
+        self.add_scoped(
+            envelope,
+            peer_id,
+            chunk,
+            now,
+            CHUNK_REASSEMBLY_TTL_SECS,
+            Some(peer_id),
+            false,
+        )
+        .0
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn add_scoped(
         &mut self,
         envelope: &DeliveryEnvelope,
         peer_id: [u8; 32],
         chunk: ChunkedEnvelopePayload,
         now: u64,
+        remaining_secs: u64,
         direct_peer: Option<[u8; 32]>,
         track_receipt: bool,
     ) -> (AddChunkResult, Option<ChunkReceiptBinding>) {
@@ -212,21 +276,7 @@ impl EnvelopeChunkReassembler {
         self.evict_expired(now);
 
         let replay_deadline = now.saturating_add(CHUNK_REASSEMBLY_TTL_SECS);
-        // Once the carrier expires the Forward dispatcher rejects its
-        // remaining pieces. Keeping an unfinishable partial until the
-        // generic timeout consumes a sender's quota across later transfers.
-        // Typed direct app chunks have no wire envelope lifetime.
-        let deadline = if direct_peer.is_none() {
-            let expires_at = envelope
-                .created_at
-                .saturating_add(u64::from(envelope.ttl_secs));
-            if now > expires_at {
-                return (AddChunkResult::Rejected("expired chunk envelope"), None);
-            }
-            replay_deadline.min(expires_at)
-        } else {
-            replay_deadline
-        };
+        let deadline = replay_deadline.min(now.saturating_add(remaining_secs));
 
         if let Some(done) = self.completed.get_mut(&key) {
             return if done.orig_content_id == chunk.orig_content_id {
@@ -410,7 +460,7 @@ impl EnvelopeChunkReassembler {
         now: u64,
     ) -> AddChunkResult {
         let peer = envelope.sender_node_id;
-        self.add(envelope, peer, chunk, now)
+        self.add_legacy_at(envelope, peer, chunk, now, now)
     }
 
     /// (transfer count, buffered bytes) over the in-flight transfers matching
@@ -522,10 +572,9 @@ impl EnvelopeChunkReassembler {
         )
     }
 
-    /// Drop-in eviction sweep using the current wall clock — called from the
-    /// runtime maintenance tick. Returns the number of partial transfers dropped.
+    /// Sweep expired partial transfers and replay records at the maintenance tick.
     pub fn evict_stale(&mut self) -> usize {
-        self.evict_expired(veil_util::unix_secs_now_u64())
+        self.evict_expired(self.origin.elapsed().as_secs())
     }
 
     /// Evict partial transfers whose TTL has elapsed. Returns the count evicted.
@@ -548,6 +597,18 @@ impl EnvelopeChunkReassembler {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    impl EnvelopeChunkReassembler {
+        fn add_at(
+            &mut self,
+            envelope: &DeliveryEnvelope,
+            peer_id: [u8; 32],
+            chunk: ChunkedEnvelopePayload,
+            now: u64,
+        ) -> AddChunkResult {
+            self.add_legacy_at(envelope, peer_id, chunk, now, now)
+        }
+    }
 
     fn carrier(content_id: [u8; 32]) -> DeliveryEnvelope {
         DeliveryEnvelope {
@@ -649,30 +710,30 @@ mod tests {
         let tail = chunk([3; 16], 1, 2, 2, vec![11]);
         let peer = envelope.sender_node_id;
         assert!(matches!(
-            r.add_direct_app(&envelope, peer, head.clone(), 0),
+            r.add_direct_app_at(&envelope, peer, head.clone(), 0),
             AddChunkResult::Pending
         ));
         assert!(matches!(
-            r.add(&envelope, peer, tail.clone(), 0),
+            r.add_at(&envelope, peer, tail.clone(), 0),
             AddChunkResult::Pending
         ));
         assert_eq!(r.transfer_count(), 2);
         assert_eq!(r.buffered_bytes(), 2);
         assert!(matches!(
-            r.add_direct_app(&envelope, peer, tail.clone(), 0),
+            r.add_direct_app_at(&envelope, peer, tail.clone(), 0),
             AddChunkResult::Complete(_)
         ));
         assert!(matches!(
-            r.add(&envelope, peer, head, 0),
+            r.add_at(&envelope, peer, head, 0),
             AddChunkResult::Complete(_)
         ));
         assert_eq!(r.buffered_bytes(), 0);
         assert!(matches!(
-            r.add_direct_app(&envelope, peer, tail.clone(), 0),
+            r.add_direct_app_at(&envelope, peer, tail.clone(), 0),
             AddChunkResult::CompletedReplay(_)
         ));
         assert!(matches!(
-            r.add(&envelope, peer, tail, 0),
+            r.add_at(&envelope, peer, tail, 0),
             AddChunkResult::CompletedReplay(_)
         ));
     }
@@ -685,20 +746,20 @@ mod tests {
         let head = chunk([3; 16], 0, 2, 2, vec![10]);
         let tail = chunk([3; 16], 1, 2, 2, vec![11]);
         assert!(matches!(
-            r.add_direct_app(&a, a.sender_node_id, head.clone(), 0),
+            r.add_direct_app_at(&a, a.sender_node_id, head.clone(), 0),
             AddChunkResult::Pending
         ));
         assert!(matches!(
-            r.add_direct_app(&b, b.sender_node_id, tail.clone(), 0),
+            r.add_direct_app_at(&b, b.sender_node_id, tail.clone(), 0),
             AddChunkResult::Pending
         ));
         assert_eq!(r.transfer_count(), 2);
         assert!(matches!(
-            r.add_direct_app(&a, a.sender_node_id, tail, 0),
+            r.add_direct_app_at(&a, a.sender_node_id, tail, 0),
             AddChunkResult::Complete(_)
         ));
         assert!(matches!(
-            r.add_direct_app(&b, b.sender_node_id, head, 0),
+            r.add_direct_app_at(&b, b.sender_node_id, head, 0),
             AddChunkResult::Complete(_)
         ));
     }
@@ -711,7 +772,7 @@ mod tests {
         let tail = chunk([3; 16], 1, 2, 2, vec![11]);
         let peer = original.sender_node_id;
         assert!(matches!(
-            r.add_direct_app(&original, peer, head, 0),
+            r.add_direct_app_at(&original, peer, head, 0),
             AddChunkResult::Pending
         ));
         for field in 0..6 {
@@ -726,13 +787,13 @@ mod tests {
                 _ => changed.require_ack = !changed.require_ack,
             }
             assert!(matches!(
-                r.add_direct_app(&envelope, peer, changed, 0),
+                r.add_direct_app_at(&envelope, peer, changed, 0),
                 AddChunkResult::Rejected(_)
             ));
             assert_eq!(r.buffered_bytes(), 1);
         }
         assert!(matches!(
-            r.add_direct_app(&original, peer, tail, 0),
+            r.add_direct_app_at(&original, peer, tail, 0),
             AddChunkResult::Complete(_)
         ));
     }
@@ -745,16 +806,16 @@ mod tests {
             let envelope = carrier_from(peer);
             let head = chunk([i as u8; 16], 0, 2, 2, vec![10]);
             let result = if i % 2 == 0 {
-                r.add_direct_app(&envelope, peer, head, 0)
+                r.add_direct_app_at(&envelope, peer, head, 0)
             } else {
-                r.add(&envelope, peer, head, 0)
+                r.add_at(&envelope, peer, head, 0)
             };
             assert!(matches!(result, AddChunkResult::Pending));
         }
         let envelope = carrier_from([250; 32]);
         let head = chunk([250; 16], 0, 2, 2, vec![10]);
         assert!(matches!(
-            r.add_direct_app(&envelope, envelope.sender_node_id, head, 0),
+            r.add_direct_app_at(&envelope, envelope.sender_node_id, head, 0),
             AddChunkResult::Rejected(_)
         ));
         assert_eq!(r.transfer_count(), MAX_CONCURRENT_TRANSFERS);
@@ -1009,7 +1070,7 @@ mod tests {
             // MAX_TRANSFERS_PER_SENDER permanently out of reach.
             assert!(
                 matches!(
-                    r.add(
+                    r.add_at(
                         &carrier_from([i as u8; 32]),
                         peer,
                         chunk(tid, 0, 2, 4, vec![1, 2]),
@@ -1021,7 +1082,7 @@ mod tests {
             );
         }
         assert!(matches!(
-            r.add(
+            r.add_at(
                 &carrier_from([0xAB; 32]),
                 peer,
                 chunk([0xFFu8; 16], 0, 2, 4, vec![1, 2]),
@@ -1031,7 +1092,7 @@ mod tests {
         ));
         // ...and an honest peer is untouched by the hostile one's usage.
         assert!(matches!(
-            r.add(
+            r.add_at(
                 &carrier_from([0xAB; 32]),
                 [0xD0u8; 32],
                 chunk([0xFEu8; 16], 0, 2, 4, vec![1, 2]),

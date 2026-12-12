@@ -46,6 +46,7 @@ fn build_routed_envelope(
     destination: [u8; 32],
     recipient_ek: &[u8],
     frame: &[u8],
+    created_at: u64,
 ) -> Option<DeliveryEnvelope> {
     let (ciphertext, _ack_key) =
         veil_e2e::encrypt_with_ack(recipient_ek, &sender, &destination, frame).ok()?;
@@ -70,7 +71,7 @@ fn build_routed_envelope(
         app_id: ROUTED_APP_FRAME_APP_ID,
         endpoint_id: ROUTED_APP_FRAME_ENDPOINT_ID,
         content_id: *content_hash.finalize().as_bytes(),
-        created_at: veil_util::unix_secs_now_u64(),
+        created_at,
         ttl_secs: 30,
         payload,
         trace_id: 0,
@@ -168,9 +169,15 @@ impl RoutedFrameBroadcaster {
         // Route discovery responses populate this cache with the recipient's
         // signed ML-KEM key; until then the caller retries the APP_OPEN.
         let now_unix = veil_util::unix_secs_now_u64();
+        let time = self.mlkem_ek_resolver.cached_certificate_time(now_unix)?;
         let recipient_ek = rlock!(self.dispatcher.crypto.peer_mlkem_keys)
             .get(destination)
-            .and_then(|(key, _)| key.usable_at(now_unix).map(<[u8]>::to_vec));
+            .filter(|(key, _)| {
+                key.valid_until_unix.is_none() || self.dispatcher.crypto.publication_time.is_none()
+            })
+            .and_then(|(key, _)| key.usable_at(*time.end()).map(<[u8]>::to_vec));
+        let recipient_ek =
+            recipient_ek.or_else(|| self.mlkem_ek_resolver.resolve_ek_cached(*destination));
         let Some(recipient_ek) = recipient_ek else {
             // Route discovery carries the next hop, but it does not by itself
             // populate the recipient's verified ML-KEM key. Start the same DHT
@@ -185,6 +192,7 @@ impl RoutedFrameBroadcaster {
             *destination,
             &recipient_ek,
             frame,
+            *time.start(),
         )?;
         let envelope_bytes = envelope.encode();
 
@@ -588,7 +596,14 @@ mod tests {
         header.stream_id = 42;
         let mut raw = encode_header(&header).to_vec();
         raw.extend(body);
-        let envelope = build_routed_envelope(sender, destination, &ek, &raw).unwrap();
+        let envelope = build_routed_envelope(
+            sender,
+            destination,
+            &ek,
+            &raw,
+            veil_util::unix_secs_now_u64(),
+        )
+        .unwrap();
         let frame = routed_frame([3; 32], &envelope.encode());
         // Hop AEAD (16) and enough space for an encrypted padding frame (40).
         assert!(
@@ -624,8 +639,14 @@ mod tests {
         let mut raw_frame = encode_header(&header).to_vec();
         raw_frame.extend_from_slice(&app_payload);
 
-        let envelope =
-            build_routed_envelope(sender, destination, &recipient_ek, &raw_frame).unwrap();
+        let envelope = build_routed_envelope(
+            sender,
+            destination,
+            &recipient_ek,
+            &raw_frame,
+            veil_util::unix_secs_now_u64(),
+        )
+        .unwrap();
         assert_eq!(envelope.sender_node_id, sender);
         assert_eq!(envelope.recipient_node_id(), destination);
         assert_eq!(envelope.app_id, ROUTED_APP_FRAME_APP_ID);

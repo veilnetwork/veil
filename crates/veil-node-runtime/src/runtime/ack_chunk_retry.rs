@@ -3,7 +3,7 @@
 use std::future::poll_fn;
 use std::sync::{Arc, Mutex, RwLock};
 use std::task::Poll;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use veil_dispatcher::{SenderIdentityLookup, pending_ack::PendingAckTracker};
 use veil_proto::recipient::{InstanceTag, Recipient};
 use veil_session::{SessionRegistry, SessionTxRegistry};
@@ -131,6 +131,7 @@ pub(super) struct ChunkRetry {
     pub alternative_hop: Option<[u8; 32]>,
     pub frames: Arc<[Arc<[u8]>]>,
     pub attempt: u32,
+    pub expires_at: Option<Instant>,
 }
 
 /// A single-frame retry is still this endpoint's authored data. Preserve its
@@ -164,16 +165,13 @@ pub(super) async fn admit_chunk_retry(
     let envelope = veil_proto::delivery::ForwardPayload::decode(first)
         .ok()?
         .envelope;
-    let remaining = envelope
-        .created_at
-        .saturating_add(envelope.ttl_secs as u64)
-        .saturating_sub(veil_util::unix_secs_now_u64())
-        .min(30);
-    if remaining == 0 {
+    let now = Instant::now();
+    let deadline = retry.expires_at.unwrap_or(now + Duration::from_secs(30));
+    if deadline <= now {
         return None;
     }
     let can_retry = || lock!(tracker).retry_is_current(&retry.content_id, retry.attempt);
-    tokio::time::timeout(Duration::from_secs(remaining), async {
+    tokio::time::timeout_at(deadline.into(), async {
         for hop in retry_hops(
             retry.next_hop,
             retry.alternative_hop,
@@ -402,6 +400,7 @@ mod tests {
                 alternative_hop: Some([9; 32]),
                 frames: frames.into(),
                 attempt: 1,
+                expires_at: Some(Instant::now() + Duration::from_secs(30)),
             },
             data,
             dk.to_vec(),
@@ -604,18 +603,7 @@ mod tests {
             }
         }
         let (mut retry, _, _) = sealed_batch();
-        let frames = retry
-            .frames
-            .iter()
-            .map(|frame| {
-                let mut f = ForwardPayload::decode(&frame[HEADER_SIZE..]).unwrap();
-                f.envelope.created_at = veil_util::unix_secs_now_u64() - 31;
-                let mut updated = frame[..HEADER_SIZE].to_vec();
-                updated.extend(f.encode());
-                Arc::<[u8]>::from(updated)
-            })
-            .collect::<Vec<_>>();
-        retry.frames = frames.into();
+        retry.expires_at = Some(Instant::now() - Duration::from_millis(1));
         let tracker = tracked(&retry);
         assert_eq!(
             admit_chunk_retry(&MustNotSend, &tracker, retry, None, false).await,
