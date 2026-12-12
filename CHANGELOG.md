@@ -2,6 +2,17 @@
 
 ## Unreleased
 
+## v0.12.2 — 2026-12-13
+
+- Sign document and delegated key placement separately for each reachable
+  replica holder, including networks with one connected holder.
+- Support initial provisioning from one live pinned time reply. Keep that
+  reply isolated from verification, renewal and device enrollment.
+- Retain the last confirmed mailbox rotation during outages and support
+  in-flight mail across the first rotation after single-response setup.
+- Carry elapsed retention age across replica forwarding and support signed
+  target-clock probes for ephemeral rendezvous. See docs/target-clock.md.
+
 ## v0.12.1 — 2026-12-12
 
 The v0.12.0 build was stopped before publication. This release includes
