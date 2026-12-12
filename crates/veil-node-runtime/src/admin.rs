@@ -81,6 +81,8 @@ pub enum AdminCommand {
     /// Returns `AdminResult::Health`. A stalled event loop is detected when
     /// `tick` has not advanced compared to a previous sample.
     Health,
+    /// Project this node's verified publication time and request refresh if needed.
+    PublicationTime,
     Listens,
     Sessions,
     DebugPeerConnect {
@@ -533,6 +535,9 @@ pub enum AdminResult {
     },
     Show(AdminNodeSummary),
     Health(AdminHealthReport),
+    PublicationTime {
+        interval: Option<(u64, u64)>,
+    },
     Listens {
         listens: Vec<AdminListenEntry>,
     },
@@ -2715,6 +2720,13 @@ async fn execute_admin_command(
                 sessions,
                 status,
             }))
+        }
+        AdminCommand::PublicationTime => {
+            let source = runtime.lock().await.identity.publication_time.clone();
+            let interval = source
+                .and_then(|source| source.cached_or_request())
+                .map(|time| (time.earliest_unix, time.latest_unix));
+            Ok(AdminResult::PublicationTime { interval })
         }
         AdminCommand::Listens => {
             let runtime = runtime.lock().await;

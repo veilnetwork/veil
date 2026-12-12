@@ -3572,6 +3572,22 @@ int veil_node_apply_config(const VeilNode *node,
 
 #if defined(VEIL_FFI_NODE_EMBEDDED)
 /**
+ * Read the live node's cached publication-time interval. Returns 0 with
+ * both bounds, 1 while the node has no verified time, or -1 on local failure.
+ * A pending refresh runs on the node without delaying this call.
+ *
+ * # Safety
+ * `node` must be a live opaque handle. Both output pointers must be writable.
+ */
+
+int veil_node_publication_time(const VeilNode *node,
+                               uint64_t *earliest_unix,
+                               uint64_t *latest_unix)
+;
+#endif
+
+#if defined(VEIL_FFI_NODE_EMBEDDED)
+/**
  * Tell a running node to re-read `identity_document.bin` and republish, WITHOUT
  * restarting anything.
  *

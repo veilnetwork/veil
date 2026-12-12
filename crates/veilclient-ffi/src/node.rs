@@ -1138,6 +1138,60 @@ pub unsafe extern "C" fn veil_node_apply_config(
     }
 }
 
+/// Read the live node's cached publication-time interval. Returns 0 with
+/// both bounds, 1 while the node has no verified time, or -1 on local failure.
+/// A pending refresh runs on the node without delaying this call.
+///
+/// # Safety
+/// `node` must be a live opaque handle. Both output pointers must be writable.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn veil_node_publication_time(
+    node: *const VeilNode,
+    earliest_unix: *mut u64,
+    latest_unix: *mut u64,
+) -> c_int {
+    use veil_node_runtime::admin::{AdminCommand, AdminResult, send_request};
+
+    if earliest_unix.is_null() || latest_unix.is_null() {
+        return -1;
+    }
+    let Some(node) = crate::HandleTable::get(crate::node_table(), node as usize) else {
+        return -1;
+    };
+    let Some(socket) = node.admin_socket.as_ref() else {
+        return -1;
+    };
+    let Ok(runtime) = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+    else {
+        return -1;
+    };
+    let result = runtime.block_on(async {
+        tokio::time::timeout(
+            Duration::from_secs(2),
+            send_request(socket, AdminCommand::PublicationTime),
+        )
+        .await
+        .ok()?
+        .ok()?
+        .result
+    });
+    match result {
+        Some(AdminResult::PublicationTime {
+            interval: Some((earliest, latest)),
+        }) => {
+            unsafe {
+                *earliest_unix = earliest;
+                *latest_unix = latest;
+            }
+            0
+        }
+        Some(AdminResult::PublicationTime { interval: None }) => 1,
+        _ => -1,
+    }
+}
+
 /// Tell a running node to re-read `identity_document.bin` and republish, WITHOUT
 /// restarting anything.
 ///
