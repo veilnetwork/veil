@@ -6800,12 +6800,10 @@ mod ratchet_terminal_tests {
                 assert!(take(&mut rx).is_none());
                 assert!(bob.runtime.store.is_empty());
                 tokio::time::timeout(std::time::Duration::from_secs(5), async {
-                    while let Some(served) = servers.join_next().await {
-                        served.unwrap();
-                    }
                     while source.cached_interval().is_none() {
                         tokio::task::yield_now().await;
                     }
+                    servers.shutdown().await;
                 })
                 .await
                 .expect("receiving the frame starts the required witness refresh");

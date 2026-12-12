@@ -275,8 +275,16 @@ pub async fn query_publication_time(
         });
     }
     while let Some(result) = exchanges.join_next().await {
-        if let Ok(Some(reply)) = result {
-            query.observe(&reply);
+        // Each endpoint gets exactly one reply slot bound to its own
+        // key. A remaining endpoint cannot retract an authenticated pair.
+        // Dropping the JoinSet cancels any outstanding socket operation.
+        if let Ok(Some(reply)) = result
+            && query.observe(&reply)
+        {
+            match query.try_finish() {
+                Err(PublicationTimeError::NoQuorum) => continue,
+                result => return result,
+            }
         }
     }
     query.finish()
@@ -312,6 +320,65 @@ mod tests {
     use super::*;
 
     #[tokio::test]
+    async fn two_agreeing_replies_do_not_wait_for_a_stalled_third_witness() {
+        check_third_witness(false).await;
+    }
+
+    #[tokio::test]
+    async fn conflicting_first_replies_require_a_third_witness() {
+        check_third_witness(true).await;
+    }
+
+    async fn check_third_witness(disagreement: bool) {
+        const NETWORK: [u8; 32] = [8; 32];
+        const UTC: u64 = 1_800_000_000;
+        let gate = Arc::new(tokio::sync::Semaphore::new(0));
+        let mut endpoints = Vec::new();
+        let mut servers = JoinSet::new();
+        for id in 1..=3 {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let key = SigningKey::from_bytes(&[id; 32]);
+            endpoints.push(PublicationTimeWitness {
+                address: listener.local_addr().unwrap(),
+                public_key: key.verifying_key().to_bytes(),
+            });
+            let gate = gate.clone();
+            servers.spawn(async move {
+                let (stream, _) = listener.accept().await.unwrap();
+                if id == 3 {
+                    if !disagreement {
+                        std::future::pending::<()>().await;
+                    }
+                    gate.acquire_many(2).await.unwrap().forget();
+                }
+                let unix = if disagreement && id == 2 {
+                    UTC + 3600
+                } else {
+                    UTC
+                };
+                answer_publication_time(stream, &NETWORK, &key, || Some((unix, 1)))
+                    .await
+                    .unwrap();
+                gate.add_permits(1);
+            });
+        }
+        let endpoints = endpoints.try_into().ok().unwrap();
+        let time = timeout(
+            EXCHANGE_TIMEOUT / 2,
+            query_publication_time(NETWORK, endpoints),
+        )
+        .await
+        .expect("a slow third witness delayed an established quorum")
+        .unwrap();
+        assert!(
+            time.current_interval()
+                .unwrap()
+                .is_covered_by(UTC - 5, UTC + 10)
+        );
+        servers.shutdown().await;
+    }
+
+    #[tokio::test]
     async fn witness_outage_keeps_the_last_quorum_but_cannot_bootstrap_time() {
         const NETWORK: [u8; 32] = [8; 32];
         const UTC: u64 = 1_800_000_000;
@@ -340,9 +407,7 @@ mod tests {
         let source = Arc::new(PublicationTimeSource::new(NETWORK, endpoints).unwrap());
         let initial = source.current().await.unwrap();
         assert!(initial.fresh_for(Duration::ZERO));
-        while let Some(joined) = servers.join_next().await {
-            joined.unwrap();
-        }
+        servers.shutdown().await;
 
         let cold = PublicationTimeSource::new(NETWORK, endpoints).unwrap();
         assert!(source.same_configuration(&cold));

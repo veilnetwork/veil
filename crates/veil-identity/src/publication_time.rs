@@ -179,11 +179,15 @@ impl PublicationTimeQuery {
     }
 
     pub fn finish(self) -> Result<VerifiedPublicationTime, PublicationTimeError> {
+        self.try_finish()
+    }
+
+    pub(crate) fn try_finish(&self) -> Result<VerifiedPublicationTime, PublicationTimeError> {
         self.finish_at(elapsed_now()?)
     }
 
     fn finish_at(
-        self,
+        &self,
         observed: Duration,
     ) -> Result<VerifiedPublicationTime, PublicationTimeError> {
         let age = observed
@@ -284,6 +288,13 @@ impl VerifiedPublicationTime {
         let Ok(now) = elapsed_now() else {
             return false;
         };
+        self.fresh_for_at(now, horizon)
+    }
+
+    fn fresh_for_at(&self, now: Duration, horizon: Duration) -> bool {
+        if now < self.observed {
+            return false;
+        }
         let projected = now.saturating_add(horizon);
         projected
             .checked_sub(self.observed)
@@ -445,6 +456,9 @@ mod tests {
             },
             observed: START,
         };
+        // A look-ahead must not hide a regression in the elapsed clock.
+        assert!(!time.fresh_for_at(START - Duration::from_secs(1), Duration::from_secs(5)));
+        assert!(time.fresh_for_at(START, Duration::from_secs(5)));
         let start = START + FRESH_EVIDENCE_AGE - Duration::from_millis(100);
         let horizon = Duration::from_secs(2);
         let window = time.interval_for_at(start, horizon).unwrap();

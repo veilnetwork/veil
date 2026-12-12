@@ -5326,9 +5326,7 @@ mod tests {
             let verified = query_publication_time(network, endpoints.try_into().ok().unwrap())
                 .await
                 .unwrap();
-            while let Some(joined) = responders.join_next().await {
-                joined.unwrap();
-            }
+            responders.shutdown().await;
             verified
         };
         let now = original.document.valid_until_unix + 86_400;

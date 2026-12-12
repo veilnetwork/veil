@@ -2,6 +2,26 @@
 
 ## Unreleased
 
+### Added
+
+- Support named, optionally keyed permanent rendezvous points for discovery
+  across different device calendars.
+- Support signed publication time from three pinned witnesses. A Linux
+  witness checks kernel clock synchronization before signing. Clients
+  can issue and verify device delegations using two agreeing replies,
+  including when the third endpoint stalls. This requires explicit
+  configuration and reachable witnesses.
+
+### Fixed
+
+- Use elapsed time for local delivery stalls, relay lifetimes, fragment
+  reassembly and mailbox pacing. Preserve elapsed age across same-boot
+  restarts where the platform supplies a boot identifier.
+- Bind short-lived publication evidence to the boot and configured
+  witnesses. A look-ahead window cannot hide a regressing elapsed clock.
+- Report local delivery refusal and IPC termination and recover unanswered
+  ratchet initialization.
+
 ## v0.11.63 — 2026-12-07
 
 ### Added

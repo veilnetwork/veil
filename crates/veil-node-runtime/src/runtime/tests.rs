@@ -2499,9 +2499,7 @@ async fn applied_publication_time_is_used_at_the_live_listener() {
     for (configured, witnesses_offline) in [(false, false), (true, false), (true, true)] {
         if configured {
             if witnesses_offline {
-                while let Some(joined) = servers.join_next().await {
-                    joined.unwrap();
-                }
+                servers.shutdown().await;
                 let source = runtime
                     .lock()
                     .await
@@ -2522,7 +2520,10 @@ async fn applied_publication_time_is_used_at_the_live_listener() {
             .await
             .unwrap();
         }
-        let listen = runtime.lock().await.listens()[0].local_addr.clone().unwrap();
+        let listen = runtime.lock().await.listens()[0]
+            .local_addr
+            .clone()
+            .unwrap();
         let mut stream = TcpStream::connect(listen).await.unwrap();
         let result = timeout(
             Duration::from_secs(8),
@@ -2694,9 +2695,7 @@ async fn standalone_issuance_and_maintenance_use_witnessed_time() {
         assert_eq!(opened.sender_node_id, *issued.node_id());
         assert_eq!(opened.data, b"mail under witness time");
         assert!(opened.timestamp.abs_diff(witnessed_now) <= 10);
-        while let Some(joined) = servers.join_next().await {
-            joined.unwrap();
-        }
+        servers.shutdown().await;
         runtime.stop().await.unwrap();
     }
 }
@@ -2771,9 +2770,7 @@ async fn witnessed_mailbox_rotation_restores_the_previous_seed_after_restart() {
             .await
             .unwrap();
         node.stop().await.unwrap();
-        while let Some(joined) = witnesses.join_next().await {
-            joined.unwrap();
-        }
+        witnesses.shutdown().await;
 
         let after = boundary + 120;
         let (source, mut witnesses) = publication_time_fixture([after, after, local_now]).await;
@@ -2787,9 +2784,7 @@ async fn witnessed_mailbox_rotation_restores_the_previous_seed_after_restart() {
         assert_eq!(opened.sender_node_id, id);
         assert_eq!(opened.data, b"sealed before the restart");
         node.stop().await.unwrap();
-        while let Some(joined) = witnesses.join_next().await {
-            joined.unwrap();
-        }
+        witnesses.shutdown().await;
     }
 }
 
@@ -2875,9 +2870,7 @@ async fn signed_ratchet_feedback_uses_witnessed_time_and_rejects_replays() {
         assert_eq!(counts[Stage::FeedbackSignatureRefused as usize], 1);
         assert_eq!(counts[Stage::FeedbackDocumentUnavailable as usize], 0);
 
-        while let Some(joined) = witnesses.join_next().await {
-            joined.unwrap();
-        }
+        witnesses.shutdown().await;
         receiver.stop().await.unwrap();
     }
 }
@@ -2950,10 +2943,12 @@ async fn delegated_key_publication_requires_a_configured_witness_quorum() {
     );
     assert!(resolver.resolve_cert(*sov.node_id()).await.is_none());
     let device = sov.document.identity_keys[sov.document.sig_key_idx as usize].device_id;
-    assert!(!runtime.access().peer_device_proof_allowed(sov.node_id(), &device, now));
-    while let Some(joined) = servers.join_next().await {
-        joined.unwrap();
-    }
+    assert!(
+        !runtime
+            .access()
+            .peer_device_proof_allowed(sov.node_id(), &device, now)
+    );
+    servers.shutdown().await;
     runtime.stop().await.unwrap();
 }
 
@@ -2991,9 +2986,7 @@ async fn missing_publication_time_preserves_the_deferred_node_during_promotion()
             true,
         )
         .await;
-        while let Some(joined) = servers.join_next().await {
-            joined.unwrap();
-        }
+        servers.shutdown().await;
         let current = runtime.lock().await;
         if agreement {
             promoted.unwrap();

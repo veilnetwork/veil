@@ -2799,9 +2799,7 @@ mod tests {
                 assert_eq!(alice_res.session_keys.tx_key, bob_res.session_keys.rx_key);
             }
         }
-        while let Some(joined) = witnesses.join_next().await {
-            joined.unwrap();
-        }
+        witnesses.shutdown().await;
 
         // A plausible local date cannot override the verified expiry or an
         // unavailable quorum. Use the signed expiry itself to cover the
@@ -2823,9 +2821,7 @@ mod tests {
             assert!(alice_res.is_err());
             let error = bob_res.unwrap_err();
             assert!(error.0.contains(reason), "{error}");
-            while let Some(joined) = witnesses.join_next().await {
-                joined.unwrap();
-            }
+            witnesses.shutdown().await;
         }
         std::fs::remove_dir_all(&base_dir).unwrap();
     }
