@@ -346,11 +346,18 @@ async fn write_frames(
         armed: true,
     };
     loop {
-        let pending = tokio::select! {
+        let mut pending = tokio::select! {
             biased;
             _ = inner.transport.closed() => { inner.mark_failed(io::ErrorKind::ConnectionAborted); break },
             pending = incoming.recv() => match pending { Some(pending) => pending, None => break },
         };
+        if !pending
+            .envelope
+            .prepare_ordered_forward(std::time::Instant::now())
+        {
+            let _ = pending.completion.send(Err(io::ErrorKind::TimedOut.into()));
+            continue;
+        }
         // No producer future can cancel this committed plaintext after sealing.
         let Some(wire) = crate::runner::apply_tx_cipher(&pending.envelope.frame.1, &mut cipher)
         else {

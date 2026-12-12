@@ -324,6 +324,28 @@ pub const FORWARD_DELIVERY_ATTEMPT_MARKER: u8 = 0xA7;
 /// form retains ordered-stream semantics.
 pub const FORWARD_TRAFFIC_CLASS_MARKER: u8 = 0xA8;
 
+/// Milliseconds left in an ordered Forward envelope. The legacy timestamp
+/// and declared TTL remain on the wire for readers that skip this suffix.
+const FORWARD_REMAINING_LIFETIME_MARKER: u8 = 0xA9;
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct ForwardLifetime {
+    pub created_at: u64,
+    pub ttl_secs: u32,
+    pub relay_hops: u8,
+    /// Relative lifetime is confined to the ordered carrier. An old datagram
+    /// peer requires the existing, exact realtime suffix.
+    pub ordered: bool,
+    pub source: bool,
+    pub remaining: Option<std::time::Duration>,
+}
+
+impl ForwardLifetime {
+    fn invalid() -> ProtoError {
+        ProtoError::Malformed("invalid Forward lifetime extension".into())
+    }
+}
+
 /// Maximum payload eligible for loss-tolerant datagram transport. Larger
 /// payloads retain ordered-stream semantics, with the same relay priority.
 pub const FORWARD_REALTIME_MAX_PAYLOAD: usize = 8192;
@@ -345,6 +367,8 @@ pub const FORWARD_REALTIME_TTL_SECS: u32 = 30;
 /// [end+10] optional delivery_attempt u8 (1..=MAX_DELIVERY_ATTEMPTS)
 /// [then] optional 0xA8 extension marker
 /// [then+1] optional traffic_class u8 (header::priority constant)
+/// [then] optional 0xA9 marker and remaining lifetime u32 BE in milliseconds,
+///        only on ordered delivery without a traffic class
 /// ```
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ForwardPayload {
@@ -375,6 +399,170 @@ impl ForwardPayload {
         let created_at = super::read_u64_be(buf, NEXT_HOP_LEN + OFFSET_CREATED_AT)?;
         let ttl = super::read_u32_be(buf, NEXT_HOP_LEN + OFFSET_TTL_SECS)?;
         Ok((created_at, ttl & !DELIVERY_FLAG_REQUIRE_ACK))
+    }
+
+    /// Read the lifetime and classify the suffix before copying an envelope.
+    pub fn wire_lifetime(buf: &[u8]) -> Result<ForwardLifetime, ProtoError> {
+        Self::wire_lifetime_with_offset(buf).map(|(fields, _)| fields)
+    }
+
+    fn wire_lifetime_with_offset(
+        buf: &[u8],
+    ) -> Result<(ForwardLifetime, Option<usize>), ProtoError> {
+        const NEXT_HOP_LEN: usize = 32;
+        let (created_at, ttl_secs) = Self::wire_time(buf)?;
+        let ttl_secs = ttl_secs.min(MAX_TTL_SECS);
+        let payload_len = super::read_u32_be(buf, NEXT_HOP_LEN + OFFSET_PAYLOAD_LEN)? as usize;
+        if payload_len > MAX_ENVELOPE_PAYLOAD {
+            return Err(ProtoError::ValueTooLarge {
+                field: "payload_len",
+                value: payload_len as u64,
+                max: MAX_ENVELOPE_PAYLOAD as u64,
+            });
+        }
+        let suffix = NEXT_HOP_LEN + OFFSET_PAYLOAD + payload_len;
+        let Some(&relay_hops) = buf.get(suffix + 8) else {
+            return Err(ProtoError::BufferTooShort {
+                need: suffix + 9,
+                got: buf.len(),
+            });
+        };
+        let mut cursor = suffix + 9;
+        let mut attempt = false;
+        let mut ordered = true;
+        let mut remaining = None;
+        let mut offset = None;
+        while let Some(&marker) = buf.get(cursor) {
+            match marker {
+                FORWARD_DELIVERY_ATTEMPT_MARKER if !attempt => attempt = true,
+                FORWARD_TRAFFIC_CLASS_MARKER if ordered => ordered = false,
+                FORWARD_REMAINING_LIFETIME_MARKER => {
+                    let ms = super::read_u32_be(buf, cursor + 1)?;
+                    if !ordered
+                        || u64::from(ms) > u64::from(ttl_secs) * 1000
+                        || cursor + 5 != buf.len()
+                    {
+                        return Err(ForwardLifetime::invalid());
+                    }
+                    remaining = Some(std::time::Duration::from_millis(u64::from(ms)));
+                    offset = Some(cursor + 1);
+                    break;
+                }
+                // An envelope with an unknown or duplicate extension keeps
+                // legacy decode behavior and cannot be extended at egress.
+                _ => {
+                    ordered = false;
+                    break;
+                }
+            }
+            if buf.get(cursor + 1).is_none() {
+                ordered = false;
+                break;
+            }
+            cursor += 2;
+        }
+        Ok((
+            ForwardLifetime {
+                created_at,
+                ttl_secs,
+                relay_hops,
+                ordered,
+                source: relay_hops == 0,
+                remaining,
+            },
+            offset,
+        ))
+    }
+
+    fn frame_forward_offset(frame: &[u8]) -> Option<(crate::FrameHeader, usize)> {
+        use crate::family::{DeliveryMsg, FrameFamily};
+        if *frame.get(5)? != FrameFamily::Delivery as u8 {
+            return None;
+        }
+        let offset =
+            match DeliveryMsg::try_from(u16::from_be_bytes(frame.get(6..8)?.try_into().ok()?))
+                .ok()?
+            {
+                DeliveryMsg::Forward => crate::HEADER_SIZE,
+                DeliveryMsg::RecursiveRelay => {
+                    crate::HEADER_SIZE + RecursiveRelayPayload::HEADER_SIZE
+                }
+                _ => return None,
+            };
+        let header = crate::codec::decode_header(frame).ok()?;
+        if header.body_len as usize != frame.len() - crate::HEADER_SIZE {
+            return None;
+        }
+        Some((header, offset))
+    }
+
+    /// Check Forward and RecursiveRelay records without copying their payload.
+    pub fn frame_lifetime(frame: &[u8]) -> Option<ForwardLifetime> {
+        let (_, start) = Self::frame_forward_offset(frame)?;
+        let mut fields = Self::wire_lifetime(frame.get(start..)?).ok()?;
+        fields.source &= start == crate::HEADER_SIZE;
+        Some(fields)
+    }
+
+    /// Preserve the source/relay distinction when an intermediary unwraps a
+    /// RecursiveRelay for direct forwarding.
+    pub fn mark_forwarded(frame: &mut [u8]) -> bool {
+        let Some((_, start)) = Self::frame_forward_offset(frame) else {
+            return false;
+        };
+        let Ok(payload_len) = super::read_u32_be(frame, start + 32 + OFFSET_PAYLOAD_LEN) else {
+            return false;
+        };
+        if payload_len as usize > MAX_ENVELOPE_PAYLOAD {
+            return false;
+        }
+        let Some(hops) = frame.get_mut(start + 32 + OFFSET_PAYLOAD + payload_len as usize + 8)
+        else {
+            return false;
+        };
+        *hops = (*hops).max(1);
+        true
+    }
+
+    /// Append the lifetime suffix or reduce an existing value. Returns false for
+    /// other frame families, realtime Forward frames and malformed envelopes.
+    /// The caller owns a local deadline and supplies its remaining duration.
+    pub fn set_ordered_lifetime(frame: &mut Vec<u8>, remaining: std::time::Duration) -> bool {
+        let Some((mut header, start)) = Self::frame_forward_offset(frame) else {
+            return false;
+        };
+        let Some(body) = frame.get(start..) else {
+            return false;
+        };
+        let Ok((lifetime, location)) = Self::wire_lifetime_with_offset(body) else {
+            return false;
+        };
+        if !lifetime.ordered {
+            return false;
+        }
+        let ms = remaining
+            .as_millis()
+            .min(u128::from(lifetime.ttl_secs) * 1000)
+            .min(
+                lifetime
+                    .remaining
+                    .map_or(u128::MAX, |previous| previous.as_millis()),
+            ) as u32;
+        if let Some(offset) = location {
+            frame[start + offset..start + offset + 4].copy_from_slice(&ms.to_be_bytes());
+        } else {
+            let Some(size) = header.body_len.checked_add(5) else {
+                return false;
+            };
+            if size > crate::codec::MAX_FRAME_BODY {
+                return false;
+            }
+            header.body_len = size;
+            frame[..crate::HEADER_SIZE].copy_from_slice(&crate::codec::encode_header(&header));
+            frame.push(FORWARD_REMAINING_LIFETIME_MARKER);
+            frame.extend_from_slice(&ms.to_be_bytes());
+        }
+        true
     }
 
     /// Return whether the wire body is safe to carry on the lossy QUIC
@@ -1278,6 +1466,73 @@ mod tests {
     #[test]
     fn chunked_envelope_truncated_rejected() {
         assert!(ChunkedEnvelopePayload::decode(&[CHUNKED_ENVELOPE_MARKER; 10]).is_err());
+    }
+
+    #[test]
+    fn relative_ordered_lifetime_preserves_legacy_fields_and_cannot_grow() {
+        use crate::family::{DeliveryMsg, FrameFamily};
+        use std::time::Duration;
+
+        let mut forward = ForwardPayload {
+            next_hop_node_id: [0x55; 32],
+            envelope: sample_envelope(),
+            relay_hops: 2,
+            delivery_attempt: Some(2),
+            traffic_class: None,
+        };
+        forward.envelope.ttl_secs = 30;
+        let mut header =
+            crate::FrameHeader::new(FrameFamily::Delivery as u8, DeliveryMsg::Forward as u16);
+        let body = forward.encode();
+        header.body_len = body.len() as u32;
+        let mut frame = crate::codec::encode_frame(&header, &body);
+        assert!(ForwardPayload::set_ordered_lifetime(
+            &mut frame,
+            Duration::from_secs(8)
+        ));
+        assert!(ForwardPayload::set_ordered_lifetime(
+            &mut frame,
+            Duration::from_secs(20)
+        ));
+        let fields = ForwardPayload::frame_lifetime(&frame).unwrap();
+        assert_eq!(fields.remaining, Some(Duration::from_secs(8)));
+        assert_eq!(fields.created_at, forward.envelope.created_at);
+        assert_eq!(
+            ForwardPayload::decode(&frame[crate::HEADER_SIZE..]).unwrap(),
+            forward
+        );
+
+        let last = frame.len() - 4;
+        frame[last..].copy_from_slice(&30_001_u32.to_be_bytes());
+        assert!(ForwardPayload::wire_lifetime(&frame[crate::HEADER_SIZE..]).is_err());
+        let truncated = &frame[crate::HEADER_SIZE..frame.len() - 1];
+        assert!(ForwardPayload::wire_lifetime(truncated).is_err());
+
+        forward.relay_hops = 0;
+        let mut frame = crate::codec::encode_frame(&header, &forward.encode());
+        assert!(ForwardPayload::frame_lifetime(&frame).unwrap().source);
+        assert!(ForwardPayload::mark_forwarded(&mut frame));
+        let fields = ForwardPayload::frame_lifetime(&frame).unwrap();
+        assert!(!fields.source);
+        assert!(fields.remaining.is_none());
+        forward.relay_hops = 1;
+        assert_eq!(
+            ForwardPayload::decode(&frame[crate::HEADER_SIZE..]).unwrap(),
+            forward
+        );
+
+        forward.traffic_class = Some(crate::header::priority::INTERACTIVE);
+        forward.delivery_attempt = None;
+        forward.envelope.require_ack = false;
+        let bytes = forward.encode();
+        header.body_len = bytes.len() as u32;
+        let mut frame = crate::codec::encode_frame(&header, &bytes);
+        assert!(ForwardPayload::is_realtime_datagram_eligible(&bytes));
+        assert!(!ForwardPayload::set_ordered_lifetime(
+            &mut frame,
+            Duration::from_secs(1)
+        ));
+        assert_eq!(&frame[crate::HEADER_SIZE..], &bytes);
     }
 
     fn sample_envelope() -> DeliveryEnvelope {

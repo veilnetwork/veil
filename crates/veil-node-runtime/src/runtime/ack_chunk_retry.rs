@@ -142,10 +142,19 @@ pub(super) fn try_admit_single_retry(
     hop: [u8; 32],
     frame: &[u8],
     attempt: u32,
+    expires_at: Option<Instant>,
 ) -> bool {
-    let Some(prepared) = super::prepare_ack_retransmit_frame(frame, hop, attempt) else {
+    let Some(mut prepared) = super::prepare_ack_retransmit_frame(frame, hop, attempt) else {
         return false;
     };
+    if let Some(deadline) = expires_at {
+        let budget = deadline.saturating_duration_since(Instant::now());
+        if budget.as_millis() == 0
+            || !veil_proto::delivery::ForwardPayload::set_ordered_lifetime(&mut prepared, budget)
+        {
+            return false;
+        }
+    }
     registry.send_to(&hop, veil_proto::ipc::LOCAL_RECOVERABLE_DATA_LANE, prepared)
 }
 
@@ -191,7 +200,7 @@ pub(super) async fn admit_chunk_retry(
                     return None;
                 }
                 let prepared = super::prepare_ack_retransmit_frame(frame, hop, retry.attempt)?;
-                let mut admission = sender.send_reliable_to(&hop, prepared);
+                let mut admission = sender.send_reliable_to_before(&hop, prepared, deadline);
                 let mut guarded = std::pin::pin!(poll_fn(|cx| {
                     // Capacity can become available before the next timer tick.
                     // Recheck before polling the future that can consume it.
@@ -256,6 +265,7 @@ mod tests {
         let mut originals = Vec::new();
         let mut queue = veil_session::priority_queue::PriorityQueue::with_default_weights();
         let mut saw_backpressure = false;
+        let deadline = Instant::now() + Duration::from_secs(8);
         for n in 0..32u8 {
             let body = ForwardPayload {
                 next_hop_node_id: [8; 32],
@@ -283,14 +293,20 @@ mod tests {
             header.body_len = body.len() as u32;
             let mut frame = veil_proto::codec::encode_header(&header).to_vec();
             frame.extend(body);
-            if !try_admit_single_retry(&registry, hop, &frame, 2) {
+            if !try_admit_single_retry(&registry, hop, &frame, 2, Some(deadline)) {
                 saw_backpressure = true;
                 // Consume ingress before offering the retry again. This
                 // fixture checks scheduling markers and E2E bytes; the real
                 // scheduler's retained credit is covered in veil-session.
                 let (lane, admitted) = outbox.try_recv().unwrap();
                 queue.push(lane, admitted);
-                assert!(try_admit_single_retry(&registry, hop, &frame, 2));
+                assert!(try_admit_single_retry(
+                    &registry,
+                    hop,
+                    &frame,
+                    2,
+                    Some(deadline)
+                ));
             }
             originals.push(frame);
         }
@@ -312,7 +328,18 @@ mod tests {
         assert_eq!(&*queue.pop().unwrap(), b"transit");
         for original in &originals {
             let frame = queue.pop().unwrap();
-            assert_eq!(&frame[..HEADER_SIZE], &original[..HEADER_SIZE]);
+            let mut expected = veil_proto::codec::decode_header(original).unwrap();
+            expected.body_len = (frame.len() - HEADER_SIZE) as u32;
+            assert_eq!(
+                &frame[..HEADER_SIZE],
+                &veil_proto::codec::encode_header(&expected)
+            );
+            let lifetime = ForwardPayload::frame_lifetime(&frame).unwrap();
+            assert!(
+                lifetime.remaining.is_some_and(|budget| {
+                    !budget.is_zero() && budget <= Duration::from_secs(8)
+                })
+            );
             let forwarded = ForwardPayload::decode(&frame[HEADER_SIZE..]).unwrap();
             let old = ForwardPayload::decode(&original[HEADER_SIZE..]).unwrap();
             assert_eq!(forwarded.next_hop_node_id, hop);
@@ -329,12 +356,26 @@ mod tests {
         assert!(queue.is_empty(), "one frame per retry, with no duplicate");
         assert!(!try_admit_single_retry(
             &registry,
+            hop,
+            &originals[0],
+            2,
+            Some(Instant::now())
+        ));
+        assert!(!try_admit_single_retry(
+            &registry,
             [10; 32],
             &originals[0],
-            2
+            2,
+            None,
         ));
-        assert!(!try_admit_single_retry(&registry, hop, &[], 2));
-        assert!(!try_admit_single_retry(&registry, hop, &originals[0], 256));
+        assert!(!try_admit_single_retry(&registry, hop, &[], 2, None));
+        assert!(!try_admit_single_retry(
+            &registry,
+            hop,
+            &originals[0],
+            256,
+            None
+        ));
         assert!(outbox.try_recv().is_err());
     }
 

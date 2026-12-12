@@ -85,11 +85,21 @@ async fn delivery_round_trip(
                 route
                     .incoming(&received, reliable_streams::Route::Child(child))
                     .unwrap();
-                assert_eq!(&received[..], &frame);
-                let payload = veil_proto::delivery::ForwardPayload::decode(
-                    &received[veil_proto::header::HEADER_SIZE..],
-                )
-                .unwrap();
+                use veil_proto::delivery::ForwardPayload;
+                let header_size = veil_proto::HEADER_SIZE;
+                let mut expected_header = veil_proto::codec::decode_header(&frame).unwrap();
+                expected_header.body_len = (received.len() - header_size) as u32;
+                assert_eq!(
+                    &received[..header_size],
+                    &veil_proto::codec::encode_header(&expected_header)
+                );
+                let lifetime = ForwardPayload::frame_lifetime(&received).unwrap();
+                assert!(lifetime.remaining.is_some_and(|budget| !budget.is_zero()));
+                let payload = ForwardPayload::decode(&received[header_size..]).unwrap();
+                assert_eq!(
+                    payload,
+                    ForwardPayload::decode(&frame[header_size..]).unwrap()
+                );
                 assert_eq!(payload.envelope.content_id, [byte; 32]);
                 assert_eq!(payload.envelope.payload, vec![byte; 4542]);
                 assert!(payload.envelope.require_ack);

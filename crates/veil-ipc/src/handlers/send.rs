@@ -650,6 +650,10 @@ async fn forward_ordinary_family_copy(
     // Use the normal reliable source and shared deadline for all
     // chunks, never the call-control datagram lane. The encrypted
     // envelope has no media/application priority visible to relays.
+    let family_deadline = family_deadline.min(
+        tokio::time::Instant::now() + std::time::Duration::from_secs(u64::from(envelope.ttl_secs)),
+    );
+    let expires_at = family_deadline.into_std();
     let eligible = hops.get(..3).unwrap_or(&hops);
     let order = if ctx.app_registry.peer_revocations_enabled() {
         // Charge for the sealed payload and its relay framing. Large copies
@@ -695,7 +699,7 @@ async fn forward_ordinary_family_copy(
                 {
                     return DirectAdmission::Rejected;
                 }
-                if !reg.send_reliable_to(&hop, frame).await {
+                if !reg.send_reliable_to_before(&hop, frame, expires_at).await {
                     return DirectAdmission::Missing;
                 }
             }
@@ -703,6 +707,9 @@ async fn forward_ordinary_family_copy(
         })
         .await;
         match admitted {
+            Ok(DirectAdmission::Missing) if tokio::time::Instant::now() >= family_deadline => {
+                return DirectAdmission::TimedOut;
+            }
             Ok(DirectAdmission::Missing) => {} // a closed hop may use an alternate path
             Ok(result) => return result,
             Err(_) => return DirectAdmission::TimedOut, // source pressure keeps the same deadline
@@ -1239,8 +1246,8 @@ pub(crate) struct IpcSendContext {
 }
 
 impl IpcSendContext {
-    // All hops still read the legacy Unix field. Local queue deadlines are
-    // calculated from elapsed time even when this calendar comes from a quorum.
+    // Older relays and realtime datagrams still use the legacy Unix field.
+    // Local queue deadlines are calculated from elapsed time.
     async fn envelope_timestamp(
         &self,
         deadline: tokio::time::Instant,
@@ -3022,7 +3029,12 @@ async fn handle_ipc_send_inner(
                                 let accepted = if relay_realtime {
                                     reg.send_to(next_hop, local_priority, frame.clone())
                                 } else {
-                                    reg.send_reliable_to(next_hop, frame.clone()).await
+                                    reg.send_reliable_to_before(
+                                        next_hop,
+                                        frame.clone(),
+                                        admission_deadline.into_std(),
+                                    )
+                                    .await
                                 };
                                 if !accepted {
                                     return false;
@@ -3048,7 +3060,7 @@ async fn handle_ipc_send_inner(
                             }
                             break;
                         }
-                        if admitted.is_err() {
+                        if admitted.is_err() || tokio::time::Instant::now() >= admission_deadline {
                             timing.relay_status.set("timeout");
                             // A slow source queue is not evidence of a dead hop.
                             // Do not spray another full copy after the deadline.

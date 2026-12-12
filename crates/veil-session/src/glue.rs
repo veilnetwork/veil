@@ -222,6 +222,23 @@ impl veil_types::FrameBroadcaster for SessionTxBroadcaster {
         })
     }
 
+    fn send_reliable_to_before<'a>(
+        &'a self,
+        peer_id: &'a [u8; 32],
+        bytes: Vec<u8>,
+        expires_at: std::time::Instant,
+    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = bool> + Send + 'a>> {
+        let sender = rlock!(self.inner).get_sender(peer_id).cloned();
+        Box::pin(async move {
+            let Some(sender) = sender else {
+                return false;
+            };
+            sender
+                .send_reliable_until(veil_bufpool::pooled_shared_from_vec(bytes), expires_at)
+                .await
+        })
+    }
+
     fn send_direct_app_chunk_to<'a>(
         &'a self,
         peer_id: &'a [u8; 32],

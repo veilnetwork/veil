@@ -277,6 +277,19 @@ pub trait FrameBroadcaster: Send + Sync {
         Box::pin(async move { self.send_to(peer_id, 3, bytes) })
     }
 
+    /// Await reliable admission while carrying the source's existing deadline.
+    fn send_reliable_to_before<'a>(
+        &'a self,
+        peer_id: &'a [u8; 32],
+        bytes: Vec<u8>,
+        expires_at: std::time::Instant,
+    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = bool> + Send + 'a>> {
+        if std::time::Instant::now() >= expires_at {
+            return Box::pin(async { false });
+        }
+        self.send_reliable_to(peer_id, bytes)
+    }
+
     /// Fan `bytes` out to every registered session at `priority`. Closed
     /// channels are evicted; full channels drop the frame.
     fn send_to_all_with_priority(&self, priority: u8, bytes: Arc<[u8]>);

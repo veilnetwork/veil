@@ -5947,7 +5947,7 @@ impl SessionRunner {
                     // it. Previously a full (but healthy) channel was treated as
                     // a write failure below and tore down the whole obfs4/TCP
                     // session during a short bulk burst.
-                    && let Some(envelope) = pq.pop_admitted_envelope(|priority, frame, owned_reliable, local_work| {
+                    && let Some(mut envelope) = pq.pop_admitted_envelope(|priority, frame, owned_reliable, local_work| {
                         use crate::priority_queue::HeadAdmission;
                         use crate::reliable_frames::FrameReservationError;
                         use reliable_streams::Route;
@@ -6176,6 +6176,10 @@ impl SessionRunner {
                             auxiliary_apps.close(child);
                             if let Some(ready) = reliable_ready.as_ref().filter(|ready| ready.id() == child) { ready.handle().close(); }
                         }
+                        continue;
+                    }
+                    if !envelope.prepare_ordered_forward(std::time::Instant::now()) {
+                        child_reservation.take();
                         continue;
                     }
                     if let Some(reservation) = child_reservation.take() {
@@ -8250,6 +8254,13 @@ mod realtime_lane_frame_tests {
         );
         assert!(!datagram_lane_supports_frame(&ordinary, true, true));
         assert!(datagram_lane_supports_frame(&transit, true, true));
+        let expected = ForwardPayload::decode(&ordinary[veil_proto::HEADER_SIZE..]).unwrap();
+        let assert_ordinary = |bytes: &[u8]| {
+            let lifetime = ForwardPayload::frame_lifetime(bytes).unwrap();
+            assert!(lifetime.remaining.is_some_and(|budget| !budget.is_zero()));
+            let delivered = ForwardPayload::decode(&bytes[veil_proto::HEADER_SIZE..]).unwrap();
+            assert_eq!(delivered, expected);
+        };
         for capabilities in [None, Some((true, false)), Some((true, true))] {
             let mut pq = PriorityQueue::with_default_weights();
             for bytes in [&ordinary, &transit, &ordinary] {
@@ -8272,14 +8283,11 @@ mod realtime_lane_frame_tests {
                     HeadAdmission::Allow
                 }
             }) {
-                assert_eq!(
-                    &envelope.frame.1[..],
-                    if ordinary_count == 1 {
-                        &transit[..]
-                    } else {
-                        &ordinary[..]
-                    }
-                );
+                if ordinary_count == 1 {
+                    assert_eq!(&envelope.frame.1[..], &transit[..]);
+                } else {
+                    assert_ordinary(&envelope.frame.1);
+                }
                 ordinary_count += 1;
             }
             if capabilities == Some((true, true)) {
@@ -8291,7 +8299,7 @@ mod realtime_lane_frame_tests {
                         .1[..],
                     &transit[..]
                 );
-                assert_eq!(&pq.pop().unwrap()[..], &ordinary[..]);
+                assert_ordinary(&pq.pop().unwrap());
             } else {
                 // Legacy/unsupported transports keep the ordered compatibility
                 // path and cannot spin forever on an unsupported FIFO head.

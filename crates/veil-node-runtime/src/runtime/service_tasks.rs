@@ -2065,6 +2065,7 @@ impl NodeRuntime {
                                     hop,
                                     frame,
                                     attempt,
+                                    expires_at,
                                 );
                                 if sent {
                                     if hop != next_hop {

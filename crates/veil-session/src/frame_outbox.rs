@@ -41,8 +41,7 @@ const MAX_RESERVED_BURST: usize = 8;
 const MAX_CONTROL_BURST: usize = 4;
 pub(crate) const NETWORK_CONTROL_QUEUE_DEPTH: usize = 64;
 
-/// Local transport metadata follows a frame through the ordinary queue. It
-/// never changes the wire header, priority, FIFO position or queue budget.
+/// Local transport metadata follows a frame through the ordinary queue.
 #[derive(Debug)]
 pub struct FrameEnvelope {
     pub(crate) local_work: Option<veil_types::local_lossy_work::LocalLossyCell>,
@@ -52,7 +51,8 @@ pub struct FrameEnvelope {
     /// runner, but residence in this upstream queue must count toward its age.
     /// Never serialized, and never derived from a peer's clock or wire hint.
     pub(crate) queued_at: Instant,
-    /// Trusted local producer deadline; never serialized or accepted from peers.
+    /// Process-local producer or relay deadline. Only the remaining budget of
+    /// an ordered Forward can be serialized.
     pub(crate) expires_at: Option<Instant>,
     /// Endpoint-only reliable admission. Held through the scheduler, never
     /// serialized or inferred from a remote frame's priority or contents.
@@ -61,16 +61,71 @@ pub struct FrameEnvelope {
 }
 
 impl From<PriorityFrame> for FrameEnvelope {
-    fn from(frame: PriorityFrame) -> Self {
+    fn from(mut frame: PriorityFrame) -> Self {
+        let queued_at = Instant::now();
+        let lifetime = veil_proto::delivery::ForwardPayload::frame_lifetime(&frame.1)
+            .filter(|lifetime| lifetime.ordered);
+        let expires_at = lifetime.and_then(|lifetime| {
+            let remaining = lifetime.remaining.or_else(|| {
+                lifetime
+                    .source
+                    .then(|| std::time::Duration::from_secs(u64::from(lifetime.ttl_secs)))
+            })?;
+            queued_at.checked_add(remaining)
+        });
+        if let (Some(deadline), Some(lifetime)) = (expires_at, lifetime)
+            && lifetime.remaining.is_none()
+        {
+            let mut encoded = frame.1.to_vec();
+            if veil_proto::delivery::ForwardPayload::set_ordered_lifetime(
+                &mut encoded,
+                deadline.saturating_duration_since(queued_at),
+            ) {
+                frame.1 = veil_bufpool::pooled_shared_from_vec(encoded);
+            }
+        }
         Self {
             frame,
             carrier: None,
-            queued_at: Instant::now(),
-            expires_at: None,
+            queued_at,
+            expires_at,
             reliable_credit: None,
             signaling_pending: None,
             local_work: None,
         }
+    }
+}
+
+impl FrameEnvelope {
+    fn cap_expiry(&mut self, deadline: Option<Instant>) {
+        if let Some(deadline) = deadline {
+            self.expires_at = Some(self.expires_at.map_or(deadline, |old| old.min(deadline)));
+        }
+    }
+
+    /// Stamp the remaining budget after ordered admission, just before
+    /// committing the carrier or advancing the canonical session cipher.
+    pub(crate) fn prepare_ordered_forward(&mut self, now: Instant) -> bool {
+        let Some(deadline) = self.expires_at else {
+            return true;
+        };
+        let Some(previous) = veil_proto::delivery::ForwardPayload::frame_lifetime(&self.frame.1)
+            .and_then(|lifetime| lifetime.remaining)
+        else {
+            return true;
+        };
+        let remaining = deadline.saturating_duration_since(now);
+        if remaining.as_millis() == 0 {
+            return false;
+        }
+        if remaining.as_millis() >= previous.as_millis() {
+            return true;
+        }
+        let mut frame = self.frame.1.to_vec();
+        if veil_proto::delivery::ForwardPayload::set_ordered_lifetime(&mut frame, remaining) {
+            self.frame.1 = veil_bufpool::pooled_shared_from_vec(frame);
+        }
+        true
     }
 }
 
@@ -214,7 +269,7 @@ impl FrameSender {
             return false;
         }
         let mut envelope = FrameEnvelope::from(frame);
-        envelope.expires_at = cell.expires_at();
+        envelope.cap_expiry(cell.expires_at());
         if envelope
             .expires_at
             .is_some_and(|until| Instant::now() >= until)
@@ -232,7 +287,7 @@ impl FrameSender {
         }
         let lane = self.lane(&frame);
         let mut envelope = FrameEnvelope::from(frame);
-        envelope.expires_at = Some(expires_at);
+        envelope.cap_expiry(Some(expires_at));
         if envelope.frame.0 == crate::LOCAL_SIGNALING_LANE {
             envelope.signaling_pending = Some(
                 self.source_activity
@@ -253,26 +308,26 @@ impl FrameSender {
             self.lane(&frame)
         };
         let recoverable = frame.0 == veil_proto::ipc::LOCAL_RECOVERABLE_DATA_LANE;
+        let mut envelope = FrameEnvelope::from(frame);
         let credit = if control || recoverable {
             if lane.is_closed() {
-                return Err(mpsc::error::TrySendError::Closed(frame));
+                return Err(mpsc::error::TrySendError::Closed(envelope.frame));
             }
             let (credits, cost) = if recoverable {
                 (
                     self.reliable_credits.clone(),
-                    reliable_source_cost(frame.1.len()),
+                    reliable_source_cost(envelope.frame.1.len()),
                 )
             } else {
                 (self.control_credits.clone(), 1)
             };
             match credits.try_acquire_many_owned(cost) {
                 Ok(credit) => Some(credit),
-                Err(_) => return Err(mpsc::error::TrySendError::Full(frame)),
+                Err(_) => return Err(mpsc::error::TrySendError::Full(envelope.frame)),
             }
         } else {
             None
         };
-        let mut envelope = FrameEnvelope::from(frame);
         if envelope.frame.0 == crate::LOCAL_SIGNALING_LANE {
             envelope.signaling_pending =
                 Some(self.source_activity.pending_signal(envelope.queued_at));
@@ -305,27 +360,27 @@ impl FrameSender {
             self.lane(&frame)
         };
         let recoverable = frame.0 == veil_proto::ipc::LOCAL_RECOVERABLE_DATA_LANE;
+        let mut envelope = FrameEnvelope::from(frame);
         let credit = if control || recoverable {
             let (credits, cost) = if recoverable {
                 (
                     self.reliable_credits.clone(),
-                    reliable_source_cost(frame.1.len()),
+                    reliable_source_cost(envelope.frame.1.len()),
                 )
             } else {
                 (self.control_credits.clone(), 1)
             };
             tokio::select! {
                 biased;
-                _ = lane.closed() => return Err(mpsc::error::SendError(frame)),
+                _ = lane.closed() => return Err(mpsc::error::SendError(envelope.frame)),
                 permit = credits.acquire_many_owned(cost) => match permit {
                     Ok(credit) => Some(credit),
-                    Err(_) => return Err(mpsc::error::SendError(frame)),
+                    Err(_) => return Err(mpsc::error::SendError(envelope.frame)),
                 },
             }
         } else {
             None
         };
-        let mut envelope = FrameEnvelope::from(frame);
         if envelope.frame.0 == crate::LOCAL_SIGNALING_LANE {
             envelope.signaling_pending =
                 Some(self.source_activity.pending_signal(envelope.queued_at));
@@ -339,7 +394,30 @@ impl FrameSender {
     /// A bounded reliable source keeps its admission credit while waiting in
     /// ingress AND the scheduler, so draining ingress cannot erase pressure.
     pub(crate) async fn send_reliable(&self, bytes: veil_bufpool::PooledShared) -> bool {
-        let cost = reliable_source_cost(bytes.len());
+        self.send_reliable_with_deadline(bytes, None).await
+    }
+
+    pub(crate) async fn send_reliable_until(
+        &self,
+        bytes: veil_bufpool::PooledShared,
+        deadline: Instant,
+    ) -> bool {
+        tokio::time::timeout_at(
+            deadline.into(),
+            self.send_reliable_with_deadline(bytes, Some(deadline)),
+        )
+        .await
+        .unwrap_or(false)
+    }
+
+    async fn send_reliable_with_deadline(
+        &self,
+        bytes: veil_bufpool::PooledShared,
+        deadline: Option<Instant>,
+    ) -> bool {
+        let mut envelope = FrameEnvelope::from((veil_proto::priority::BACKGROUND, bytes));
+        envelope.cap_expiry(deadline);
+        let cost = reliable_source_cost(envelope.frame.1.len());
         let credit = tokio::select! {
             biased;
             // Already admitted records can outlive this receiver in a child
@@ -351,7 +429,7 @@ impl FrameSender {
                         .duration_since(std::time::UNIX_EPOCH).unwrap_or_default().as_millis();
                     log::info!(
                         "session.rt_trace.reliable_source_closed at_ms={at_ms} bytes={} credits={}",
-                        bytes.len(), self.reliable_credits.available_permits(),
+                        envelope.frame.1.len(), self.reliable_credits.available_permits(),
                     );
                 }
                 return false;
@@ -361,19 +439,15 @@ impl FrameSender {
                 Err(_) => return false,
             },
         };
-        crate::frame_diag::note_chunk_frame("source_enqueue", &bytes);
-        self.ordinary
-            .send(FrameEnvelope {
-                frame: (veil_proto::priority::BACKGROUND, bytes),
-                carrier: None,
-                queued_at: Instant::now(),
-                expires_at: None,
-                reliable_credit: Some(credit),
-                signaling_pending: None,
-                local_work: None,
-            })
-            .await
-            .is_ok()
+        crate::frame_diag::note_chunk_frame("source_enqueue", &envelope.frame.1);
+        if envelope
+            .expires_at
+            .is_some_and(|until| Instant::now() >= until)
+        {
+            return false;
+        }
+        envelope.reliable_credit = Some(credit);
+        self.ordinary.send(envelope).await.is_ok()
     }
 
     /// A return carrier always uses the ordinary neutral FIFO; callers cannot
@@ -383,15 +457,9 @@ impl FrameSender {
         bytes: veil_bufpool::PooledShared,
         carrier: veil_anonymity::circuit_carrier::Carrier,
     ) -> Result<(), mpsc::error::TrySendError<FrameEnvelope>> {
-        self.ordinary.try_send(FrameEnvelope {
-            frame: (veil_proto::priority::INTERACTIVE, bytes),
-            carrier: Some(carrier),
-            queued_at: Instant::now(),
-            expires_at: None,
-            reliable_credit: None,
-            signaling_pending: None,
-            local_work: None,
-        })
+        let mut envelope = FrameEnvelope::from((veil_proto::priority::INTERACTIVE, bytes));
+        envelope.carrier = Some(carrier);
+        self.ordinary.try_send(envelope)
     }
 
     pub fn is_closed(&self) -> bool {
@@ -752,6 +820,49 @@ impl Drop for FrameOutbox {
 mod tests {
     use super::*;
     use veil_proto::priority::{INTERACTIVE, REALTIME};
+
+    #[test]
+    fn ordered_forward_reduces_the_wire_budget_after_queueing() {
+        use std::time::Duration;
+        use veil_proto::delivery::{DeliveryEnvelope, ForwardPayload};
+        use veil_proto::family::{DeliveryMsg, FrameFamily};
+        let source = ForwardPayload {
+            next_hop_node_id: [2; 32],
+            envelope: DeliveryEnvelope {
+                recipient: veil_proto::recipient::Recipient::any([3; 32]),
+                sender_node_id: [1; 32],
+                src_app_id: [4; 32],
+                app_id: [5; 32],
+                endpoint_id: 7,
+                content_id: [6; 32],
+                created_at: 300,
+                ttl_secs: 30,
+                payload: vec![0x11],
+                trace_id: 0,
+                require_ack: true,
+            },
+            relay_hops: 0,
+            delivery_attempt: Some(1),
+            traffic_class: None,
+        };
+        let mut header =
+            veil_proto::FrameHeader::new(FrameFamily::Delivery as u8, DeliveryMsg::Forward as u16);
+        let body = source.encode();
+        header.body_len = body.len() as u32;
+        let frame = veil_proto::codec::encode_frame(&header, &body);
+        let mut envelope = FrameEnvelope::from((
+            veil_proto::priority::INTERACTIVE,
+            veil_bufpool::pooled_shared_from_vec(frame),
+        ));
+        let admitted = envelope.queued_at;
+        let queued_len = envelope.frame.1.len();
+        assert!(envelope.prepare_ordered_forward(admitted + Duration::from_secs(6)));
+        assert_eq!(envelope.frame.1.len(), queued_len);
+        let lifetime = ForwardPayload::frame_lifetime(&envelope.frame.1).unwrap();
+        assert_eq!(lifetime.remaining, Some(Duration::from_secs(24)));
+        assert_eq!(lifetime.created_at, 300);
+        assert!(!envelope.prepare_ordered_forward(admitted + Duration::from_secs(30)));
+    }
 
     #[tokio::test]
     async fn interactive_control_does_not_spend_a_recoverable_cell_credit() {

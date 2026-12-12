@@ -344,9 +344,16 @@ pub(super) async fn admit_direct_sealed(
     ) else {
         return DirectAdmission::Rejected;
     };
+    let deadline = deadline.min(
+        tokio::time::Instant::now() + std::time::Duration::from_secs(u64::from(envelope.ttl_secs)),
+    );
+    let expires_at = deadline.into_std();
     match tokio::time::timeout_at(deadline, async {
         for frame in chunks.frames_for(device) {
-            if !reg.send_reliable_to(&device, frame).await {
+            if !reg
+                .send_reliable_to_before(&device, frame, expires_at)
+                .await
+            {
                 return false;
             }
         }
@@ -355,6 +362,7 @@ pub(super) async fn admit_direct_sealed(
     .await
     {
         Ok(true) => DirectAdmission::Accepted,
+        Ok(false) if tokio::time::Instant::now() >= deadline => DirectAdmission::TimedOut,
         Ok(false) => DirectAdmission::Missing,
         Err(_) => DirectAdmission::TimedOut,
     }

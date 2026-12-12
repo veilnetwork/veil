@@ -210,10 +210,19 @@ impl FrameDispatcher {
         registry: &veil_session::SessionTxRegistry,
         peer: &NodeIdBytes,
         priority: u8,
-        frame: Vec<u8>,
+        mut frame: Vec<u8>,
         carrier: Option<&veil_anonymity::circuit_carrier::Carrier>,
         ack: Option<ForwardAck>,
+        deadline: Option<std::time::Instant>,
     ) -> Result<(), veil_session::SendToError> {
+        if let Some(deadline) = deadline {
+            let remaining = deadline.saturating_duration_since(std::time::Instant::now());
+            if remaining.as_millis() == 0
+                || !ForwardPayload::set_ordered_lifetime(&mut frame, remaining)
+            {
+                return Err(veil_session::SendToError::Full);
+            }
+        }
         if let Some(carrier) = carrier {
             return registry.send_to_on_carrier_result(peer, frame, carrier.clone());
         }
@@ -321,6 +330,7 @@ impl FrameDispatcher {
             relay_hops_out,
             None,
             false,
+            None,
         )
     }
 
@@ -332,6 +342,7 @@ impl FrameDispatcher {
         relay_hops_out: u8,
         carrier: Option<&veil_anonymity::circuit_carrier::Carrier>,
         private_ordered: bool,
+        deadline: Option<std::time::Instant>,
     ) -> bool {
         let Some(targets) = self.resolve_sovereign_delivery_targets(&payload.envelope.recipient)
         else {
@@ -373,7 +384,15 @@ impl FrameDispatcher {
             frame.extend_from_slice(&suffix);
 
             if self
-                .send_forward_on_ingress(&reg_guard, &target, traffic_class, frame, carrier, ack)
+                .send_forward_on_ingress(
+                    &reg_guard,
+                    &target,
+                    traffic_class,
+                    frame,
+                    carrier,
+                    ack,
+                    deadline,
+                )
                 .is_ok()
             {
                 if private_ordered && reg_guard.relay_pressured(&target, true, None) == Some(true) {
@@ -1049,6 +1068,7 @@ impl FrameDispatcher {
             relay_hops_out,
             traffic_class,
             None,
+            None,
         )
     }
 
@@ -1060,6 +1080,7 @@ impl FrameDispatcher {
         relay_hops_out: u8,
         traffic_class: u8,
         carrier: Option<&veil_anonymity::circuit_carrier::Carrier>,
+        deadline: Option<std::time::Instant>,
     ) -> bool {
         let (Some(gl), Some(reg)) = (&self.gateway_list, &self.session_tx_registry) else {
             return false;
@@ -1104,8 +1125,16 @@ impl FrameDispatcher {
         frame.extend_from_slice(&envelope_bytes);
         frame.extend_from_slice(&gw_suffix);
         let ack = self.forward_ack(payload, peer_id, carrier);
-        self.send_forward_on_ingress(&rlock!(reg), &gw, traffic_class, frame, carrier, ack)
-            .is_ok()
+        self.send_forward_on_ingress(
+            &rlock!(reg),
+            &gw,
+            traffic_class,
+            frame,
+            carrier,
+            ack,
+            deadline,
+        )
+        .is_ok()
     }
 
     /// DHT recursive-relay fallback: when neither route_cache nor a gateway
@@ -1118,7 +1147,7 @@ impl FrameDispatcher {
         peer_id: NodeId,
         fwd_dst: NodeIdBytes,
     ) -> bool {
-        self.try_recursive_relay_with_ingress(payload, peer_id, fwd_dst, None)
+        self.try_recursive_relay_with_ingress(payload, peer_id, fwd_dst, None, None)
     }
 
     pub(crate) fn try_recursive_relay_with_ingress(
@@ -1127,6 +1156,7 @@ impl FrameDispatcher {
         peer_id: NodeId,
         fwd_dst: NodeIdBytes,
         ingress_registration: Option<u64>,
+        deadline: Option<std::time::Instant>,
     ) -> bool {
         let Some(reg) = &self.session_tx_registry else {
             return false;
@@ -1150,17 +1180,23 @@ impl FrameDispatcher {
                 let qid = self
                     .announce_seq
                     .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                encode_recursive_relay_frame(&RecursiveRelayPayload {
-                    dst_node_id: fwd_dst,
-                    originator_pseudonym: RecursiveRelayPayload::make_pseudonym(
-                        &self.local_node_id,
-                        qid,
-                    ),
-                    query_id: qid,
-                    hop_count: veil_proto::budget::MAX_RECURSIVE_RELAY_HOPS,
-                    payload: payload.encode(),
-                })
+                encode_recursive_relay_frame(
+                    &RecursiveRelayPayload {
+                        dst_node_id: fwd_dst,
+                        originator_pseudonym: RecursiveRelayPayload::make_pseudonym(
+                            &self.local_node_id,
+                            qid,
+                        ),
+                        query_id: qid,
+                        hop_count: veil_proto::budget::MAX_RECURSIVE_RELAY_HOPS,
+                        payload: payload.encode(),
+                    },
+                    deadline,
+                )
             });
+            let Some(frame) = frame else {
+                return false;
+            };
             if reg_guard.send_to_arc(
                 next,
                 veil_proto::header::priority::INTERACTIVE,
@@ -1295,7 +1331,7 @@ impl FrameDispatcher {
         if let Err(result) = self.forward_lifetime(envelope.created_at, envelope.ttl_secs) {
             return result;
         }
-        self.relay_forward_with_carrier(payload, peer_id, traffic_class, None, false)
+        self.relay_forward_with_carrier(payload, peer_id, traffic_class, None, false, None)
     }
 
     fn relay_forward_with_carrier(
@@ -1305,6 +1341,7 @@ impl FrameDispatcher {
         traffic_class: u8,
         carrier: Option<veil_anonymity::circuit_carrier::Carrier>,
         lossy_retry: bool,
+        deadline: Option<std::time::Instant>,
     ) -> DispatchResult {
         if self
             .app_registry
@@ -1324,6 +1361,7 @@ impl FrameDispatcher {
             carrier.as_ref(),
             relay_hops_out,
             !lossy_retry,
+            deadline,
         );
         self.app_registry.note_delivery_stage(
             if admitted {
@@ -1351,6 +1389,7 @@ impl FrameDispatcher {
         carrier: Option<&veil_anonymity::circuit_carrier::Carrier>,
         relay_hops_out: u8,
         ordered: bool,
+        deadline: Option<std::time::Instant>,
     ) -> bool {
         let private_ordered =
             ordered && carrier.is_none() && self.app_registry.peer_revocations_enabled();
@@ -1368,6 +1407,7 @@ impl FrameDispatcher {
             relay_hops_out,
             carrier,
             private_ordered,
+            deadline,
         ) {
             return true;
         }
@@ -1445,6 +1485,7 @@ impl FrameDispatcher {
                 make_fwd_frame(dst),
                 carrier,
                 ack,
+                deadline,
             );
             if direct.is_ok() {
                 if private_ordered && reg_guard.relay_pressured(&dst, true, None) == Some(true) {
@@ -1463,6 +1504,7 @@ impl FrameDispatcher {
                     frame,
                     carrier,
                     ack,
+                    deadline,
                 ) {
                     Ok(()) => true,
                     Err(error) => {
@@ -1637,6 +1679,7 @@ impl FrameDispatcher {
             relay_hops_out,
             traffic_class,
             carrier,
+            deadline,
         ) {
             return true;
         }
@@ -1663,7 +1706,14 @@ impl FrameDispatcher {
         let route_miss = lock!(self.route_miss_tx).clone();
         let held = route_miss.is_some_and(|tx| {
             if missing_downstream
-                && self.hold_private_forward(payload, peer_id, relay_hops_out, traffic_class, &tx)
+                && self.hold_private_forward(
+                    payload,
+                    peer_id,
+                    relay_hops_out,
+                    traffic_class,
+                    &tx,
+                    deadline,
+                )
             {
                 return true;
             }
@@ -1674,7 +1724,7 @@ impl FrameDispatcher {
             m.inc_route_miss();
         }
 
-        held || self.try_recursive_relay_via_dht(payload, peer_id, fwd_dst)
+        held || self.try_recursive_relay_with_ingress(payload, peer_id, fwd_dst, None, deadline)
     }
 
     /// Build and fire a `DeliveryStatus(DELIVERED)` frame toward `sender`.
@@ -1739,14 +1789,26 @@ impl FrameDispatcher {
         // envelopes without the 1 MiB envelope-payload clone that `decode`
         // would perform.
         veil_session::frame_diag::note_chunk_body("receive", Some(&self.local_node_id), body);
-        let (created_at, ttl) = match ForwardPayload::wire_time(body) {
+        let received_at = std::time::Instant::now();
+        let fields = match ForwardPayload::wire_lifetime(body) {
             Ok(time) => time,
             Err(error) => return DispatchResult::Violation(format!("bad Forward: {error}")),
         };
-        let lifetime = match self.forward_lifetime(created_at, ttl) {
-            Ok(lifetime) => lifetime,
-            Err(result) => return result,
+        let lifetime = match fields.remaining {
+            Some(remaining) if !remaining.is_zero() => remaining,
+            Some(_) => {
+                self.app_registry
+                    .note_delivery_stage(Stage::ForwardExpired, 1);
+                return DispatchResult::NoResponse;
+            }
+            None => match self.forward_lifetime(fields.created_at, fields.ttl_secs) {
+                Ok(lifetime) => lifetime,
+                Err(result) => return result,
+            },
         };
+        let deadline = fields
+            .remaining
+            .and_then(|_| received_at.checked_add(lifetime));
 
         let payload = match ForwardPayload::decode(body) {
             Ok(p) => p,
@@ -1768,6 +1830,14 @@ impl FrameDispatcher {
         }
 
         if self.is_local_delivery_recipient(&payload.envelope.recipient) {
+            let lifetime = deadline.map_or(lifetime, |deadline| {
+                deadline.saturating_duration_since(std::time::Instant::now())
+            });
+            if deadline.is_some() && lifetime.is_zero() {
+                self.app_registry
+                    .note_delivery_stage(Stage::ForwardExpired, 1);
+                return DispatchResult::NoResponse;
+            }
             let reverse_peer = (carrier.is_none() && self.relay_delivery_acks.is_some())
                 .then_some(*peer_id.as_bytes());
             if payload.envelope.payload.first()
@@ -1786,13 +1856,20 @@ impl FrameDispatcher {
         let _ = header;
         let traffic_class = payload.relay_traffic_class();
         let lossy_retry = ForwardPayload::is_realtime_datagram_eligible(body);
-        self.relay_forward_with_carrier(payload, peer_id, traffic_class, carrier, lossy_retry)
+        self.relay_forward_with_carrier(
+            payload,
+            peer_id,
+            traffic_class,
+            carrier,
+            lossy_retry,
+            deadline,
+        )
     }
 
     /// Convert the legacy wire lifetime to a local budget before reserving
     /// relay, dedup or reassembly state. Calendar skew alone earns no strike.
     #[allow(clippy::result_large_err)]
-    fn forward_lifetime(
+    pub(crate) fn forward_lifetime(
         &self,
         created_at: u64,
         ttl_secs: u32,
@@ -2704,6 +2781,7 @@ impl FrameDispatcher {
     /// if we have a session to the destination; (c) hop-limit exhausted
     /// → mailbox fallback; (d) greedy forward to Kademlia closest.
     fn handle_recursive_relay(&self, body: &[u8], peer_id: NodeId) -> DispatchResult {
+        let received_at = std::time::Instant::now();
         let rr = match RecursiveRelayPayload::decode(body) {
             Ok(f) => f,
             Err(e) => return DispatchResult::Violation(format!("bad RecursiveRelay: {e}")),
@@ -2711,6 +2789,17 @@ impl FrameDispatcher {
         if self.app_registry.is_peer_revoked(&rr.dst_node_id) {
             return DispatchResult::NoResponse;
         }
+
+        let relative = match ForwardPayload::wire_lifetime(&rr.payload) {
+            Ok(fields) => fields.remaining,
+            Err(error) => {
+                return DispatchResult::Violation(format!("bad RecursiveRelay Forward: {error}"));
+            }
+        };
+        if relative.is_some_and(|remaining| remaining.is_zero()) {
+            return DispatchResult::NoResponse;
+        }
+        let deadline = relative.and_then(|remaining| received_at.checked_add(remaining));
 
         // 439.2 / 461.8: dedup by (query_id, dst_node_id
         // originator_pseudonym) to prevent amplification loops. Including
@@ -2739,19 +2828,35 @@ impl FrameDispatcher {
                 // relay is DHT-routed through arbitrary intermediates, so the
                 // inner envelope's `sender_node_id` is an identity only in the
                 // degenerate case where the originator handed it to us itself.
-                let provenance = terminal_sender_provenance(
-                    &fwd.envelope.sender_node_id,
-                    peer_id,
-                    fwd.envelope.payload.first() == Some(&veil_proto::META_E2E_MARKER),
-                );
-                self.app_registry.route_ipc_deliver(
-                    fwd.envelope.sender_node_id,
-                    provenance,
-                    fwd.envelope.src_app_id,
-                    fwd.envelope.app_id,
-                    fwd.envelope.endpoint_id,
-                    veil_bufpool::pooled_shared_from_vec(fwd.envelope.payload),
-                );
+                if let Some(deadline) = deadline {
+                    let budget = deadline.saturating_duration_since(std::time::Instant::now());
+                    if budget.is_zero()
+                        || !self.is_local_delivery_recipient(&fwd.envelope.recipient)
+                    {
+                        return DispatchResult::NoResponse;
+                    }
+                    if fwd.envelope.payload.first()
+                        == Some(&veil_proto::delivery::CHUNKED_ENVELOPE_MARKER)
+                    {
+                        self.handle_chunk_envelope(fwd.envelope, peer_id, None, budget);
+                    } else {
+                        self.terminal_deliver(fwd.envelope, peer_id, None, None);
+                    }
+                } else {
+                    let provenance = terminal_sender_provenance(
+                        &fwd.envelope.sender_node_id,
+                        peer_id,
+                        fwd.envelope.payload.first() == Some(&veil_proto::META_E2E_MARKER),
+                    );
+                    self.app_registry.route_ipc_deliver(
+                        fwd.envelope.sender_node_id,
+                        provenance,
+                        fwd.envelope.src_app_id,
+                        fwd.envelope.app_id,
+                        fwd.envelope.endpoint_id,
+                        veil_bufpool::pooled_shared_from_vec(fwd.envelope.payload),
+                    );
+                }
             }
             // Reverse path: originator → peer we received from.
             wlock!(self.route_cache).insert(
@@ -2777,7 +2882,18 @@ impl FrameDispatcher {
             fwd_hdr.set_priority(veil_proto::priority::INTERACTIVE);
             fwd_hdr.body_len = rr.payload.len() as u32;
             // single-allocation frame assembly.
-            let frame = veil_proto::codec::encode_frame(&fwd_hdr, &rr.payload);
+            let mut frame = veil_proto::codec::encode_frame(&fwd_hdr, &rr.payload);
+            if !ForwardPayload::mark_forwarded(&mut frame) {
+                return DispatchResult::NoResponse;
+            }
+            if let Some(deadline) = deadline {
+                let budget = deadline.saturating_duration_since(std::time::Instant::now());
+                if budget.as_millis() == 0
+                    || !ForwardPayload::set_ordered_lifetime(&mut frame, budget)
+                {
+                    return DispatchResult::NoResponse;
+                }
+            }
             let queued = rlock!(reg).send_to(
                 &rr.dst_node_id,
                 veil_proto::header::priority::INTERACTIVE,
@@ -2808,7 +2924,7 @@ impl FrameDispatcher {
         }
 
         // (d) Greedy forward to closest reachable Kademlia contact.
-        if self.forward_rr_to_closest(&rr, peer_id) {
+        if self.forward_rr_to_closest(&rr, peer_id, deadline) {
             return DispatchResult::NoResponse;
         }
 
@@ -2819,7 +2935,12 @@ impl FrameDispatcher {
     /// Attempt a greedy single-hop forward of a `RecursiveRelayPayload` to
     /// the closest eligible Kademlia contact that admits the frame. Candidates
     /// must have a live session and earned transit reputation.
-    fn forward_rr_to_closest(&self, rr: &RecursiveRelayPayload, peer_id: NodeId) -> bool {
+    fn forward_rr_to_closest(
+        &self,
+        rr: &RecursiveRelayPayload,
+        peer_id: NodeId,
+        deadline: Option<std::time::Instant>,
+    ) -> bool {
         let reg = match &self.session_tx_registry {
             Some(r) => r,
             None => return false,
@@ -2847,11 +2968,17 @@ impl FrameDispatcher {
             }
 
             let frame = frame.get_or_insert_with(|| {
-                encode_recursive_relay_frame(&RecursiveRelayPayload {
-                    hop_count: rr.hop_count - 1,
-                    ..rr.clone()
-                })
+                encode_recursive_relay_frame(
+                    &RecursiveRelayPayload {
+                        hop_count: rr.hop_count - 1,
+                        ..rr.clone()
+                    },
+                    deadline,
+                )
             });
+            let Some(frame) = frame else {
+                return false;
+            };
             if !reg_guard.send_to_arc(
                 next,
                 veil_proto::header::priority::INTERACTIVE,
@@ -2878,14 +3005,24 @@ impl FrameDispatcher {
     }
 }
 
-fn encode_recursive_relay_frame(rr: &RecursiveRelayPayload) -> veil_bufpool::PooledShared {
+fn encode_recursive_relay_frame(
+    rr: &RecursiveRelayPayload,
+    deadline: Option<std::time::Instant>,
+) -> Option<veil_bufpool::PooledShared> {
     let body = rr.encode();
     let mut header = FrameHeader::new(
         FrameFamily::Delivery as u8,
         DeliveryMsg::RecursiveRelay as u16,
     );
     header.body_len = body.len() as u32;
-    veil_bufpool::pooled_shared_from_vec(veil_proto::codec::encode_frame(&header, &body))
+    let mut frame = veil_proto::codec::encode_frame(&header, &body);
+    if let Some(deadline) = deadline {
+        let budget = deadline.saturating_duration_since(std::time::Instant::now());
+        if budget.as_millis() == 0 || !ForwardPayload::set_ordered_lifetime(&mut frame, budget) {
+            return None;
+        }
+    }
+    Some(veil_bufpool::pooled_shared_from_vec(frame))
 }
 
 /// The Forward frame carrying a signed "cannot open" reply to `peer`, handed
@@ -3394,12 +3531,28 @@ mod tests {
         // frame. In that case leave the upstream cache alone.
         wlock!(relay.route_cache).insert(dst, alternate, 20_000, 3);
         while rlock!(tx).send_to(&alternate, priority, vec![7]) {}
-        assert!(!relay.admit_relay_forward(&forward, upstream.into(), priority, None, 1, true));
+        assert!(!relay.admit_relay_forward(
+            &forward,
+            upstream.into(),
+            priority,
+            None,
+            1,
+            true,
+            None
+        ));
         assert!(from_relay.try_recv().is_err());
         while unrelated.try_recv().is_ok() {}
         wlock!(relay.route_cache).invalidate_hop(&dst, &alternate);
 
-        assert!(!relay.admit_relay_forward(&forward, upstream.into(), priority, None, 1, true));
+        assert!(!relay.admit_relay_forward(
+            &forward,
+            upstream.into(),
+            priority,
+            None,
+            1,
+            true,
+            None
+        ));
         let (_, frame) = from_relay.try_recv().expect("scoped route withdrawal");
         assert!(
             unrelated.try_recv().is_err(),
@@ -6435,6 +6588,129 @@ mod ratchet_terminal_tests {
             let (hdr, body) = forward_frame_at([id; 32], payload, created_at);
             disp.dispatch(&hdr, &body, NodeId::from(RELAY));
         }
+    }
+
+    #[test]
+    fn ordered_relative_envelope_crosses_relays_with_unrelated_calendars() {
+        use std::time::Duration;
+
+        let relay_two = [0xEF; 32];
+        let (alice, bob) = (party(ALICE, 0xA3), party(BOB, 0xB3));
+        learn(&bob, &alice);
+        let (terminal, _endpoint, mut deliveries) = dispatcher_for(&bob);
+        let mut first = crate::make_test_dispatcher(veil_cfg::NodeRole::Core);
+        first.local_node_id = RELAY;
+        let mut first_tx = veil_session::SessionTxRegistry::new();
+        let mut first_egress = first_tx.register(relay_two);
+        first.session_tx_registry = Some(Arc::new(RwLock::new(first_tx)));
+        let mut second = crate::make_test_dispatcher(veil_cfg::NodeRole::Core);
+        second.local_node_id = relay_two;
+        let mut second_tx = veil_session::SessionTxRegistry::new();
+        let mut second_egress = second_tx.register(BOB);
+        second.session_tx_registry = Some(Arc::new(RwLock::new(second_tx)));
+        wlock!(first.route_cache).insert(BOB, relay_two, 1, 1);
+
+        let local = veil_util::unix_secs_now_u64();
+        let year = 365 * 86_400;
+        for (index, skew) in [120, 3_600, 86_400, year, 10 * year]
+            .into_iter()
+            .flat_map(|offset| [-offset, offset])
+            .enumerate()
+        {
+            let stamp = local.checked_add_signed(skew).unwrap();
+            let id = [0xE2 + index as u8; 32];
+            let encrypted = seal(&alice, &bob, b"relative delivery");
+            let (header, bytes) = forward_frame_at(id, encrypted, stamp);
+            let mut expired = veil_proto::codec::encode_frame(&header, &bytes);
+            assert!(ForwardPayload::set_ordered_lifetime(
+                &mut expired,
+                Duration::ZERO
+            ));
+            let (expired_header, body) = expired.split_at(veil_proto::HEADER_SIZE);
+            first.dispatch(
+                &veil_proto::codec::decode_header(expired_header).unwrap(),
+                body,
+                NodeId::from(ALICE),
+            );
+            assert!(first_egress.try_recv().is_err());
+
+            let mut live = veil_proto::codec::encode_frame(&header, &bytes);
+            assert!(ForwardPayload::set_ordered_lifetime(
+                &mut live,
+                Duration::from_secs(20)
+            ));
+            let (header, body) = live.split_at(veil_proto::HEADER_SIZE);
+            first.dispatch(
+                &veil_proto::codec::decode_header(header).unwrap(),
+                body,
+                NodeId::from(ALICE),
+            );
+            let (_, frame) = first_egress.try_recv().expect("first relay");
+            let (header, body) = frame.split_at(veil_proto::HEADER_SIZE);
+            second.dispatch(
+                &veil_proto::codec::decode_header(header).unwrap(),
+                body,
+                NodeId::from(RELAY),
+            );
+            let (_, frame) = second_egress.try_recv().expect("second relay");
+            let fields = ForwardPayload::frame_lifetime(&frame).unwrap();
+            assert!(
+                fields
+                    .remaining
+                    .is_some_and(|budget| budget < Duration::from_secs(20))
+            );
+            assert_eq!(fields.created_at, stamp);
+            let (header, body) = frame.split_at(veil_proto::HEADER_SIZE);
+            terminal.dispatch(
+                &veil_proto::codec::decode_header(header).unwrap(),
+                body,
+                NodeId::from(relay_two),
+            );
+            let (_, provenance, message) = take(&mut deliveries).expect("terminal delivery");
+            assert_eq!(provenance, SenderProvenance::Signed);
+            assert_eq!(message, b"relative delivery");
+        }
+
+        let (_, payload) = forward_frame_at(
+            [0xEC; 32],
+            seal(&alice, &bob, b"recursive relative delivery"),
+            local - (10 * year) as u64,
+        );
+        let rr = RecursiveRelayPayload {
+            dst_node_id: BOB,
+            originator_pseudonym: RecursiveRelayPayload::make_pseudonym(&ALICE, 1),
+            query_id: 1,
+            hop_count: 2,
+            payload,
+        };
+        let frame = encode_recursive_relay_frame(
+            &rr,
+            Some(std::time::Instant::now() + Duration::from_secs(8)),
+        )
+        .unwrap();
+        let (header, body) = frame.split_at(veil_proto::HEADER_SIZE);
+        second.dispatch(
+            &veil_proto::codec::decode_header(header).unwrap(),
+            body,
+            NodeId::from(RELAY),
+        );
+        let (_, frame) = second_egress.try_recv().expect("recursive direct handoff");
+        let fields = ForwardPayload::frame_lifetime(&frame).unwrap();
+        assert!(!fields.source);
+        assert!(
+            fields
+                .remaining
+                .is_some_and(|budget| budget < Duration::from_secs(8))
+        );
+        let (header, body) = frame.split_at(veil_proto::HEADER_SIZE);
+        terminal.dispatch(
+            &veil_proto::codec::decode_header(header).unwrap(),
+            body,
+            NodeId::from(relay_two),
+        );
+        let (_, provenance, message) = take(&mut deliveries).expect("recursive delivery");
+        assert_eq!(provenance, SenderProvenance::Signed);
+        assert_eq!(message, b"recursive relative delivery");
     }
 
     #[tokio::test]

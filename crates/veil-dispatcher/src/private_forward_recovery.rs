@@ -26,6 +26,7 @@ struct HeldForward {
     ingress: NodeId,
     ingress_registration: u64,
     outgoing_hops: u8,
+    deadline: Option<Instant>,
     payload: ForwardPayload,
 }
 
@@ -35,12 +36,16 @@ impl HeldForward {
     }
 
     fn still_authorized(&self, dispatcher: &FrameDispatcher) -> bool {
-        let now = veil_util::unix_secs_now_u64();
-        self.payload
-            .envelope
-            .created_at
-            .saturating_add(u64::from(self.payload.envelope.ttl_secs))
-            >= now
+        let within_lifetime = match self.deadline {
+            Some(deadline) => Instant::now() < deadline,
+            None => dispatcher
+                .forward_lifetime(
+                    self.payload.envelope.created_at,
+                    self.payload.envelope.ttl_secs,
+                )
+                .is_ok(),
+        };
+        within_lifetime
             && !dispatcher
                 .app_registry
                 .is_peer_revoked(self.ingress.as_bytes())
@@ -71,6 +76,7 @@ impl FrameDispatcher {
         outgoing_hops: u8,
         traffic_class: u8,
         route_miss: &RouteMissTx,
+        deadline: Option<Instant>,
     ) -> bool {
         let dst = payload.envelope.recipient_node_id();
         if dst == self.local_node_id
@@ -105,10 +111,14 @@ impl FrameDispatcher {
             return false;
         }
         held.push(HeldForward {
-            until: Instant::now() + PRIVATE_FORWARD_WAIT,
+            until: deadline.map_or_else(
+                || Instant::now() + PRIVATE_FORWARD_WAIT,
+                |deadline| deadline.min(Instant::now() + PRIVATE_FORWARD_WAIT),
+            ),
             ingress,
             ingress_registration: registration,
             outgoing_hops,
+            deadline,
             payload: payload.clone(),
         });
         drop(held);
@@ -158,7 +168,17 @@ impl FrameDispatcher {
         let mut header = FrameHeader::new(FrameFamily::Delivery as u8, DeliveryMsg::Forward as u16);
         header.set_priority(priority::INTERACTIVE);
         header.body_len = body.len() as u32;
-        let admitted = registry.send_to(&next, priority::INTERACTIVE, encode_frame(&header, &body));
+        let mut frame = encode_frame(&header, &body);
+        if let Some(deadline) = item.deadline {
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            if remaining.as_millis() == 0
+                || !ForwardPayload::set_ordered_lifetime(&mut frame, remaining)
+            {
+                queue.remove(index);
+                return;
+            }
+        }
+        let admitted = registry.send_to(&next, priority::INTERACTIVE, frame);
         if admitted {
             queue.remove(index);
         } else if let Some(metrics) = &self.metrics {
@@ -196,6 +216,7 @@ impl FrameDispatcher {
                                 item.ingress,
                                 item.destination(),
                                 Some(item.ingress_registration),
+                                item.deadline,
                             );
                         }
                     }
@@ -282,7 +303,14 @@ mod tests {
             assert!(lock!(relay.discovery_paths).remember_request(request, ReplyTo::Local, at));
         };
         let hold = || {
-            relay.hold_private_forward(&payload, ingress.into(), 3, priority::INTERACTIVE, &miss)
+            relay.hold_private_forward(
+                &payload,
+                ingress.into(),
+                3,
+                priority::INTERACTIVE,
+                &miss,
+                None,
+            )
         };
 
         assert!(hold());
