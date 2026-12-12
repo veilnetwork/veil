@@ -1,7 +1,24 @@
 //! Optional same-OS-boot evidence for local cache age. This is not a
 //! calendar authority, and must not be used as a network identity.
 
+#[cfg(any(target_os = "android", test))]
+use std::sync::OnceLock;
 use std::time::Duration;
+
+#[cfg(target_os = "android")]
+static ANDROID_HOST_MARKER: OnceLock<[u8; 16]> = OnceLock::new();
+
+/// Local boot evidence supplied by the owning Android application when
+/// access to the kernel boot UUID is restricted. Install before node boot.
+#[cfg(target_os = "android")]
+pub fn install_android_host_marker(marker: [u8; 16]) -> bool {
+    install_marker(&ANDROID_HOST_MARKER, marker)
+}
+
+#[cfg(any(target_os = "android", test))]
+fn install_marker(slot: &OnceLock<[u8; 16]>, marker: [u8; 16]) -> bool {
+    marker != [0; 16] && *slot.get_or_init(|| marker) == marker
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct BootClockSample {
@@ -12,7 +29,10 @@ pub struct BootClockSample {
 /// A boot identifier and sleep-inclusive uptime; unavailable evidence is
 /// never replaced by a wall-derived boot date.
 pub fn sample() -> Option<BootClockSample> {
-    let marker = platform_marker()?;
+    let marker = platform_marker();
+    #[cfg(target_os = "android")]
+    let marker = marker.or_else(|| ANDROID_HOST_MARKER.get().copied());
+    let marker = marker?;
     let uptime = crate::suspend_clock::sample()?.including_suspend;
     Some(BootClockSample { marker, uptime })
 }
@@ -110,6 +130,17 @@ fn platform_marker() -> Option<[u8; 16]> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn host_marker_is_nonzero_and_cannot_change_mid_process() {
+        let slot = OnceLock::new();
+        assert!(!install_marker(&slot, [0; 16]));
+        assert!(slot.get().is_none());
+        assert!(install_marker(&slot, [1; 16]));
+        assert!(install_marker(&slot, [1; 16]));
+        assert!(!install_marker(&slot, [2; 16]));
+        assert_eq!(slot.get(), Some(&[1; 16]));
+    }
 
     #[test]
     fn available_boot_marker_is_stable_and_nonzero() {

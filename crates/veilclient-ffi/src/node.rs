@@ -1138,6 +1138,30 @@ pub unsafe extern "C" fn veil_node_apply_config(
     }
 }
 
+/// Install an Android application's local boot digest before starting a node.
+/// The application must derive it from a per-installation nonce and Android's
+/// current OS boot count. Returns 0 on installation or an identical retry and
+/// -1 on unsupported platforms or invalid input.
+///
+/// # Safety
+/// `marker_16` must be null or point to 16 readable bytes during the call.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn veil_install_android_boot_marker(marker_16: *const u8) -> c_int {
+    #[cfg(target_os = "android")]
+    {
+        if marker_16.is_null() {
+            return -1;
+        }
+        let marker = unsafe { marker_16.cast::<[u8; 16]>().read() };
+        if veil_util::boot_clock::install_android_host_marker(marker) {
+            return 0;
+        }
+    }
+    #[cfg(not(target_os = "android"))]
+    let _ = marker_16;
+    -1
+}
+
 /// Read the live node's cached publication-time interval. Returns 0 with
 /// both bounds, 1 while the node has no verified time, or -1 on local failure.
 /// A pending refresh runs on the node without delaying this call.

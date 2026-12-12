@@ -3572,6 +3572,19 @@ int veil_node_apply_config(const VeilNode *node,
 
 #if defined(VEIL_FFI_NODE_EMBEDDED)
 /**
+ * Install an Android application's local boot digest before starting a node.
+ * The application must derive it from a per-installation nonce and Android's
+ * current OS boot count. Returns 0 on installation or an identical retry and
+ * -1 on unsupported platforms or invalid input.
+ *
+ * # Safety
+ * `marker_16` must be null or point to 16 readable bytes during the call.
+ */
+ int veil_install_android_boot_marker(const uint8_t *marker_16) ;
+#endif
+
+#if defined(VEIL_FFI_NODE_EMBEDDED)
+/**
  * Read the live node's cached publication-time interval. Returns 0 with
  * both bounds, 1 while the node has no verified time, or -1 on local failure.
  * A pending refresh runs on the node without delaying this call.
