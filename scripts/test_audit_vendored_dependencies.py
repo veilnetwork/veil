@@ -1,4 +1,6 @@
 import importlib.util
+import json
+from unittest.mock import patch
 from pathlib import Path
 import subprocess
 import tempfile
@@ -64,6 +66,28 @@ class VendoredAuditTest(unittest.TestCase):
                 (self.root / 'Cargo.toml').write_text('[patch.crates-io]\nfork = ' + entry)
                 with self.assertRaises(ValueError):
                     audit.inventory(self.root)
+
+    def test_falcon_monitor_rejects_new_findings_and_decoder_changes(self):
+        fork = self.root / 'third_party/pqcrypto-falcon'
+        fork.mkdir(parents=True)
+        (fork / 'Cargo.toml').write_text(
+            '[package]\nversion = "0.4.1+veil.1"\n[features]\n'
+            'default = []\nstd = []\navx2 = []\nneon = []\n')
+        report = {'warnings': {}, 'vulnerabilities': {'list': [
+            {'advisory': {'id': 'RUSTSEC-2026-0651', 'title': 'decoder'}}]}}
+        def check():
+            with patch.object(subprocess, 'run', return_value=subprocess.CompletedProcess(
+                    [], 1, stdout=json.dumps(report))):
+                return audit.check_falcon(self.root, self.root / 'base.lock', [])
+        self.assertEqual(check(), 0)
+        report['vulnerabilities']['list'].append(
+            {'advisory': {'id': 'new', 'title': 'other'}})
+        with self.assertRaises(ValueError):
+            check()
+        report['vulnerabilities']['list'].pop()
+        (fork / 'binding.rs').write_text('use serde::Deserialize;')
+        with self.assertRaises(ValueError):
+            check()
 
     def test_real_lock_file_and_scanner_exit_status_survive_the_driver(self):
         observed = []

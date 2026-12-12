@@ -682,9 +682,9 @@ checksum = "92773504d58c093f6de2459af4af33faa518c13451eb8f2b5698ed3d36e7c813"
 
 [[package]]
 name = "ecdsa"
-version = "0.17.0"
+version = "0.17.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "c0681a4fc24c767085329728d8dfba959af91228aa4610cca4f8ce317ba46ae0"
+checksum = "b31635845eb6b8be1cc614f7362b617641f5cac177e88da15cc759461c832d53"
 dependencies = [
  "der",
  "digest 0.11.3",
@@ -1814,19 +1814,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "pqcrypto-falcon"
-version = "0.4.1"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "01a0e72acca23e8bc9886f26396adbc1a2c71fc0b841723415ee245cdc5b395c"
-dependencies = [
- "cc",
- "glob",
- "libc",
- "pqcrypto-internals",
- "pqcrypto-traits",
-]
-
-[[package]]
 name = "pqcrypto-internals"
 version = "0.2.11"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -2281,9 +2268,9 @@ checksum = "8a7852d02fc848982e0c167ef163aaff9cd91dc640ba85e263cb1ce46fae51cd"
 
 [[package]]
 name = "serde"
-version = "1.0.229"
+version = "1.0.228"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "4148590afebada386688f18773da617792bf2ef03ffc1e4cbd2b1d45b023e0ba"
+checksum = "9a8e94ea7f378bd32cbbd37198a4a91436180c5bb472411e48b5ec2e2124ae9e"
 dependencies = [
  "serde_core",
  "serde_derive",
@@ -2291,29 +2278,29 @@ dependencies = [
 
 [[package]]
 name = "serde_core"
-version = "1.0.229"
+version = "1.0.228"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "67dca2c9c51e58a4791a4b1ed58308b39c64224d349a935ab5039aa360942a48"
+checksum = "41d385c7d4ca58e59fc732af25c3983b67ac852c1a25000afe1175de458b67ad"
 dependencies = [
  "serde_derive",
 ]
 
 [[package]]
 name = "serde_derive"
-version = "1.0.229"
+version = "1.0.228"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "e7a5d71263a5a7d47b41f6b3f06ba276f10cc18b0931f1799f710578e2309348"
+checksum = "d540f220d3187173da220f885ab66608367b6574e925011a9353e4badda91d79"
 dependencies = [
  "proc-macro2",
  "quote",
- "syn 3.0.3",
+ "syn 2.0.119",
 ]
 
 [[package]]
 name = "serde_json"
-version = "1.0.151"
+version = "1.0.157"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "c841b55ecdae098c80dcae9cf767f6f8a0c2cdb3416bbef72181df4d0fe73f14"
+checksum = "debc07d7854b58dfc9e9b75c1ed833dbc8fa7e5a1458fc0c7e33d217567eb9cc"
 dependencies = [
  "itoa",
  "memchr",
@@ -3030,7 +3017,7 @@ dependencies = [
 
 [[package]]
 name = "veil-abuse"
-version = "0.11.63"
+version = "0.12.1"
 dependencies = [
  "blake3",
  "log",
@@ -3043,11 +3030,11 @@ dependencies = [
 
 [[package]]
 name = "veil-adaptive"
-version = "0.11.63"
+version = "0.12.1"
 
 [[package]]
 name = "veil-anonymity"
-version = "0.11.63"
+version = "0.12.1"
 dependencies = [
  "base64",
  "blake3",
@@ -3065,7 +3052,7 @@ dependencies = [
 
 [[package]]
 name = "veil-anycast"
-version = "0.11.63"
+version = "0.12.1"
 dependencies = [
  "base64",
  "blake3",
@@ -3079,7 +3066,7 @@ dependencies = [
 
 [[package]]
 name = "veil-app"
-version = "0.11.63"
+version = "0.12.1"
 dependencies = [
  "base64",
  "blake3",
@@ -3097,7 +3084,7 @@ dependencies = [
 
 [[package]]
 name = "veil-bloom"
-version = "0.11.63"
+version = "0.12.1"
 dependencies = [
  "blake3",
  "thiserror 2.0.19",
@@ -3105,7 +3092,7 @@ dependencies = [
 
 [[package]]
 name = "veil-bootstrap"
-version = "0.11.63"
+version = "0.12.1"
 dependencies = [
  "argon2",
  "base64",
@@ -3131,11 +3118,11 @@ dependencies = [
 
 [[package]]
 name = "veil-bufpool"
-version = "0.11.63"
+version = "0.12.1"
 
 [[package]]
 name = "veil-cfg"
-version = "0.11.63"
+version = "0.12.1"
 dependencies = [
  "base64",
  "blake3",
@@ -3160,7 +3147,7 @@ dependencies = [
 
 [[package]]
 name = "veil-congestion"
-version = "0.11.63"
+version = "0.12.1"
 dependencies = [
  "tokio",
  "veil-cfg",
@@ -3168,7 +3155,7 @@ dependencies = [
 
 [[package]]
 name = "veil-crypto"
-version = "0.11.63"
+version = "0.12.1"
 dependencies = [
  "base64",
  "blake3",
@@ -3179,12 +3166,12 @@ dependencies = [
  "hkdf",
  "hmac",
  "ml-kem",
- "pqcrypto-falcon",
  "pqcrypto-traits",
  "rand_core 0.6.4",
  "sha2 0.10.9",
  "thiserror 2.0.19",
  "veil-error",
+ "veil-falcon-bindings",
  "veil-types",
  "veil-util",
  "x25519-dalek",
@@ -3193,14 +3180,13 @@ dependencies = [
 
 [[package]]
 name = "veil-dht"
-version = "0.11.63"
+version = "0.12.1"
 dependencies = [
  "base64",
  "blake3",
  "ed25519-dalek",
  "futures",
  "log",
- "pqcrypto-falcon",
  "pqcrypto-traits",
  "rand_core 0.6.4",
  "serde",
@@ -3209,6 +3195,7 @@ dependencies = [
  "tokio",
  "veil-crypto",
  "veil-error",
+ "veil-falcon-bindings",
  "veil-proto",
  "veil-types",
  "veil-util",
@@ -3216,7 +3203,7 @@ dependencies = [
 
 [[package]]
 name = "veil-discovery"
-version = "0.11.63"
+version = "0.12.1"
 dependencies = [
  "base64",
  "blake3",
@@ -3237,7 +3224,7 @@ dependencies = [
 
 [[package]]
 name = "veil-dispatcher"
-version = "0.11.63"
+version = "0.12.1"
 dependencies = [
  "base64",
  "blake3",
@@ -3282,14 +3269,14 @@ dependencies = [
 
 [[package]]
 name = "veil-dispatcher-state"
-version = "0.11.63"
+version = "0.12.1"
 dependencies = [
  "tokio",
 ]
 
 [[package]]
 name = "veil-e2e"
-version = "0.11.63"
+version = "0.12.1"
 dependencies = [
  "argon2",
  "base64",
@@ -3310,7 +3297,7 @@ dependencies = [
 
 [[package]]
 name = "veil-error"
-version = "0.11.63"
+version = "0.12.1"
 dependencies = [
  "base64",
  "serde_json",
@@ -3319,8 +3306,19 @@ dependencies = [
 ]
 
 [[package]]
+name = "veil-falcon-bindings"
+version = "0.4.1+veil.1"
+dependencies = [
+ "cc",
+ "glob",
+ "libc",
+ "pqcrypto-internals",
+ "pqcrypto-traits",
+]
+
+[[package]]
 name = "veil-gateway"
-version = "0.11.63"
+version = "0.12.1"
 dependencies = [
  "log",
  "rand_core 0.6.4",
@@ -3333,7 +3331,7 @@ dependencies = [
 
 [[package]]
 name = "veil-identity"
-version = "0.11.63"
+version = "0.12.1"
 dependencies = [
  "argon2",
  "async-trait",
@@ -3345,7 +3343,6 @@ dependencies = [
  "ipnet",
  "libc",
  "log",
- "pqcrypto-falcon",
  "pqcrypto-traits",
  "rand_core 0.6.4",
  "serde",
@@ -3355,6 +3352,7 @@ dependencies = [
  "veil-crypto",
  "veil-dht",
  "veil-error",
+ "veil-falcon-bindings",
  "veil-proto",
  "veil-types",
  "veil-util",
@@ -3364,7 +3362,7 @@ dependencies = [
 
 [[package]]
 name = "veil-invite"
-version = "0.11.63"
+version = "0.12.1"
 dependencies = [
  "blake3",
  "ciborium",
@@ -3377,7 +3375,7 @@ dependencies = [
 
 [[package]]
 name = "veil-ipc"
-version = "0.11.63"
+version = "0.12.1"
 dependencies = [
  "blake3",
  "futures",
@@ -3404,7 +3402,7 @@ dependencies = [
 
 [[package]]
 name = "veil-local-transport"
-version = "0.11.63"
+version = "0.12.1"
 dependencies = [
  "libc",
  "rand_core 0.6.4",
@@ -3416,35 +3414,36 @@ dependencies = [
 
 [[package]]
 name = "veil-mailbox"
-version = "0.11.63"
+version = "0.12.1"
 dependencies = [
  "blake3",
  "ed25519-dalek",
- "pqcrypto-falcon",
  "pqcrypto-traits",
  "redb",
  "thiserror 2.0.19",
  "tracing",
  "veil-bloom",
+ "veil-falcon-bindings",
 ]
 
 [[package]]
 name = "veil-mainline"
-version = "0.11.63"
+version = "0.12.1"
 dependencies = [
  "blake3",
  "log",
  "rand_core 0.6.4",
  "tokio",
+ "veil-util",
 ]
 
 [[package]]
 name = "veil-memory"
-version = "0.11.63"
+version = "0.12.1"
 
 [[package]]
 name = "veil-mesh"
-version = "0.11.63"
+version = "0.12.1"
 dependencies = [
  "base64",
  "blake3",
@@ -3465,7 +3464,7 @@ dependencies = [
 
 [[package]]
 name = "veil-nat"
-version = "0.11.63"
+version = "0.12.1"
 dependencies = [
  "blake3",
  "quinn",
@@ -3476,7 +3475,7 @@ dependencies = [
 
 [[package]]
 name = "veil-node-runtime"
-version = "0.11.63"
+version = "0.12.1"
 dependencies = [
  "argon2",
  "async-trait",
@@ -3491,7 +3490,6 @@ dependencies = [
  "libc",
  "log",
  "ml-kem",
- "pqcrypto-falcon",
  "pqcrypto-traits",
  "quinn",
  "rand_core 0.6.4",
@@ -3529,6 +3527,7 @@ dependencies = [
  "veil-dispatcher-state",
  "veil-e2e",
  "veil-error",
+ "veil-falcon-bindings",
  "veil-gateway",
  "veil-identity",
  "veil-invite",
@@ -3560,7 +3559,7 @@ dependencies = [
 
 [[package]]
 name = "veil-nostr"
-version = "0.11.63"
+version = "0.12.1"
 dependencies = [
  "blake3",
  "futures",
@@ -3573,11 +3572,12 @@ dependencies = [
  "tokio",
  "tokio-tungstenite",
  "veil-transport",
+ "veil-util",
 ]
 
 [[package]]
 name = "veil-obfs4"
-version = "0.11.63"
+version = "0.12.1"
 dependencies = [
  "chacha20poly1305",
  "curve25519-elligator2",
@@ -3594,7 +3594,7 @@ dependencies = [
 
 [[package]]
 name = "veil-observability"
-version = "0.11.63"
+version = "0.12.1"
 dependencies = [
  "log",
  "veil-abuse",
@@ -3613,14 +3613,14 @@ dependencies = [
 
 [[package]]
 name = "veil-pending-ack"
-version = "0.11.63"
+version = "0.12.1"
 dependencies = [
  "veil-proto",
 ]
 
 [[package]]
 name = "veil-pex"
-version = "0.11.63"
+version = "0.12.1"
 dependencies = [
  "base64",
  "blake3",
@@ -3635,7 +3635,7 @@ dependencies = [
 
 [[package]]
 name = "veil-proto"
-version = "0.11.63"
+version = "0.12.1"
 dependencies = [
  "base64",
  "blake3",
@@ -3654,7 +3654,7 @@ dependencies = [
 
 [[package]]
 name = "veil-proxy"
-version = "0.11.63"
+version = "0.12.1"
 dependencies = [
  "async-trait",
  "log",
@@ -3666,7 +3666,7 @@ dependencies = [
 
 [[package]]
 name = "veil-push"
-version = "0.11.63"
+version = "0.12.1"
 dependencies = [
  "async-trait",
  "base64",
@@ -3681,7 +3681,7 @@ dependencies = [
 
 [[package]]
 name = "veil-ratchet"
-version = "0.11.63"
+version = "0.12.1"
 dependencies = [
  "chacha20poly1305",
  "hkdf",
@@ -3696,7 +3696,7 @@ dependencies = [
 
 [[package]]
 name = "veil-reputation"
-version = "0.11.63"
+version = "0.12.1"
 dependencies = [
  "veil-cfg",
  "veil-types",
@@ -3704,7 +3704,7 @@ dependencies = [
 
 [[package]]
 name = "veil-routing"
-version = "0.11.63"
+version = "0.12.1"
 dependencies = [
  "blake3",
  "ed25519-dalek",
@@ -3720,7 +3720,7 @@ dependencies = [
 
 [[package]]
 name = "veil-session"
-version = "0.11.63"
+version = "0.12.1"
 dependencies = [
  "base64",
  "blake3",
@@ -3756,7 +3756,7 @@ dependencies = [
 
 [[package]]
 name = "veil-transport"
-version = "0.11.63"
+version = "0.12.1"
 dependencies = [
  "futures",
  "hickory-resolver",
@@ -3785,7 +3785,7 @@ dependencies = [
 
 [[package]]
 name = "veil-types"
-version = "0.11.63"
+version = "0.12.1"
 dependencies = [
  "base64",
  "serde",
@@ -3793,7 +3793,7 @@ dependencies = [
 
 [[package]]
 name = "veil-udp-obfs"
-version = "0.11.63"
+version = "0.12.1"
 dependencies = [
  "chacha20poly1305",
  "hkdf",
@@ -3806,7 +3806,7 @@ dependencies = [
 
 [[package]]
 name = "veil-update"
-version = "0.11.63"
+version = "0.12.1"
 dependencies = [
  "base64",
  "blake3",
@@ -3829,7 +3829,7 @@ dependencies = [
 
 [[package]]
 name = "veil-util"
-version = "0.11.63"
+version = "0.12.1"
 dependencies = [
  "getrandom 0.2.17",
  "libc",
@@ -3841,7 +3841,7 @@ dependencies = [
 
 [[package]]
 name = "veil-webtunnel"
-version = "0.11.63"
+version = "0.12.1"
 dependencies = [
  "async-trait",
  "base64",
@@ -3875,7 +3875,6 @@ dependencies = [
  "libc",
  "log",
  "ml-kem",
- "pqcrypto-falcon",
  "pqcrypto-traits",
  "qrcode",
  "quinn",
@@ -3915,6 +3914,7 @@ dependencies = [
  "veil-dispatcher-state",
  "veil-e2e",
  "veil-error",
+ "veil-falcon-bindings",
  "veil-gateway",
  "veil-identity",
  "veil-invite",

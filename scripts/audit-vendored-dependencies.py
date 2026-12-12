@@ -52,6 +52,31 @@ def lock_text(packages: list[tuple[str, str]]) -> str:
         for name, version in packages)
 
 
+def check_falcon(root: Path, path: Path, command: list[str]) -> int:
+    # Monitor the original package as well as the fork. The only advisory
+    # addressed by the local patch concerns the removed Serde decoder.
+    fork = root / 'third_party/pqcrypto-falcon'
+    manifest = tomllib.loads((fork / 'Cargo.toml').read_text())
+    if (manifest['package']['version'] != '0.4.1+veil.1'
+            or set(manifest['features']) != {'default', 'std', 'avx2', 'neon'}
+            or any('serde' in p.read_text().lower() for p in fork.rglob('*.rs'))
+            or 'serde' in (fork / 'Cargo.toml').read_text().lower()):
+        raise ValueError('Falcon bindings changed, review upstream advisories again')
+    path.write_text(lock_text([('pqcrypto-falcon', '0.4.1')]), encoding='utf-8')
+    result = subprocess.run(command + ['--json'], cwd=root, stdout=subprocess.PIPE)
+    if result.returncode not in (0, 1):
+        return result.returncode
+    report = json.loads(result.stdout)
+    findings = report['vulnerabilities']['list']
+    for finding in findings:
+        print('Falcon upstream:', finding['advisory']['id'], finding['advisory']['title'])
+    if (any(report['warnings'].values()) or len(findings) != 1
+            or findings[0]['advisory']['id'] != 'RUSTSEC-2026-0651'):
+        raise ValueError('Falcon upstream audit changed, review required')
+    print('Local Falcon bindings do not include the affected Serde decoder')
+    return 0
+
+
 def audit(root: Path, runner=subprocess.run, *, database=None, no_fetch=False) -> int:
     packages = inventory(root)
     with tempfile.TemporaryDirectory(prefix='veil-vendor-audit-') as temporary:
@@ -63,8 +88,10 @@ def audit(root: Path, runner=subprocess.run, *, database=None, no_fetch=False) -
             command.extend(['--db', str(database)])
         if no_fetch:
             command.append('--no-fetch')
-        return runner(command,
-                      cwd=root, check=False).returncode
+        status = runner(command, cwd=root, check=False).returncode
+        if status or not (root / 'third_party/pqcrypto-falcon').is_dir():
+            return status
+        return check_falcon(root, path, command)
 
 
 def main() -> int:

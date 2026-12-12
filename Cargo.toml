@@ -59,7 +59,7 @@ members = [
     "crates/ogate",
     "crates/oproxy",
 ]
-exclude = ["third_party/tun2proxy", "third_party/quinn", "third_party/quinn-proto", "third_party/quinn-udp"]
+exclude = ["third_party/pqcrypto-falcon", "third_party/tun2proxy", "third_party/quinn", "third_party/quinn-proto", "third_party/quinn-udp"]
 
 [patch.crates-io]
 # Opt-in outgoing DATAGRAM expiration; no wire or default scheduling changes.

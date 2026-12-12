@@ -115,7 +115,7 @@ futures = "0.3"
 hickory-resolver = { version = "0.26", features = ["tokio", "system-config"] }
 libc = "0.2"
 log = "0.4"
-pqcrypto-falcon = { version = "0.4", default-features = false, features = ["std"] }
+pqcrypto-falcon = { package = "veil-falcon-bindings", path = "../third_party/pqcrypto-falcon", default-features = false, features = ["std"] }
 pqcrypto-traits = "0.3"
 # Epic 462.26: pure-Rust QR-code encoder for `veil-cli identity qr`.
 # default-features stripped so only the core encoder compiles — `image`

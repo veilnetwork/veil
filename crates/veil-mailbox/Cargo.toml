@@ -1,6 +1,6 @@
 [package]
 name = "veil-mailbox"
-version = "0.12.0"
+version = "0.12.1"
 edition = "2024"
 description = "Relay-side store-and-forward mailbox for offline message delivery. Phase 6.49 T1.4 P1, Epic 489.10."
 license = "MIT OR Apache-2.0"
@@ -40,10 +40,10 @@ tracing = "0.1"
 # Linux as well, which nobody asked for and which this crate — fifty lines of
 # verify-only code — has no standing to decide for the workspace.
 [target.'cfg(not(all(target_arch = "aarch64", target_env = "msvc")))'.dependencies]
-pqcrypto-falcon = "0.4"
+pqcrypto-falcon = { package = "veil-falcon-bindings", path = "../../third_party/pqcrypto-falcon" }
 
 [target.'cfg(all(target_arch = "aarch64", target_env = "msvc"))'.dependencies]
-pqcrypto-falcon = { version = "0.4", default-features = false, features = ["std"] }
+pqcrypto-falcon = { package = "veil-falcon-bindings", path = "../../third_party/pqcrypto-falcon", default-features = false, features = ["std"] }
 
 [dev-dependencies]
 tempfile = "3"

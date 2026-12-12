@@ -1,6 +1,6 @@
 [package]
 name = "veil-dht"
-version = "0.12.0"
+version = "0.12.1"
 edition = "2024"
 description = "Veil network Kademlia DHT: routing table, k-bucket, iterative lookup, transport-resolution cache, lookup-result cache. Phase 5 extraction from veilcore — depends only on Tier-0/1/2 crates and on three trait surfaces (FrameRouter, RttHint, CoordinateOracle) for upper-layer hooks."
 license = "MIT OR Apache-2.0"
@@ -28,7 +28,7 @@ serde = { version = "1.0", features = ["derive"] }
 serde_json = "1.0"
 thiserror = "2.0"
 tokio = { version = "1.42", features = ["sync", "time", "rt", "rt-multi-thread", "macros"] }
-pqcrypto-falcon = { version = "0.4", default-features = false, features = ["std"] }
+pqcrypto-falcon = { package = "veil-falcon-bindings", path = "../../third_party/pqcrypto-falcon", default-features = false, features = ["std"] }
 pqcrypto-traits = "0.3"
 
 rocksdb = { version = "0.22", optional = true }

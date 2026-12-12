@@ -2,7 +2,17 @@
 
 ## Unreleased
 
-## v0.12.0 — 2026-12-12
+## v0.12.1 — 2026-12-12
+
+The v0.12.0 build was stopped before publication. This release includes
+its clock changes and the dependency fixes below.
+
+### Dependencies
+
+- Update serde_json to 1.0.157 and ecdsa to 0.17.1.
+- Use local Falcon bindings without the optional Serde decoder affected
+  by RUSTSEC-2026-0651. Keep the existing PQClean code and wire format.
+  Check upstream advisories separately alongside the workspace audit.
 
 ### Added
 

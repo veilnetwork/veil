@@ -18,8 +18,8 @@ version = 2
 yanked = "deny"
 # Consciously-accepted, tracked risks. These are `unmaintained` advisories (NOT
 # active vulnerabilities): the PQClean upstream was archived, so its Rust
-# bindings are flagged. All three are pulled in for the Falcon signature path
-# and nothing else, so a single migration clears all three.
+# bindings are flagged. Both are pulled in for the Falcon signature path
+# and nothing else, so a single migration clears both.
 #
 # A pure-Rust alternative now EXISTS: `fn-dsa` 0.4.0 (published 2026-07-22,
 # pure Rust, MSRV 1.82, split into `fn-dsa-{kgen,sign,vrfy,comm}` so a
@@ -42,7 +42,6 @@ yanked = "deny"
 ignore = [
     "RUSTSEC-2026-0162", # pqcrypto-traits   — unmaintained (PQClean archived)
     "RUSTSEC-2026-0163", # pqcrypto-internals — unmaintained (PQClean archived)
-    "RUSTSEC-2026-0165", # pqcrypto-falcon   — unmaintained (PQClean archived)
     # tun2proxy's embedded library path does not use its daemonize CLI helper.
     # Upstream 0.8.2 nevertheless declares it unconditionally for Unix. This
     # is a maintenance-only advisory, not an active vulnerability; retain the
