@@ -7161,51 +7161,18 @@ pub unsafe extern "C" fn veil_reissue_device_delegation_at_publication_time_zero
     configuration_len: usize,
     err_out: *mut *mut c_char,
 ) -> c_int {
-    use veil_identity::publication_time_transport::PublicationTimeConfig;
-
     unsafe { clear_err(err_out) };
     let Some(_secret_guard) = (unsafe { ZeroOnDrop::arm(secret, secret_len) }) else {
         unsafe { write_err(err_out, "secret is NULL or too long (>4 KiB)") };
         return VEIL_ERR_INVALID_ARG;
     };
-    if in_tokio_runtime() {
-        unsafe {
-            write_err(
-                err_out,
-                "publication time query requires a host worker thread",
-            )
-        };
-        return VEIL_ERR_REENTRANT;
-    }
     let Some(dir) = (unsafe { slice_to_str(veil_dir, veil_dir_len) }) else {
         unsafe { write_err(err_out, "veil_dir is NULL or invalid UTF-8") };
         return VEIL_ERR_INVALID_ARG;
     };
-    let source = (configuration_len <= 4096)
-        .then(|| unsafe { slice_to_str(configuration, configuration_len) })
-        .flatten()
-        .and_then(|value| serde_json::from_str::<PublicationTimeConfig>(value).ok())
-        .and_then(|config| config.source().ok());
-    let Some(source) = source else {
-        unsafe { write_err(err_out, "invalid publication time configuration") };
-        return VEIL_ERR_INVALID_ARG;
-    };
-    let runtime = match tokio::runtime::Builder::new_current_thread()
-        .enable_all()
-        .build()
-    {
-        Ok(runtime) => runtime,
-        Err(_) => {
-            unsafe { write_err(err_out, "cannot start publication time worker") };
-            return VEIL_ERR;
-        }
-    };
-    let time = match runtime.block_on(source.current()) {
+    let time = match unsafe { query_publication_time(configuration, configuration_len, err_out) } {
         Ok(time) => time,
-        Err(e) => {
-            unsafe { write_err(err_out, format!("publication time: {e}")) };
-            return VEIL_ERR;
-        }
+        Err(code) => return code,
     };
     let secret_bytes = unsafe { std::slice::from_raw_parts(secret.cast_const(), secret_len) };
     let master = match unsafe {
@@ -7228,6 +7195,183 @@ pub unsafe extern "C" fn veil_reissue_device_delegation_at_publication_time_zero
             VEIL_ERR
         }
     }
+}
+
+/// Issue a new device delegation using explicitly pinned publication witnesses.
+/// `credential` may be an XVSB bundle, an XVRC recovery certificate, or NULL
+/// for a classic phrase. Run on a worker thread. A failed quorum leaves the
+/// destination untouched.
+///
+/// # Safety
+/// `credential` readable for its length or NULL; `secret` writable for its
+/// length and wiped on every path; the other inputs readable for their lengths;
+/// `err_out` a writable error slot.
+#[cfg(feature = "node-embedded")]
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn veil_provision_identity_at_publication_time_zeroize(
+    credential: *const u8,
+    credential_len: usize,
+    secret: *mut u8,
+    secret_len: usize,
+    veil_dir: *const u8,
+    veil_dir_len: usize,
+    instance_label: *const u8,
+    instance_label_len: usize,
+    identity_toml: *const u8,
+    identity_toml_len: usize,
+    configuration: *const u8,
+    configuration_len: usize,
+    err_out: *mut *mut c_char,
+) -> c_int {
+    use base64::{Engine as _, engine::general_purpose::STANDARD};
+    use veil_identity::sovereign_flow::{MasterRecovery, RestoreIdentityOptions};
+    use veil_types::SignatureAlgorithm;
+
+    unsafe { clear_err(err_out) };
+    let Some(_secret_guard) = (unsafe { ZeroOnDrop::arm(secret, secret_len) }) else {
+        unsafe { write_err(err_out, "secret is NULL or too long (>4 KiB)") };
+        return VEIL_ERR_INVALID_ARG;
+    };
+    let (Some(dir), Some(label), Some(toml)) = (unsafe {
+        (
+            slice_to_str(veil_dir, veil_dir_len),
+            slice_to_str(instance_label, instance_label_len),
+            slice_to_str(identity_toml, identity_toml_len),
+        )
+    }) else {
+        unsafe {
+            write_err(
+                err_out,
+                "invalid destination, instance label or device configuration",
+            )
+        };
+        return VEIL_ERR_INVALID_ARG;
+    };
+    let Some(device_seed) = veil_cfg::parse_toml_str(toml)
+        .ok()
+        .and_then(|config| config.identity)
+        .filter(|identity| identity.algo == SignatureAlgorithm::Ed25519)
+        .and_then(|identity| STANDARD.decode(identity.private_key.as_bytes()).ok())
+        .map(zeroize::Zeroizing::new)
+        .and_then(|seed| <[u8; 32]>::try_from(seed.as_slice()).ok())
+        .map(zeroize::Zeroizing::new)
+    else {
+        unsafe {
+            write_err(
+                err_out,
+                "device configuration must name a 32-byte Ed25519 seed",
+            )
+        };
+        return VEIL_ERR_INVALID_ARG;
+    };
+    let secret = unsafe { std::slice::from_raw_parts(secret.cast_const(), secret_len) };
+    let (master, falcon) = if credential.is_null() && credential_len == 0 {
+        let Some(seed) = std::str::from_utf8(secret).ok().and_then(|phrase| {
+            veil_identity::master_seed::decode_master_seed_from_phrase(phrase).ok()
+        }) else {
+            unsafe { write_err(err_out, "invalid recovery phrase") };
+            return VEIL_ERR_INVALID_ARG;
+        };
+        (MasterRecovery::Seed(seed), None)
+    } else {
+        if credential.is_null() || credential_len == 0 {
+            unsafe { write_err(err_out, "invalid credential") };
+            return VEIL_ERR_INVALID_ARG;
+        }
+        let credential = unsafe { std::slice::from_raw_parts(credential, credential_len) };
+        let opened = if credential.starts_with(b"XVRC") {
+            veil_identity::sovereign_bundle::open_recovery_certificate(credential, secret)
+        } else {
+            veil_identity::sovereign_bundle::open(credential, secret)
+        };
+        let Some((device_master, falcon)) = opened.ok().and_then(|material| {
+            Some((
+                material.master_ed25519_secret_key()?,
+                material.master_falcon_bundle()?,
+            ))
+        }) else {
+            unsafe { write_err(err_out, "hybrid credential did not open") };
+            return VEIL_ERR_INVALID_ARG;
+        };
+        (
+            MasterRecovery::Ed25519SecretKey(device_master),
+            Some(falcon),
+        )
+    };
+    let time = match unsafe { query_publication_time(configuration, configuration_len, err_out) } {
+        Ok(time) => time,
+        Err(code) => return code,
+    };
+    let result = veil_identity::sovereign_flow::restore_identity_at_publication_time(
+        RestoreIdentityOptions {
+            veil_dir: dir.into(),
+            master,
+            save_encrypted_with_password: None,
+            argon2_params_override: None,
+            instance_label: label.chars().take(64).collect(),
+            pow_difficulty: 0,
+            now_unix: 0,
+            valid_until_unix: 0,
+            algo: if falcon.is_some() {
+                SignatureAlgorithm::Ed25519Falcon512Hybrid
+            } else {
+                SignatureAlgorithm::Ed25519
+            },
+            master_falcon_keypair_bytes: falcon.map(|key| key.to_vec()),
+            device_sk_seed: Some(device_seed),
+        },
+        &time,
+        VEIL_DEFAULT_RESTORE_VALIDITY_SECS,
+    );
+    match result {
+        Ok(_) => VEIL_OK,
+        Err(e) => {
+            unsafe { write_err(err_out, format!("restore_identity: {e}")) };
+            VEIL_ERR
+        }
+    }
+}
+
+#[cfg(feature = "node-embedded")]
+unsafe fn query_publication_time(
+    configuration: *const u8,
+    configuration_len: usize,
+    err_out: *mut *mut c_char,
+) -> Result<std::sync::Arc<veil_identity::publication_time::VerifiedPublicationTime>, c_int> {
+    use veil_identity::publication_time_transport::PublicationTimeConfig;
+
+    if in_tokio_runtime() {
+        unsafe {
+            write_err(
+                err_out,
+                "publication time query requires a host worker thread",
+            )
+        };
+        return Err(VEIL_ERR_REENTRANT);
+    }
+    let source = (configuration_len <= 4096)
+        .then(|| unsafe { slice_to_str(configuration, configuration_len) })
+        .flatten()
+        .and_then(|value| serde_json::from_str::<PublicationTimeConfig>(value).ok())
+        .and_then(|config| config.source().ok());
+    let Some(source) = source else {
+        unsafe { write_err(err_out, "invalid publication time configuration") };
+        return Err(VEIL_ERR_INVALID_ARG);
+    };
+    let runtime = match tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+    {
+        Ok(runtime) => runtime,
+        Err(_) => {
+            unsafe { write_err(err_out, "cannot start publication time worker") };
+            return Err(VEIL_ERR);
+        }
+    };
+    runtime.block_on(source.current()).map_err(|error| {
+        unsafe { write_err(err_out, format!("publication time: {error}")) };
+        VEIL_ERR
+    })
 }
 
 /// The master a device-lifecycle call signs with.

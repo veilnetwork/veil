@@ -806,6 +806,10 @@ pub struct RestoreIdentityOutput {
 pub enum RestoreIdentityError {
     #[error("io: {0}")]
     Io(#[from] std::io::Error),
+    #[error("publication time: {0}")]
+    PublicationTime(#[from] PublicationTimeError),
+    #[error("restored identity document: {0}")]
+    InvalidDocument(#[from] crate::verify::VerifyError),
     #[error(
         "this master was recovered from a credential, which carries the \
          Ed25519 KEY and not the BIP-39 seed behind it — there is nothing to \
@@ -849,6 +853,30 @@ pub enum RestoreIdentityError {
 pub fn restore_identity(
     opts: RestoreIdentityOptions,
 ) -> Result<RestoreIdentityOutput, RestoreIdentityError> {
+    restore_identity_inner(opts, None)
+}
+
+/// Issue the first device delegation using a verified publication interval.
+/// The lower bound anchors issuance and the lifetime cap. The finished
+/// document must cover the entire current interval before it is saved.
+pub fn restore_identity_at_publication_time(
+    mut opts: RestoreIdentityOptions,
+    time: &VerifiedPublicationTime,
+    validity_secs: u64,
+) -> Result<RestoreIdentityOutput, RestoreIdentityError> {
+    let interval = time.current_interval()?;
+    opts.now_unix = interval.earliest_unix;
+    opts.valid_until_unix = opts
+        .now_unix
+        .checked_add(validity_secs)
+        .ok_or(PublicationTimeError::CalendarRange)?;
+    restore_identity_inner(opts, Some(time))
+}
+
+fn restore_identity_inner(
+    opts: RestoreIdentityOptions,
+    time: Option<&VerifiedPublicationTime>,
+) -> Result<RestoreIdentityOutput, RestoreIdentityError> {
     let window = opts.valid_until_unix.saturating_sub(opts.now_unix);
     if window == 0 || window > MAX_FRESHNESS_WINDOW_SECS {
         return Err(RestoreIdentityError::FreshnessWindowTooLong { secs: window });
@@ -866,8 +894,6 @@ pub fn restore_identity(
     }
 
     use veil_types::SignatureAlgorithm;
-
-    std::fs::create_dir_all(&opts.veil_dir)?;
 
     // Derive the Ed25519 master half (always — present in both
     // classical and hybrid paths, recoverable from BIP-39).
@@ -1037,10 +1063,6 @@ pub fn restore_identity(
 
     let node_id = compute_node_id(&master_pubkey_bytes);
 
-    // Local instance (stable per-device).
-    let instance_path = default_instance_path(&opts.veil_dir);
-    let instance = LocalInstance::load_or_init(&instance_path, &opts.instance_label)?;
-
     // Fresh per-device identity_sk (always Ed25519).
     // Phase 6 slice 6i — mlocked storage from the OsRng output forward.
     let mut identity_sk_seed: SensitiveBytesN<32> = SensitiveBytesN::new();
@@ -1116,6 +1138,14 @@ pub fn restore_identity(
     doc_msg.extend_from_slice(DOC_SIG_CONTEXT);
     doc_msg.extend_from_slice(&doc.canonical_signing_bytes());
     doc.document_sig = identity_sk.sign(&doc_msg).to_bytes().to_vec();
+
+    if let Some(time) = time {
+        crate::verify::verify_identity_document_at_publication_time(&doc, time)?;
+    }
+
+    std::fs::create_dir_all(&opts.veil_dir)?;
+    let instance_path = default_instance_path(&opts.veil_dir);
+    let instance = LocalInstance::load_or_init(&instance_path, &opts.instance_label)?;
 
     let doc_path = opts.veil_dir.join(IDENTITY_DOCUMENT_FILE);
     atomic_write(&doc_path, &doc.encode())?;

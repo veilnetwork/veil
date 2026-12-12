@@ -2485,6 +2485,35 @@ int veil_reissue_device_delegation_at_publication_time_zeroize(const uint8_t *cr
 ;
 #endif
 
+#if defined(VEIL_FFI_NODE_EMBEDDED)
+/**
+ * Issue a new device delegation using explicitly pinned publication witnesses.
+ * `credential` may be an XVSB bundle, an XVRC recovery certificate, or NULL
+ * for a classic phrase. Run on a worker thread. A failed quorum leaves the
+ * destination untouched.
+ *
+ * # Safety
+ * `credential` readable for its length or NULL; `secret` writable for its
+ * length and wiped on every path; the other inputs readable for their lengths;
+ * `err_out` a writable error slot.
+ */
+
+int veil_provision_identity_at_publication_time_zeroize(const uint8_t *credential,
+                                                        uintptr_t credential_len,
+                                                        uint8_t *secret,
+                                                        uintptr_t secret_len,
+                                                        const uint8_t *veil_dir,
+                                                        uintptr_t veil_dir_len,
+                                                        const uint8_t *instance_label,
+                                                        uintptr_t instance_label_len,
+                                                        const uint8_t *identity_toml,
+                                                        uintptr_t identity_toml_len,
+                                                        const uint8_t *configuration,
+                                                        uintptr_t configuration_len,
+                                                        char **err_out)
+;
+#endif
+
 /**
  * Admit a device into this identity's document under the master — hybrid or
  * classic.
