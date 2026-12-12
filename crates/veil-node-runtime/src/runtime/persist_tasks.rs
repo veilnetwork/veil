@@ -488,7 +488,7 @@ impl NodeRuntime {
             );
             return Vec::new();
         }
-        file.entries
+        file.into_live_entries()
     }
 
     pub fn restore_dht_values_snapshot(&self, config: &veil_cfg::Config) {
@@ -519,11 +519,10 @@ impl NodeRuntime {
 
     pub fn flush_dht_values_snapshot_sync(
         path: String,
-        entries: Vec<veil_dht::kademlia::DhtValueSnapshot>,
+        file: veil_dht::kademlia::DhtValuesSnapshotFile,
         logger: Arc<NodeLogger>,
     ) {
-        let detail = format!("{} DHT values", entries.len());
-        let file = veil_dht::kademlia::DhtValuesSnapshotFile::new(entries);
+        let detail = format!("{} DHT values", file.entries.len());
         flush_json_snapshot_sync(&path, &file, &logger, "dht.values.persist", &detail);
     }
 
@@ -539,7 +538,7 @@ impl NodeRuntime {
             &self.tasks,
             shutdown_rx,
             interval,
-            move || dht.snapshot_values(),
+            move || dht.snapshot_values_file(),
             move |snap| {
                 Self::flush_dht_values_snapshot_sync(path.clone(), snap, Arc::clone(&logger))
             },
@@ -888,6 +887,63 @@ mod dht_values_path_tests {
         assert_eq!(entries[0].value, b"restored");
         assert_eq!(entries[0].origin, [9u8; 32], "provenance must survive");
         assert_eq!(entries[0].age_secs, 42, "lifetime must survive");
+    }
+
+    #[test]
+    fn persisted_values_count_same_boot_downtime_through_file_loader() {
+        use std::time::Duration;
+        use veil_dht::kademlia::{
+            DEFAULT_TTL, DhtValueSnapshot, DhtValuesSnapshotFile, KademliaService,
+        };
+
+        let svc = KademliaService::new([1; 32]);
+        let file = svc.snapshot_values_file();
+        let mut contents = serde_json::to_value(file).unwrap();
+        let uptime = contents["clock"]["uptime_ns"].as_u64();
+        #[cfg(target_os = "macos")]
+        assert!(
+            uptime.is_some(),
+            "native boot clock should be available on macOS"
+        );
+        let Some(uptime) = uptime else { return };
+        let downtime = Duration::from_secs(5).as_nanos() as u64;
+        let Some(earlier) = uptime.checked_sub(downtime) else {
+            return;
+        };
+        // Move only the saved capture coordinate, leaving the host's clock
+        // alone. One value crosses its TTL during the simulated closed time.
+        contents["clock"]["uptime_ns"] = serde_json::json!(earlier);
+        contents["entries"] = serde_json::to_value(vec![
+            DhtValueSnapshot {
+                key: [2; 32],
+                value: b"old".to_vec(),
+                origin: [4; 32],
+                age_secs: DEFAULT_TTL.as_secs() - 1,
+            },
+            DhtValueSnapshot {
+                key: [3; 32],
+                value: b"fresh".to_vec(),
+                origin: [4; 32],
+                age_secs: 30,
+            },
+        ])
+        .unwrap();
+        let encoded = serde_json::to_vec(&contents).unwrap();
+        let file: DhtValuesSnapshotFile = serde_json::from_slice(&encoded).unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("values.json");
+        let mut config = veil_cfg::Config::default();
+        config.dht.values_persist_path = Some(path.to_string_lossy().into_owned());
+
+        NodeRuntime::flush_dht_values_snapshot_sync(
+            config.dht.values_persist_path.clone().unwrap(),
+            file,
+            Arc::new(logger()),
+        );
+        let live = NodeRuntime::load_dht_values_snapshot(&config, &logger());
+        assert_eq!(live.len(), 1);
+        assert_eq!(live[0].value, b"fresh");
+        assert!(live[0].age_secs >= 35);
     }
 
     /// report6 V-M1: the snapshot schema is versioned, and a file that is not

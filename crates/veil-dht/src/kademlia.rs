@@ -35,6 +35,7 @@ use veil_proto::discovery::{
 };
 
 use veil_types::NodeIdBytes;
+use veil_util::boot_clock::{self, BootClockSample};
 
 use super::routing::{Contact, RoutingTable, xor_distance};
 use crate::traits::{CoordinateOracle, DhtMetrics, DhtRuntimeConfig, FrameRouter, RttHint};
@@ -80,6 +81,37 @@ pub struct DhtValueSnapshot {
 pub struct DhtValuesSnapshotFile {
     pub version: u32,
     pub entries: Vec<DhtValueSnapshot>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    clock: Option<DhtSnapshotClock>,
+}
+
+/// Local uptime at capture, scoped to the current OS boot.
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+struct DhtSnapshotClock {
+    boot: [u8; 32],
+    uptime_ns: u64,
+}
+
+impl DhtSnapshotClock {
+    fn boot_digest(marker: &[u8; 16]) -> [u8; 32] {
+        blake3::derive_key("Veil local DHT values snapshot boot v1", marker)
+    }
+
+    fn from_sample(sample: BootClockSample) -> Option<Self> {
+        Some(Self {
+            boot: Self::boot_digest(&sample.marker),
+            uptime_ns: u64::try_from(sample.uptime.as_nanos()).ok()?,
+        })
+    }
+
+    fn elapsed_since_capture(&self, sample: BootClockSample) -> Option<Duration> {
+        if self.boot != Self::boot_digest(&sample.marker) {
+            return None;
+        }
+        sample
+            .uptime
+            .checked_sub(Duration::from_nanos(self.uptime_ns))
+    }
 }
 
 impl DhtValuesSnapshotFile {
@@ -90,7 +122,25 @@ impl DhtValuesSnapshotFile {
         Self {
             version: Self::VERSION,
             entries,
+            clock: None,
         }
+    }
+
+    /// Age the file's entries through the time elapsed since capture, then
+    /// return the surviving local cache records at the existing TTL.
+    pub fn into_live_entries(self) -> Vec<DhtValueSnapshot> {
+        self.into_live_entries_at(boot_clock::sample())
+    }
+
+    fn into_live_entries_at(mut self, boot: Option<BootClockSample>) -> Vec<DhtValueSnapshot> {
+        let elapsed_secs = boot
+            .and_then(|sample| self.clock.as_ref()?.elapsed_since_capture(sample))
+            .map_or(0, |elapsed| elapsed.as_secs());
+        self.entries.retain_mut(|entry| {
+            entry.age_secs = entry.age_secs.saturating_add(elapsed_secs);
+            entry.age_secs < DEFAULT_TTL.as_secs()
+        });
+        self.entries
     }
 }
 
@@ -1624,7 +1674,21 @@ impl KademliaService {
 
     /// Return all stored (key, value) pairs as a snapshot for persistence.
     pub fn snapshot_values(&self) -> Vec<DhtValueSnapshot> {
+        Self::snapshot_values_at(&lock!(self.inner), Instant::now())
+    }
+
+    /// Capture the local uptime beside the entry ages under the store lock.
+    pub fn snapshot_values_file(&self) -> DhtValuesSnapshotFile {
         let inner = lock!(self.inner);
+        let clock = boot_clock::sample().and_then(DhtSnapshotClock::from_sample);
+        let entries = Self::snapshot_values_at(&inner, Instant::now());
+        DhtValuesSnapshotFile {
+            clock,
+            ..DhtValuesSnapshotFile::new(entries)
+        }
+    }
+
+    fn snapshot_values_at(inner: &KademliaInner, now: Instant) -> Vec<DhtValueSnapshot> {
         // U2: when the cold tier is durable (RocksDB persists across restart and
         // is re-opened by `build_tiered_store`), the JSON value snapshot only
         // needs the volatile HOT tier — materialising the entire cold value set
@@ -1632,7 +1696,6 @@ impl KademliaService {
         // store. When the cold tier is in-memory (no path / no rocksdb-cold) it
         // is volatile, so the snapshot must include BOTH tiers or cold entries
         // would be lost on restart.
-        let now = Instant::now();
         let entries = if inner.store.cold_is_durable() {
             inner.store.iter_hot_with_meta(now)
         } else {
@@ -3586,6 +3649,57 @@ mod tests {
             matches!(dst.handle_find_value(FindValuePayload { key: k2 }),
             FindValueResponse::Value(v) if v == b"beta")
         );
+    }
+
+    #[test]
+    fn persisted_snapshot_ages_values_only_with_matching_boot_evidence() {
+        let captured = BootClockSample {
+            marker: [1; 16],
+            uptime: Duration::from_secs(100),
+        };
+        let matching = BootClockSample {
+            uptime: Duration::from_secs(120),
+            ..captured
+        };
+        let file = DhtValuesSnapshotFile {
+            clock: DhtSnapshotClock::from_sample(captured),
+            ..DhtValuesSnapshotFile::new(
+                [1, 21, 0]
+                    .into_iter()
+                    .enumerate()
+                    .map(|(i, remaining)| DhtValueSnapshot {
+                        key: [i as u8; 32],
+                        value: vec![i as u8],
+                        origin: [7; 32],
+                        age_secs: DEFAULT_TTL.as_secs() - remaining,
+                    })
+                    .collect(),
+            )
+        };
+        let serialized = serde_json::to_vec(&file).unwrap();
+        let recovered: DhtValuesSnapshotFile = serde_json::from_slice(&serialized).unwrap();
+        let live = recovered.into_live_entries_at(Some(matching));
+        assert_eq!(live.len(), 1);
+        assert_eq!(live[0].key, [1; 32]);
+        assert_eq!(live[0].origin, [7; 32]);
+        assert_eq!(live[0].age_secs, DEFAULT_TTL.as_secs() - 1);
+
+        for sample in [
+            None,
+            Some(BootClockSample {
+                marker: [2; 16],
+                ..matching
+            }),
+            Some(BootClockSample {
+                uptime: Duration::from_secs(99),
+                ..captured
+            }),
+        ] {
+            let entries = file.clone().into_live_entries_at(sample);
+            assert_eq!(entries.len(), 2);
+            assert_eq!(entries[0].age_secs, DEFAULT_TTL.as_secs() - 1);
+            assert_eq!(entries[1].age_secs, DEFAULT_TTL.as_secs() - 21);
+        }
     }
 
     #[test]

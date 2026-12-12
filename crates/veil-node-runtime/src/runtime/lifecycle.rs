@@ -129,10 +129,10 @@ impl NodeRuntime {
                 .unwrap_or_else(|e| log::error!("persist flush panicked: {e}"));
             }
             if let Some(path) = cfg.dht.values_persist_path.clone() {
-                let entries = ctx.dht.snapshot_values();
+                let dht = Arc::clone(&ctx.dht);
                 let l = Arc::clone(&ctx.logger);
                 tokio::task::spawn_blocking(move || {
-                    Self::flush_dht_values_snapshot_sync(path, entries, l)
+                    Self::flush_dht_values_snapshot_sync(path, dht.snapshot_values_file(), l)
                 })
                 .await
                 .unwrap_or_else(|e| log::error!("persist flush panicked: {e}"));
