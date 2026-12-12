@@ -8174,12 +8174,9 @@ pub unsafe extern "C" fn veil_revoke_identity_device_zeroize(
 ) -> c_int {
     unsafe {
         revoke_identity_device_ffi(
-            credential,
-            credential_len,
-            secret,
-            secret_len,
-            veil_dir,
-            veil_dir_len,
+            (credential, credential_len),
+            (secret, secret_len),
+            (veil_dir, veil_dir_len),
             device_id,
             changed_out,
             None,
@@ -8211,12 +8208,9 @@ pub unsafe extern "C" fn veil_revoke_identity_device_at_publication_time_zeroize
 ) -> c_int {
     unsafe {
         revoke_identity_device_ffi(
-            credential,
-            credential_len,
-            secret,
-            secret_len,
-            veil_dir,
-            veil_dir_len,
+            (credential, credential_len),
+            (secret, secret_len),
+            (veil_dir, veil_dir_len),
             device_id,
             changed_out,
             Some((configuration, configuration_len)),
@@ -8227,12 +8221,9 @@ pub unsafe extern "C" fn veil_revoke_identity_device_at_publication_time_zeroize
 
 #[cfg(feature = "node-embedded")]
 unsafe fn revoke_identity_device_ffi(
-    credential: *const u8,
-    credential_len: usize,
-    secret: *mut u8,
-    secret_len: usize,
-    veil_dir: *const u8,
-    veil_dir_len: usize,
+    (credential, credential_len): (*const u8, usize),
+    (secret, secret_len): (*mut u8, usize),
+    (veil_dir, veil_dir_len): (*const u8, usize),
     device_id: *const u8,
     changed_out: *mut u8,
     witness_config: Option<(*const u8, usize)>,

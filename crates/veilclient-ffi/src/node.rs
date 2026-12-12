@@ -2190,10 +2190,10 @@ mod tests {
             let ready = rt.block_on(async {
                 tokio::time::timeout(Duration::from_secs(15), async {
                     loop {
-                        if let Ok(response) = send_request(&anchor, AdminCommand::Health).await {
-                            if matches!(response.result, Some(AdminResult::Health(_))) {
-                                break;
-                            }
+                        if let Ok(response) = send_request(&anchor, AdminCommand::Health).await
+                            && matches!(response.result, Some(AdminResult::Health(_)))
+                        {
+                            break;
                         }
                         tokio::time::sleep(Duration::from_millis(50)).await;
                     }
