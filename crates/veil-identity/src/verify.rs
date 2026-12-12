@@ -39,6 +39,10 @@ use veil_proto::identity_document::{
 };
 use veil_proto::identity_proof::IdentityProof;
 
+use crate::publication_time::{
+    PublicationTimeError, PublicationTimeInterval, VerifiedPublicationTime,
+};
+
 // ── Types ────────────────────────────────────────────────────────────────────
 
 /// Successful result of verifying an [`IdentityDocument`].
@@ -95,6 +99,8 @@ pub const FRESHNESS_HOUR_SKEW: u64 = 1;
 /// without the caller having to pattern-match further.
 #[derive(Debug, thiserror::Error)]
 pub enum VerifyError {
+    #[error(transparent)]
+    PublicationTime(#[from] PublicationTimeError),
     #[error("identity_document: bad magic or version")]
     BadHeader,
     #[error("identity_document: node_id mismatch (computed {computed:?} vs doc {doc:?})")]
@@ -217,7 +223,21 @@ pub fn verify_identity_document(
     doc: &IdentityDocument,
     now_unix_secs: u64,
 ) -> Result<ValidatedIdentity, VerifyError> {
-    verify_document_inner(doc, Some(now_unix_secs))
+    verify_document_inner(
+        doc,
+        Some(PublicationTimeInterval {
+            earliest_unix: now_unix_secs,
+            latest_unix: now_unix_secs,
+        }),
+    )
+}
+
+/// Use the earliest possible time for activation and the latest for expiry.
+pub fn verify_identity_document_at_publication_time(
+    doc: &IdentityDocument,
+    time: &VerifiedPublicationTime,
+) -> Result<ValidatedIdentity, VerifyError> {
+    verify_document_inner(doc, Some(time.current_interval()?))
 }
 
 /// The same ladder with the two clock-dependent rungs (document freshness
@@ -245,7 +265,7 @@ pub fn verify_identity_document_bindings(
 
 fn verify_document_inner(
     doc: &IdentityDocument,
-    now: Option<u64>,
+    now: Option<PublicationTimeInterval>,
 ) -> Result<ValidatedIdentity, VerifyError> {
     // Audit batch 2026-05-25 phase M (cross-audit closure): removed
     // tautological magic/version check.  Previous code compared
@@ -270,10 +290,10 @@ fn verify_document_inner(
     // `issued_at_unix` set to "today + 30 days" would silently
     // verify, which would let a compromised master sign a document
     // that activates AFTER a revocation window.
-    if let Some(now_unix_secs) = now {
-        if now_unix_secs > doc.valid_until_unix {
+    if let Some(time) = now {
+        if time.latest_unix > doc.valid_until_unix {
             return Err(VerifyError::Expired {
-                now: now_unix_secs,
+                now: time.latest_unix,
                 valid_until: doc.valid_until_unix,
             });
         }
@@ -282,9 +302,11 @@ fn verify_document_inner(
         // identities serialize zero by default). Real producers always
         // pass `now`, so a value > now + skew can only mean intentional
         // future-dating.
-        if doc.issued_at_unix > 0 && now_unix_secs + TIME_VALIDITY_SKEW_SECS < doc.issued_at_unix {
+        if doc.issued_at_unix > 0
+            && time.earliest_unix.saturating_add(TIME_VALIDITY_SKEW_SECS) < doc.issued_at_unix
+        {
             return Err(VerifyError::NotYetValid {
-                now: now_unix_secs,
+                now: time.earliest_unix,
                 issued_at: doc.issued_at_unix,
                 skew: TIME_VALIDITY_SKEW_SECS,
             });
@@ -327,28 +349,29 @@ fn verify_document_inner(
         //
         // The ACTIVE key is not droppable: it signed this document, and a
         // signature from an expired delegation authenticates nothing.
-        if let Some(now_unix_secs) = now {
+        if let Some(time) = now {
             // Only the ACTIVE key's window is fatal. Every key's CERT is
             // still checked below, dropped or not: skipping 4c for a key that
             // happens to be outside its window would let a tampered document
             // carry a forged key as long as it wore expired dates.
             let is_active = idx == doc.sig_key_idx as usize;
             if is_active {
-                if now_unix_secs > key.valid_until_unix {
+                if time.latest_unix > key.valid_until_unix {
                     return Err(VerifyError::KeyExpired {
                         idx,
-                        now: now_unix_secs,
+                        now: time.latest_unix,
                         valid_until: key.valid_until_unix,
                     });
                 }
                 // 4b'. Per-delegation lower bound.
                 // Same legacy-sentinel handling as the document level.
                 if key.valid_from_unix > 0
-                    && now_unix_secs + TIME_VALIDITY_SKEW_SECS < key.valid_from_unix
+                    && time.earliest_unix.saturating_add(TIME_VALIDITY_SKEW_SECS)
+                        < key.valid_from_unix
                 {
                     return Err(VerifyError::KeyNotYetValid {
                         idx,
-                        now: now_unix_secs,
+                        now: time.earliest_unix,
                         valid_from: key.valid_from_unix,
                         skew: TIME_VALIDITY_SKEW_SECS,
                     });

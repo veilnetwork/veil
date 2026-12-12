@@ -51,6 +51,8 @@ pub mod network_policy_store;
 pub mod network_recovery;
 pub mod pair_runtime;
 pub mod pair_transport;
+pub mod publication_time;
+pub mod publication_time_transport;
 pub mod publish;
 pub mod resolver;
 pub mod signing_key;

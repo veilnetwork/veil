@@ -52,6 +52,7 @@ use super::master_seed::{
     MASTER_SEED_LEN, encode_master_seed_to_phrase, generate_master_seed,
     generate_master_seed_with_extra_entropy,
 };
+use super::publication_time::{PublicationTimeError, VerifiedPublicationTime};
 use veil_crypto::identity::{
     certify_message as build_certify, compute_node_id, derive_master_sk_ed25519,
 };
@@ -1860,6 +1861,12 @@ pub fn document_node_id(encoded: &[u8]) -> Result<[u8; 32], veil_proto::ProtoErr
 
 #[derive(Debug, thiserror::Error)]
 pub enum DelegateDeviceError {
+    #[error(transparent)]
+    PublicationTime(#[from] PublicationTimeError),
+    #[error("publication time precedes this identity document's signed issuance")]
+    PublicationTimeBeforeDocument,
+    #[error("identity document verification: {0}")]
+    InvalidDocument(#[from] crate::verify::VerifyError),
     #[error(
         "device {device_id} is REVOKED in this document: a tombstoned key can \
          never return; relinking requires a freshly minted device key"
@@ -2098,12 +2105,53 @@ pub struct DelegateDeviceOutput {
 pub fn reissue_device_delegation(
     opts: ReissueDelegationOptions,
 ) -> Result<DelegateDeviceOutput, DelegateDeviceError> {
+    reissue_device_delegation_inner(opts, None)
+}
+
+/// Reissue using current publication witness evidence. The lower bound
+/// anchors both issuance and the lifetime cap. The finished document must
+/// verify across the entire current interval before any write.
+pub fn reissue_device_delegation_at_publication_time(
+    veil_dir: PathBuf,
+    master: MasterSecret,
+    device_pubkey: Option<Vec<u8>>,
+    out_path: Option<PathBuf>,
+    time: &VerifiedPublicationTime,
+    validity_secs: u64,
+) -> Result<DelegateDeviceOutput, DelegateDeviceError> {
+    let now_unix = time.current_interval()?.earliest_unix;
+    let valid_until_unix = now_unix
+        .checked_add(validity_secs)
+        .ok_or(PublicationTimeError::CalendarRange)?;
+    reissue_device_delegation_inner(
+        ReissueDelegationOptions {
+            veil_dir,
+            master,
+            device_pubkey,
+            now_unix,
+            valid_until_unix,
+            out_path,
+        },
+        Some(time),
+    )
+}
+
+fn reissue_device_delegation_inner(
+    opts: ReissueDelegationOptions,
+    time: Option<&VerifiedPublicationTime>,
+) -> Result<DelegateDeviceOutput, DelegateDeviceError> {
     let doc_path = opts.veil_dir.join(IDENTITY_DOCUMENT_FILE);
     if !doc_path.exists() {
         return Err(DelegateDeviceError::NoDocument(doc_path));
     }
     let mut doc = IdentityDocument::decode(&std::fs::read(&doc_path)?)
         .map_err(|e| DelegateDeviceError::DocumentDecode(e.to_string()))?;
+    if time.is_some() {
+        crate::verify::verify_identity_document_bindings(&doc)?;
+        if opts.now_unix < doc.issued_at_unix {
+            return Err(DelegateDeviceError::PublicationTimeBeforeDocument);
+        }
+    }
     let local_seed = load_identity_sk(&opts.veil_dir)?;
     let local_sk = SigningKey::from_bytes(local_seed.as_array());
 
@@ -2196,6 +2244,9 @@ pub fn reissue_device_delegation(
     doc_msg.extend_from_slice(&doc.canonical_signing_bytes());
     doc.document_sig = local_sk.sign(&doc_msg).to_bytes().to_vec();
 
+    if let Some(time) = time {
+        crate::verify::verify_identity_document_at_publication_time(&doc, time)?;
+    }
     atomic_write(opts.out_path.as_ref().unwrap_or(&doc_path), &doc.encode())?;
     Ok(DelegateDeviceOutput {
         document: doc,
@@ -5016,6 +5067,88 @@ mod tests {
         // means.
         crate::verify::verify_identity_document(&renewed.document, now)
             .expect("the renewed document must verify now");
+    }
+
+    #[tokio::test]
+    async fn publication_time_renews_and_verifies_a_lapsed_device() {
+        use crate::publication_time_transport::{
+            PublicationTimeWitness, answer_publication_time, query_publication_time,
+        };
+        use crate::verify::{VerifyError, verify_identity_document_at_publication_time};
+
+        if !veil_util::suspend_clock::SUPPORTED {
+            return;
+        }
+        let dir = tempdir();
+        let original = create_identity(test_opts(dir.clone())).unwrap();
+        let path = dir.join(IDENTITY_DOCUMENT_FILE);
+        let before = std::fs::read(&path).unwrap();
+        let network = [9; 32];
+        let evidence = async |unix: u64| {
+            let mut endpoints = Vec::with_capacity(3);
+            let mut responders = tokio::task::JoinSet::new();
+            for n in 1..=3 {
+                let key = SigningKey::from_bytes(&[n; 32]);
+                let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+                endpoints.push(PublicationTimeWitness {
+                    address: listener.local_addr().unwrap(),
+                    public_key: key.verifying_key().to_bytes(),
+                });
+                let report = if n == 3 { unix + 3650 * 86_400 } else { unix };
+                responders.spawn(async move {
+                    let (stream, _) = listener.accept().await.unwrap();
+                    answer_publication_time(stream, &network, &key, || Some((report, 1)))
+                        .await
+                        .unwrap();
+                });
+            }
+            let verified = query_publication_time(network, endpoints.try_into().ok().unwrap())
+                .await
+                .unwrap();
+            while let Some(joined) = responders.join_next().await {
+                joined.unwrap();
+            }
+            verified
+        };
+        let now = original.document.valid_until_unix + 86_400;
+        let stale = evidence(original.document.issued_at_unix - 86_400).await;
+        let renew = |time| {
+            reissue_device_delegation_at_publication_time(
+                dir.clone(),
+                MasterSecret::Seed(original.master_seed.clone()),
+                None,
+                None,
+                time,
+                7 * 86_400,
+            )
+        };
+        assert!(matches!(
+            renew(&stale),
+            Err(DelegateDeviceError::PublicationTimeBeforeDocument)
+        ));
+        assert_eq!(std::fs::read(&path).unwrap(), before);
+        let time = evidence(now).await;
+        let renewed = renew(&time).unwrap().document;
+        assert!((now - 1..=now).contains(&renewed.issued_at_unix));
+        assert_eq!(
+            renewed.valid_until_unix,
+            renewed.issued_at_unix + 7 * 86_400
+        );
+        assert_eq!(renewed.node_id, original.document.node_id);
+        assert_eq!(
+            renewed.identity_keys[0].device_id,
+            original.document.identity_keys[0].device_id
+        );
+        for wrong_calendar in [now - 3650 * 86_400, now + 3650 * 86_400] {
+            assert!(verify_identity_document(&renewed, wrong_calendar).is_err());
+            assert!(verify_identity_document_at_publication_time(&renewed, &time).is_ok());
+        }
+        let near_expiry = evidence(renewed.valid_until_unix).await;
+        assert!(matches!(
+            verify_identity_document_at_publication_time(&renewed, &near_expiry),
+            Err(VerifyError::Expired { .. })
+        ));
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     /// Renewal refreshes; it never admits.
