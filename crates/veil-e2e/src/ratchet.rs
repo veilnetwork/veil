@@ -2267,9 +2267,8 @@ fn open_inner(
     let message = message.ok_or(RatchetSpliceError::NoSession)?;
 
     // Every device key a sender could still have addressed us at, paired with
-    // the mailbox seed published beside it. The ring guarantees the two lists
-    // correspond element for element, so a sender working from a week-old
-    // certificate finds the pair it actually used.
+    // the mailbox seed published beside it. Derive each DH secret from the
+    // same snapshot used for decapsulation, including during a rotation.
     //
     // NOT under the store's lock. This is the expensive half — one ML-KEM
     // decapsulation and two Diffie-Hellmans per candidate, every candidate on
@@ -2280,12 +2279,12 @@ fn open_inner(
     // chose themselves. The state this reads is our own key ring, which the
     // store does not own; what the store has to say is asked again below,
     // after the work, before anything lands.
-    let ratchet_secrets = me.seed_ring.ratchet_secrets(now_unix);
-    let mlkem_seeds = me.seed_ring.decrypt_seeds(now_unix);
+    let mlkem_seeds = me.seed_ring.decrypt_seeds();
     let mut first_err: Option<RatchetSpliceError> = None;
-    for (ik_sk, mlkem_seed) in ratchet_secrets.iter().zip(mlkem_seeds.iter()) {
+    for mlkem_seed in mlkem_seeds.iter() {
+        let ik_sk = veil_crypto::identity::derive_ratchet_x25519_sk(mlkem_seed);
         match pqxdh::accept(
-            ik_sk,
+            &ik_sk,
             mlkem_seed,
             pqxdh::Peers {
                 initiator_node_id: sender_node_id,
@@ -4737,7 +4736,7 @@ mod tests {
         let seed = [0x68; DK_SEED_BYTES];
         let (ek, _) = crate::keypair_from_dk_seed(&seed).unwrap();
         a.ring
-            .rotate(NOW + 1, 1, seed, ek, MLKEM_SEED_MIN_OVERLAP_SECS)
+            .rotate(1, seed, ek, MLKEM_SEED_MIN_OVERLAP_SECS)
             .unwrap();
         let (bek, bpk) = (b.ek(), b.ratchet_pk());
         let current = dev(a.instance_id, &a.ratchet_pk());
@@ -4817,7 +4816,6 @@ mod tests {
         let (new_ek, _) = crate::keypair_from_dk_seed(&[0x68; DK_SEED_BYTES]).expect("keypair");
         a.ring
             .rotate(
-                NOW,
                 1,
                 [0x68; DK_SEED_BYTES],
                 new_ek,
@@ -5499,7 +5497,6 @@ mod tests {
         let (new_ek, _) = crate::keypair_from_dk_seed(&[0xEE; DK_SEED_BYTES]).expect("keypair");
         b.ring
             .rotate(
-                NOW,
                 1,
                 [0xEE; DK_SEED_BYTES],
                 new_ek,
@@ -6910,13 +6907,7 @@ mod tests {
         let old_chain = a.store.send_position(&key).unwrap().chain;
         let (ek, _) = crate::keypair_from_dk_seed(&[0x75; DK_SEED_BYTES]).unwrap();
         b.ring
-            .rotate(
-                NOW + 1,
-                1,
-                [0x75; DK_SEED_BYTES],
-                ek,
-                MLKEM_SEED_MIN_OVERLAP_SECS,
-            )
+            .rotate(1, [0x75; DK_SEED_BYTES], ek, MLKEM_SEED_MIN_OVERLAP_SECS)
             .unwrap();
         let next = seal_at(&a, &b, b"retry with current verified key", NOW + 2);
         assert_eq!(next[2], KIND_PROLOGUE);

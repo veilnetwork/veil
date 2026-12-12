@@ -4496,22 +4496,11 @@ mod tests {
         let (old_ek, old_dk) = generate_keypair();
         let (new_ek, new_dk) = generate_keypair();
 
-        let now = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map(|d| d.as_secs())
-            .unwrap_or(0);
-
         let mut disp = make_test_dispatcher(NodeRole::Core);
         disp.local_node_id = me;
         let ring = Arc::new(veil_e2e::MlKemSeedRing::new(0, old_dk, old_ek));
-        ring.rotate(
-            now,
-            1,
-            new_dk,
-            new_ek,
-            veil_e2e::MLKEM_SEED_MIN_OVERLAP_SECS,
-        )
-        .expect("rotation with a full overlap");
+        ring.rotate(1, new_dk, new_ek, veil_e2e::MLKEM_SEED_MIN_OVERLAP_SECS)
+            .expect("rotation with a full overlap");
         disp.crypto = Arc::new(CryptoContext {
             mlkem_keys: Arc::clone(&ring),
             ..(*disp.crypto).clone()
@@ -4537,7 +4526,7 @@ mod tests {
             require_ack: false,
         };
 
-        let seeds = ring.decrypt_seeds(now);
+        let seeds = ring.decrypt_seeds();
         assert_eq!(seeds.len(), 2, "current key plus the retired one");
 
         let (mut snd, mut src_app, mut app, mut eid) = ([0u8; 32], [0u8; 32], [0u8; 32], 0u32);

@@ -2692,6 +2692,57 @@ async fn standalone_issuance_and_maintenance_use_witnessed_time() {
 }
 
 #[tokio::test(flavor = "current_thread")]
+async fn witnessed_mailbox_rotation_restores_the_previous_seed_after_restart() {
+    let local_now = veil_util::unix_secs_now_u64();
+    let decade = 3650 * 86_400;
+    for offset in [-decade, decade] {
+        let mut config = runtime_config_with_listen();
+        config.peers.clear();
+        config.global.builtin_seed_policy = veil_cfg::BuiltinSeedPolicy::Never;
+        config.global.meeting_points = veil_cfg::MeetingPoints::Only(Vec::new());
+        let period = config.global.mlkem_rotation_secs;
+        let epoch = local_now.checked_add_signed(offset).unwrap() / period;
+        let boundary = epoch * period;
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("node.toml");
+
+        let before = boundary - 120;
+        let (source, mut witnesses) = publication_time_fixture([before, before, local_now]).await;
+        config.publication_time = Some(source);
+        veil_cfg::save_config(&path, &config).unwrap();
+        let mut node = NodeRuntime::start(&path, true).await.unwrap();
+        assert_eq!(node.identity.mlkem_keys.epoch(), epoch - 1);
+        let id = *node.identity.sovereign_identity.get().unwrap().node_id();
+        let old_key = node.identity.mlkem_keys.current_ek();
+        let blob = node
+            .mailbox_crypto()
+            .seal(id, [0x53; 32], 1, b"sealed before the restart")
+            .await
+            .unwrap();
+        node.stop().await.unwrap();
+        while let Some(joined) = witnesses.join_next().await {
+            joined.unwrap();
+        }
+
+        let after = boundary + 120;
+        let (source, mut witnesses) = publication_time_fixture([after, after, local_now]).await;
+        config.publication_time = Some(source);
+        veil_cfg::save_config(&path, &config).unwrap();
+        let mut node = NodeRuntime::start(&path, true).await.unwrap();
+        assert_eq!(node.identity.mlkem_keys.epoch(), epoch);
+        assert_ne!(node.identity.mlkem_keys.current_ek(), old_key);
+        assert_eq!(node.identity.mlkem_keys.retired_len(), 1);
+        let opened = node.mailbox_crypto().open(&blob, 1).await.unwrap();
+        assert_eq!(opened.sender_node_id, id);
+        assert_eq!(opened.data, b"sealed before the restart");
+        node.stop().await.unwrap();
+        while let Some(joined) = witnesses.join_next().await {
+            joined.unwrap();
+        }
+    }
+}
+
+#[tokio::test(flavor = "current_thread")]
 async fn signed_ratchet_feedback_uses_witnessed_time_and_rejects_replays() {
     use veil_cfg::sovereign_flow::save_standalone_identity_to_dir;
     use veil_identity::sovereign::SovereignIdentity;
@@ -2716,6 +2767,11 @@ async fn signed_ratchet_feedback_uses_witnessed_time_and_rejects_replays() {
         config.publication_time = Some(source);
         veil_cfg::save_config(&path, &config).unwrap();
         let mut receiver = NodeRuntime::start(&path, true).await.unwrap();
+        assert_eq!(
+            receiver.identity.mlkem_keys.epoch(),
+            witnessed_now / config.global.mlkem_rotation_secs,
+            "mailbox epoch is selected by the same witnesses at offset {offset}"
+        );
 
         let sender_dir = dirs.path().join("sender");
         let seed = veil_util::sensitive_bytes::SensitiveBytesN::from_bytes([0xA7; 32]);

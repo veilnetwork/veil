@@ -1346,18 +1346,18 @@ impl NodeRuntime {
     /// announcing never would leave the node advertising the key it just
     /// replaced until the 6h tick came round. Neither is visible from inside
     /// the spawned task.
-    #[allow(clippy::too_many_arguments)]
     pub(crate) fn rotate_and_announce(
         keys: &veil_e2e::MlKemSeedRing,
         republish_now: &tokio::sync::Notify,
-        now_unix: u64,
         epoch: u64,
         dk: [u8; veil_e2e::DK_SEED_BYTES],
         ek: [u8; veil_e2e::EK_BYTES],
         overlap_secs: u64,
+        restore: impl FnOnce(),
     ) -> Result<(), veil_e2e::RotateRejected> {
-        keys.rotate(now_unix, epoch, dk, ek, overlap_secs)?;
-        republish_now.notify_waiters();
+        keys.rotate(epoch, dk, ek, overlap_secs)?;
+        restore();
+        republish_now.notify_one();
         Ok(())
     }
 

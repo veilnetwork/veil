@@ -767,7 +767,6 @@ impl RuntimeMailboxCrypto {
     ) -> Result<AuthAppDeliver, OfflineSealError> {
         let sovereign = self.sovereign.get().ok_or(OfflineSealError::NoIdentity)?;
         let our_instance = sovereign.active_instance_id();
-        let now = now_unix();
         // Recover the sender from the blob's sidecar (the anonymous mailbox
         // deposit carries no usable wire sender), then resolve + verify against
         // its document. A forged sidecar yields a wrong id → the main-blob open
@@ -780,7 +779,7 @@ impl RuntimeMailboxCrypto {
         // that opens it is the one the remaining two decrypts must use. Mixing
         // eras across the three would fail in a way that reads like a forged
         // blob rather than a stale key.
-        let candidates = self.mlkem_keys.decrypt_seeds(now);
+        let candidates = self.mlkem_keys.decrypt_seeds();
         // Which id this blob was bound TO. Mail for us is bound to the
         // IDENTITY — that is where our certs live and what the seal side now
         // writes — so the identity goes first. The transport id stays as the
@@ -996,6 +995,7 @@ impl super::NodeRuntime {
     }
 }
 
+#[cfg(test)]
 fn now_unix() -> u64 {
     std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
@@ -1326,15 +1326,8 @@ mod tests {
 
         // Rotate. The blob is now addressed to a key we no longer publish.
         let (new_ek, new_dk) = veil_e2e::generate_keypair();
-        let now = now_unix();
-        ring.rotate(
-            now,
-            1,
-            new_dk,
-            new_ek,
-            veil_e2e::MLKEM_SEED_MIN_OVERLAP_SECS,
-        )
-        .expect("rotation with a full overlap");
+        ring.rotate(1, new_dk, new_ek, veil_e2e::MLKEM_SEED_MIN_OVERLAP_SECS)
+            .expect("rotation with a full overlap");
         assert_ne!(ring.current_ek(), old_ek, "test premise: the key moved");
 
         let auth = crypto
@@ -1386,10 +1379,10 @@ mod tests {
         }
     }
 
-    /// Past the overlap the retired seed is gone, and the blob fails CLOSED —
+    /// Once the old seed is gone, the blob fails closed —
     /// an error, never a partially-verified message.
     #[tokio::test]
-    async fn past_the_overlap_the_blob_no_longer_opens() {
+    async fn a_blob_for_an_unavailable_epoch_does_not_open() {
         let tmp = tempfile::tempdir().unwrap();
         let (old_ek, old_dk) = veil_e2e::generate_keypair();
         let ring = Arc::new(veil_e2e::MlKemSeedRing::new(0, old_dk, old_ek));
@@ -1400,17 +1393,9 @@ mod tests {
             .await
             .expect("self-seal");
 
-        // Rotate far enough in the PAST that the overlap has already lapsed.
-        let long_ago = now_unix() - 2 * veil_e2e::MLKEM_SEED_MIN_OVERLAP_SECS;
         let (new_ek, new_dk) = veil_e2e::generate_keypair();
-        ring.rotate(
-            long_ago,
-            1,
-            new_dk,
-            new_ek,
-            veil_e2e::MLKEM_SEED_MIN_OVERLAP_SECS,
-        )
-        .expect("rotation");
+        let mut crypto = crypto;
+        crypto.mlkem_keys = Arc::new(veil_e2e::MlKemSeedRing::new(1, new_dk, new_ek));
 
         assert!(
             crypto.open(&blob, LOCAL_MLKEM_CERT_VERSION).await.is_err(),

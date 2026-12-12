@@ -30,10 +30,7 @@ async fn only_a_rotation_that_took_pulls_the_republish_forward() {
     let notify = tokio::sync::Notify::new();
     let overlap = veil_e2e::MLKEM_SEED_MIN_OVERLAP_SECS;
 
-    // A waiter must already be parked: `notify_waiters` wakes whoever is
-    // waiting NOW and stores nothing, which is the behaviour the republish
-    // loop relies on (it is always parked in its select). The first poll
-    // both parks it and shows nothing has fired yet.
+    // The first poll parks the waiter and shows nothing has fired yet.
     let mut announced = Box::pin(notify.notified());
     assert!(
         futures_lite_ready(&mut announced).is_none(),
@@ -44,11 +41,11 @@ async fn only_a_rotation_that_took_pulls_the_republish_forward() {
     let refused = NodeRuntime::rotate_and_announce(
         &keys,
         &notify,
-        2_000,
         1,
         [0x22; veil_e2e::DK_SEED_BYTES],
         [0x22; veil_e2e::EK_BYTES],
         overlap,
+        || panic!("a refused rotation ran the predecessor restoration"),
     );
     assert!(refused.is_err(), "epoch 1 does not advance on epoch 1");
     assert_eq!(keys.current_ek(), [0x11u8; veil_e2e::EK_BYTES]);
@@ -61,11 +58,11 @@ async fn only_a_rotation_that_took_pulls_the_republish_forward() {
     NodeRuntime::rotate_and_announce(
         &keys,
         &notify,
-        2_000,
         2,
         [0x33; veil_e2e::DK_SEED_BYTES],
         [0x33; veil_e2e::EK_BYTES],
         overlap,
+        || assert!(futures_lite_ready(&mut announced).is_none()),
     )
     .expect("epoch 2 advances");
     assert_eq!(keys.current_ek(), [0x33u8; veil_e2e::EK_BYTES]);

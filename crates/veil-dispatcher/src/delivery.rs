@@ -2027,11 +2027,7 @@ impl FrameDispatcher {
                 let map = lock!(self.crypto.per_session_mlkem_dk);
                 map.get(&envelope.sender_node_id).map(|s| *s.as_array())
             };
-            let now_unix = std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .map(|d| d.as_secs())
-                .unwrap_or(0);
-            let mut seeds = self.crypto.mlkem_keys.decrypt_seeds(now_unix);
+            let mut seeds = self.crypto.mlkem_keys.decrypt_seeds();
             if let Some(s) = session_seed {
                 seeds.insert(0, s);
             }

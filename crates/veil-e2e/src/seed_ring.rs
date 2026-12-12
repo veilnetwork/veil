@@ -32,6 +32,7 @@
 //! [`MLKEM_SEED_MIN_OVERLAP_SECS`] rather than accepting it and losing mail.
 
 use std::sync::RwLock;
+use std::time::{Duration, Instant};
 
 use veil_util::sensitive_bytes::SensitiveBytesN;
 use zeroize::Zeroizing;
@@ -95,6 +96,8 @@ pub enum RotateRejected {
     /// would mean publishing an EK the node believes is newer than it is, and
     /// (for an equal epoch) needlessly retiring a key that is still current.
     EpochNotAdvancing { requested: u64, current: u64 },
+    /// There is no usable process-local retirement clock.
+    ElapsedClockUnavailable,
 }
 
 impl std::fmt::Display for RotateRejected {
@@ -107,6 +110,7 @@ impl std::fmt::Display for RotateRejected {
             Self::EpochNotAdvancing { requested, current } => {
                 write!(f, "epoch {requested} does not advance on current {current}")
             }
+            Self::ElapsedClockUnavailable => f.write_str("elapsed clock is unavailable"),
         }
     }
 }
@@ -115,12 +119,13 @@ impl std::error::Error for RotateRejected {}
 
 struct RetiredSeed {
     seed: SensitiveBytesN<DK_SEED_BYTES>,
-    /// Unix time past which this seed is dropped (and zeroized with it).
-    usable_until: u64,
+    /// Elapsed clock deadline past which this seed is dropped and wiped.
+    usable_until: Duration,
 }
 
 struct RingState {
     epoch: u64,
+    awaiting_epoch: bool,
     seed: SensitiveBytesN<DK_SEED_BYTES>,
     ek: [u8; EK_BYTES],
     /// Newest first.
@@ -139,6 +144,7 @@ struct RingState {
 /// shared guard, and the only writer is the rotation tick.
 pub struct MlKemSeedRing {
     state: RwLock<RingState>,
+    started_at: Instant,
 }
 
 impl MlKemSeedRing {
@@ -148,10 +154,32 @@ impl MlKemSeedRing {
         Self {
             state: RwLock::new(RingState {
                 epoch,
+                awaiting_epoch: false,
                 seed: SensitiveBytesN::from_bytes(seed),
                 ek,
                 retired: Vec::new(),
             }),
+            started_at: Instant::now(),
+        }
+    }
+
+    /// Hold a local key while a configured time quorum is unreachable.
+    /// Do not issue a certificate for this provisional key.
+    pub fn awaiting_epoch(seed: [u8; DK_SEED_BYTES], ek: [u8; EK_BYTES]) -> Self {
+        let mut ring = Self::new(0, seed, ek);
+        ring.state.get_mut().unwrap().awaiting_epoch = true;
+        ring
+    }
+
+    pub fn has_current_epoch(&self) -> bool {
+        !self.read().awaiting_epoch
+    }
+
+    fn elapsed(&self) -> Option<Duration> {
+        if veil_util::suspend_clock::SUPPORTED {
+            veil_util::suspend_clock::sample().map(|sample| sample.including_suspend)
+        } else {
+            Some(self.started_at.elapsed())
         }
     }
 
@@ -199,35 +227,19 @@ impl MlKemSeedRing {
     /// Snapshot the two keys carried by one certificate under a single read.
     pub fn current_public_keys(&self) -> ([u8; EK_BYTES], [u8; 32]) {
         let state = self.read();
+        Self::public_keys(&state)
+    }
+
+    pub fn publishable_public_keys(&self) -> Option<([u8; EK_BYTES], [u8; 32])> {
+        let state = self.read();
+        (!state.awaiting_epoch).then(|| Self::public_keys(&state))
+    }
+
+    fn public_keys(state: &RingState) -> ([u8; EK_BYTES], [u8; 32]) {
         let ratchet_sk = veil_crypto::identity::derive_ratchet_x25519_sk(state.seed.as_array());
         let ratchet_pk =
             x25519_dalek::PublicKey::from(&x25519_dalek::StaticSecret::from(*ratchet_sk));
         (state.ek, *ratchet_pk.as_bytes())
-    }
-
-    /// Every ratchet secret a peer could still have addressed a first message
-    /// to, current first, then retired newest-first.
-    ///
-    /// The exact counterpart of [`decrypt_seeds`](Self::decrypt_seeds), and for
-    /// the same reason: a sender holding a certificate we published a week ago
-    /// derived the root key from the ratchet key in it, and if we have already
-    /// discarded that key their message is silently undecryptable. Sharing the
-    /// ring's retirement deadlines means the two halves of a certificate expire
-    /// together instead of one outliving the other.
-    pub fn ratchet_secrets(&self, now_unix: u64) -> Zeroizing<Vec<[u8; 32]>> {
-        let st = self.read();
-        let mut out = Vec::with_capacity(1 + st.retired.len());
-        out.push(*veil_crypto::identity::derive_ratchet_x25519_sk(
-            st.seed.as_array(),
-        ));
-        for r in &st.retired {
-            if r.usable_until >= now_unix {
-                out.push(*veil_crypto::identity::derive_ratchet_x25519_sk(
-                    r.seed.as_array(),
-                ));
-            }
-        }
-        Zeroizing::new(out)
     }
 
     /// Every seed a correctly-sealed ciphertext could be addressed to, current
@@ -241,12 +253,16 @@ impl MlKemSeedRing {
     ///
     /// The result is zeroized on drop, and preallocated so no reallocation
     /// leaves a copy of a seed behind in a freed buffer.
-    pub fn decrypt_seeds(&self, now_unix: u64) -> Zeroizing<Vec<[u8; DK_SEED_BYTES]>> {
+    pub fn decrypt_seeds(&self) -> Zeroizing<Vec<[u8; DK_SEED_BYTES]>> {
+        self.decrypt_seeds_at(self.elapsed())
+    }
+
+    fn decrypt_seeds_at(&self, now: Option<Duration>) -> Zeroizing<Vec<[u8; DK_SEED_BYTES]>> {
         let st = self.read();
         let mut out = Vec::with_capacity(1 + st.retired.len());
         out.push(*st.seed.as_array());
         for r in &st.retired {
-            if r.usable_until >= now_unix {
+            if now.is_some_and(|now| r.usable_until >= now) {
                 out.push(*r.seed.as_array());
             }
         }
@@ -259,7 +275,20 @@ impl MlKemSeedRing {
     /// Refuses rather than silently narrowing the window — see [`RotateRejected`].
     pub fn rotate(
         &self,
-        now_unix: u64,
+        epoch: u64,
+        seed: [u8; DK_SEED_BYTES],
+        ek: [u8; EK_BYTES],
+        overlap_secs: u64,
+    ) -> Result<(), RotateRejected> {
+        let now = self
+            .elapsed()
+            .ok_or(RotateRejected::ElapsedClockUnavailable)?;
+        self.rotate_at(now, epoch, seed, ek, overlap_secs)
+    }
+
+    fn rotate_at(
+        &self,
+        now: Duration,
         epoch: u64,
         seed: [u8; DK_SEED_BYTES],
         ek: [u8; EK_BYTES],
@@ -275,7 +304,7 @@ impl MlKemSeedRing {
             .state
             .write()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if epoch <= st.epoch {
+        if epoch <= st.epoch && !st.awaiting_epoch {
             return Err(RotateRejected::EpochNotAdvancing {
                 requested: epoch,
                 current: st.epoch,
@@ -284,14 +313,17 @@ impl MlKemSeedRing {
         let outgoing = std::mem::replace(&mut st.seed, SensitiveBytesN::from_bytes(seed));
         st.epoch = epoch;
         st.ek = ek;
-        st.retired.insert(
-            0,
-            RetiredSeed {
-                seed: outgoing,
-                usable_until: now_unix.saturating_add(overlap_secs),
-            },
-        );
-        st.retired.retain(|r| r.usable_until >= now_unix);
+        if !st.awaiting_epoch {
+            st.retired.insert(
+                0,
+                RetiredSeed {
+                    seed: outgoing,
+                    usable_until: now.saturating_add(Duration::from_secs(overlap_secs)),
+                },
+            );
+        }
+        st.awaiting_epoch = false;
+        st.retired.retain(|r| r.usable_until >= now);
         st.retired.truncate(MAX_RETIRED_SEEDS);
         Ok(())
     }
@@ -301,12 +333,52 @@ impl MlKemSeedRing {
     /// [`decrypt_seeds`](Self::decrypt_seeds) already skips them, so this is
     /// about not holding expired key material in memory, which is the entire
     /// point of rotating.
-    pub fn prune(&self, now_unix: u64) {
+    pub fn prune(&self) {
+        if let Some(now) = self.elapsed() {
+            self.prune_at(now);
+        }
+    }
+
+    fn prune_at(&self, now: Duration) {
         let mut st = self
             .state
             .write()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        st.retired.retain(|r| r.usable_until >= now_unix);
+        st.retired.retain(|r| r.usable_until >= now);
+    }
+
+    /// Restore the preceding epoch after a restart or a skipped boundary.
+    /// The caller determines its remaining budget from the selected epoch.
+    pub fn restore_predecessor(
+        &self,
+        current_epoch: u64,
+        seed: &Zeroizing<[u8; DK_SEED_BYTES]>,
+        remaining: Duration,
+    ) {
+        let Some(now) = self.elapsed() else { return };
+        let mut st = self
+            .state
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if st.awaiting_epoch || st.epoch != current_epoch || remaining.is_zero() {
+            return;
+        }
+        if st
+            .retired
+            .iter()
+            .any(|entry| entry.seed.as_array() == &**seed)
+        {
+            return;
+        }
+        st.retired.retain(|entry| entry.usable_until >= now);
+        st.retired.insert(
+            0,
+            RetiredSeed {
+                seed: SensitiveBytesN::from_bytes(**seed),
+                usable_until: now.saturating_add(remaining),
+            },
+        );
+        st.retired.truncate(MAX_RETIRED_SEEDS);
     }
 
     /// Retired seeds currently held, expired ones included.
@@ -336,6 +408,10 @@ impl std::fmt::Debug for MlKemSeedRing {
 mod tests {
     use super::*;
 
+    fn elapsed(seconds: u64) -> Duration {
+        Duration::from_secs(seconds)
+    }
+
     const OVERLAP: u64 = MLKEM_SEED_MIN_OVERLAP_SECS;
 
     fn ring(seed_byte: u8) -> MlKemSeedRing {
@@ -345,10 +421,30 @@ mod tests {
     #[test]
     fn fresh_ring_offers_only_the_current_seed() {
         let r = ring(0x11);
-        let seeds = r.decrypt_seeds(1_000);
+        let seeds = r.decrypt_seeds_at(Some(elapsed(1_000)));
         assert_eq!(seeds.len(), 1);
         assert_eq!(seeds[0], [0x11u8; DK_SEED_BYTES]);
         assert_eq!(r.epoch(), 0);
+    }
+
+    #[test]
+    fn a_provisional_epoch_is_not_published_or_retained_after_activation() {
+        let r = MlKemSeedRing::awaiting_epoch([0x11; DK_SEED_BYTES], [0x11; EK_BYTES]);
+        assert!(r.publishable_public_keys().is_none());
+        r.rotate_at(
+            elapsed(5),
+            10,
+            [0x22; DK_SEED_BYTES],
+            [0x22; EK_BYTES],
+            OVERLAP,
+        )
+        .unwrap();
+        assert_eq!(r.epoch(), 10);
+        assert_eq!(r.publishable_public_keys().unwrap().0, [0x22; EK_BYTES]);
+        assert_eq!(
+            r.decrypt_seeds_at(Some(elapsed(5))).as_slice(),
+            &[[0x22; DK_SEED_BYTES]]
+        );
     }
 
     #[test]
@@ -378,12 +474,22 @@ mod tests {
         let before_pk = r.current_ratchet_pk();
         let before_sk = *r.current_ratchet_sk();
 
-        r.rotate(1_000, 1, [0x22; DK_SEED_BYTES], [0x22; EK_BYTES], OVERLAP)
-            .expect("rotate");
+        r.rotate_at(
+            elapsed(1_000),
+            1,
+            [0x22; DK_SEED_BYTES],
+            [0x22; EK_BYTES],
+            OVERLAP,
+        )
+        .expect("rotate");
 
         assert_ne!(r.current_ratchet_pk(), before_pk, "the key must turn over");
 
-        let usable = r.ratchet_secrets(1_000);
+        let seeds = r.decrypt_seeds_at(Some(elapsed(1_000)));
+        let usable: Vec<_> = seeds
+            .iter()
+            .map(|seed| *veil_crypto::identity::derive_ratchet_x25519_sk(seed))
+            .collect();
         assert_eq!(usable.len(), 2, "current plus the one still in its window");
         assert_eq!(usable[0], *r.current_ratchet_sk());
         assert_eq!(
@@ -393,33 +499,7 @@ mod tests {
 
         // And it drops out exactly when the mailbox seed does.
         let past = 1_000 + OVERLAP + 1;
-        assert_eq!(r.ratchet_secrets(past).len(), 1);
-        assert_eq!(r.decrypt_seeds(past).len(), 1);
-    }
-
-    #[test]
-    fn ratchet_secrets_track_decrypt_seeds_one_for_one() {
-        // Stated as an invariant rather than left to inspection: any seed a
-        // ciphertext could be addressed to has a ratchet secret a first
-        // message could be addressed to, and vice versa.
-        let r = ring(0x11);
-        for (i, byte) in [0x22u8, 0x33, 0x44].into_iter().enumerate() {
-            r.rotate(
-                1_000,
-                i as u64 + 1,
-                [byte; DK_SEED_BYTES],
-                [byte; EK_BYTES],
-                OVERLAP,
-            )
-            .expect("rotate");
-        }
-        for now in [1_000, 1_000 + OVERLAP, 1_000 + OVERLAP + 1] {
-            assert_eq!(
-                r.ratchet_secrets(now).len(),
-                r.decrypt_seeds(now).len(),
-                "the two halves diverged at {now}"
-            );
-        }
+        assert_eq!(r.decrypt_seeds_at(Some(elapsed(past))).len(), 1);
     }
 
     #[test]
@@ -427,8 +507,14 @@ mod tests {
         // The single-source-of-truth property: after a rotation the published EK
         // and the sealing seed are the NEW pair, never a mix of generations.
         let r = ring(0x11);
-        r.rotate(1_000, 1, [0x22; DK_SEED_BYTES], [0x22; EK_BYTES], OVERLAP)
-            .expect("advancing epoch with a full overlap");
+        r.rotate_at(
+            elapsed(1_000),
+            1,
+            [0x22; DK_SEED_BYTES],
+            [0x22; EK_BYTES],
+            OVERLAP,
+        )
+        .expect("advancing epoch with a full overlap");
         let (ek, ratchet) = r.current_public_keys();
         assert_eq!(ek, [0x22u8; EK_BYTES]);
         assert_eq!(ratchet, r.current_ratchet_pk());
@@ -441,9 +527,15 @@ mod tests {
         // Mail sealed to the old EK arrives after the rotation — the whole reason
         // the old seed is kept at all.
         let r = ring(0x11);
-        r.rotate(1_000, 1, [0x22; DK_SEED_BYTES], [0x22; EK_BYTES], OVERLAP)
-            .unwrap();
-        let seeds = r.decrypt_seeds(1_000 + OVERLAP);
+        r.rotate_at(
+            elapsed(1_000),
+            1,
+            [0x22; DK_SEED_BYTES],
+            [0x22; EK_BYTES],
+            OVERLAP,
+        )
+        .unwrap();
+        let seeds = r.decrypt_seeds_at(Some(elapsed(1_000 + OVERLAP)));
         assert_eq!(
             seeds.as_slice(),
             &[[0x22u8; DK_SEED_BYTES], [0x11u8; DK_SEED_BYTES]],
@@ -454,12 +546,18 @@ mod tests {
     #[test]
     fn retired_seed_drops_out_after_the_window() {
         let r = ring(0x11);
-        r.rotate(1_000, 1, [0x22; DK_SEED_BYTES], [0x22; EK_BYTES], OVERLAP)
-            .unwrap();
-        let seeds = r.decrypt_seeds(1_000 + OVERLAP + 1);
+        r.rotate_at(
+            elapsed(1_000),
+            1,
+            [0x22; DK_SEED_BYTES],
+            [0x22; EK_BYTES],
+            OVERLAP,
+        )
+        .unwrap();
+        let seeds = r.decrypt_seeds_at(Some(elapsed(1_000 + OVERLAP + 1)));
         assert_eq!(seeds.as_slice(), &[[0x22u8; DK_SEED_BYTES]]);
         // …and prune actually releases the memory, not just hides it.
-        r.prune(1_000 + OVERLAP + 1);
+        r.prune_at(elapsed(1_000 + OVERLAP + 1));
         assert_eq!(r.retired_len(), 0);
     }
 
@@ -470,7 +568,13 @@ mod tests {
         // clamped: a caller that asked for it has a wrong model.
         let r = ring(0x11);
         let err = r
-            .rotate(1_000, 1, [0x22; DK_SEED_BYTES], [0x22; EK_BYTES], 7 * 3600)
+            .rotate_at(
+                elapsed(1_000),
+                1,
+                [0x22; DK_SEED_BYTES],
+                [0x22; EK_BYTES],
+                7 * 3600,
+            )
             .expect_err("must refuse a live-path-only overlap");
         assert_eq!(
             err,
@@ -490,9 +594,15 @@ mod tests {
         // before a rotation, fetched on the last day the relay still holds it,
         // must still open.
         let r = ring(0x11);
-        r.rotate(1_000, 1, [0x22; DK_SEED_BYTES], [0x22; EK_BYTES], OVERLAP)
-            .unwrap();
-        let seeds = r.decrypt_seeds(1_000 + MAILBOX_RETENTION_SECS);
+        r.rotate_at(
+            elapsed(1_000),
+            1,
+            [0x22; DK_SEED_BYTES],
+            [0x22; EK_BYTES],
+            OVERLAP,
+        )
+        .unwrap();
+        let seeds = r.decrypt_seeds_at(Some(elapsed(1_000 + MAILBOX_RETENTION_SECS)));
         assert!(
             seeds.contains(&[0x11u8; DK_SEED_BYTES]),
             "a week-old blob must still find its seed"
@@ -502,12 +612,18 @@ mod tests {
     #[test]
     fn non_advancing_epoch_is_refused() {
         let r = ring(0x11);
-        r.rotate(1_000, 1, [0x22; DK_SEED_BYTES], [0x22; EK_BYTES], OVERLAP)
-            .unwrap();
+        r.rotate_at(
+            elapsed(1_000),
+            1,
+            [0x22; DK_SEED_BYTES],
+            [0x22; EK_BYTES],
+            OVERLAP,
+        )
+        .unwrap();
         for epoch in [0u64, 1] {
             let err = r
-                .rotate(
-                    2_000,
+                .rotate_at(
+                    elapsed(2_000),
                     epoch,
                     [0x33; DK_SEED_BYTES],
                     [0x33; EK_BYTES],
@@ -537,8 +653,8 @@ mod tests {
         // most recently published keys.
         let r = ring(0x00);
         for e in 1..=(MAX_RETIRED_SEEDS as u64 + 2) {
-            r.rotate(
-                1_000,
+            r.rotate_at(
+                elapsed(1_000),
                 e,
                 [e as u8; DK_SEED_BYTES],
                 [e as u8; EK_BYTES],
@@ -547,7 +663,7 @@ mod tests {
             .unwrap();
         }
         assert_eq!(r.retired_len(), MAX_RETIRED_SEEDS);
-        let seeds = r.decrypt_seeds(1_000);
+        let seeds = r.decrypt_seeds_at(Some(elapsed(1_000)));
         assert_eq!(seeds.len(), MAX_RETIRED_SEEDS + 1);
         assert!(
             !seeds.contains(&[0x00u8; DK_SEED_BYTES]),

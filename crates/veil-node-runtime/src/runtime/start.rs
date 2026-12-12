@@ -291,18 +291,20 @@ impl NodeRuntime {
         // Passphrase cascade: prompt > env > file > inline. Zeroizing<String>
         // wipes the heap contents when it drops just below.
         let key_passphrase = crate::key_passphrase::resolve_key_passphrase(&config, &logger)?;
-        let mlkem_epoch = crate::identity_local::mlkem_dk::rotation_epoch(
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .map(|d| d.as_secs())
-                .unwrap_or(0),
+        let mlkem_epoch = crate::identity_local::mlkem_dk::select_start_epoch(
+            &mlkem_key_path,
+            &veil_dir_path,
             config.global.mlkem_rotation_secs,
-        );
+            config.ephemeral_identity,
+            publication_time.as_deref(),
+            &logger,
+        )
+        .await;
         let mlkem_key = crate::identity_local::mlkem_dk::load_or_derive(
             &mlkem_key_path,
             &veil_dir_path,
             key_passphrase.as_deref().map(|p| p.as_str()),
-            mlkem_epoch,
+            mlkem_epoch.map_or(0, |selected| selected.epoch),
             config.ephemeral_identity,
         )?;
         let (mlkem_ek_arr, mlkem_dk_arr) = (mlkem_key.ek, mlkem_key.dk_seed);
@@ -333,10 +335,12 @@ impl NodeRuntime {
         drop(key_passphrase);
         // One holder for the keypair, from here down. The seed inside is
         // mlock-pinned (or zeroize-on-drop); the source arrays drop at the end
-        // of this statement. The ring starts at the epoch currently in force,
-        // not at 0, so a restart resumes the key this node was already
-        // publishing; `spawn_mlkem_rotation_task` moves it on from there.
-        let mlkem_keys = Arc::new(veil_e2e::MlKemSeedRing::new(
+        // of this statement. A verified start derives the selected epoch and
+        // restores its predecessor for the remaining overlap. The rotation
+        // task can also finish selecting an epoch after a witness outage.
+        let mlkem_keys = Arc::new(crate::identity_local::mlkem_dk::build_derived_ring(
+            &mlkem_key_path,
+            &veil_dir_path,
             mlkem_epoch,
             mlkem_dk_arr,
             mlkem_ek_arr,

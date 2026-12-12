@@ -24,6 +24,7 @@
 use std::sync::Arc;
 
 use super::{NodeRuntime, lock_tasks, supervised_spawn};
+use crate::identity_local::mlkem_dk::SelectedEpoch;
 
 impl NodeRuntime {
     /// Replace the node's long-term ML-KEM mailbox key once per configured
@@ -46,6 +47,9 @@ impl NodeRuntime {
         let Some(shutdown_tx) = &self.shutdown_tx else {
             return;
         };
+        if config.ephemeral_identity {
+            return;
+        }
         let rotation_secs = config.global.mlkem_rotation_secs;
         let logger = Arc::clone(&self.logger);
         if rotation_secs == 0 {
@@ -82,6 +86,10 @@ impl NodeRuntime {
 
         let mut shutdown_rx = shutdown_tx.subscribe();
         let mlkem_keys = Arc::clone(&self.identity.mlkem_keys);
+        let publication_time = self.identity.publication_time.clone();
+        let local_unix_start = veil_util::unix_secs_now_u64();
+        let local_elapsed_start = std::time::Instant::now();
+        let local_suspend_start = veil_util::suspend_clock::sample();
         let republish_now = Arc::clone(&self.mlkem_republish_now);
         let handle = supervised_spawn(Arc::clone(&self.logger), "mlkem_key_rotation", async move {
             // Poll far more often than the interval: the cost is an integer
@@ -92,18 +100,35 @@ impl NodeRuntime {
             loop {
                 tokio::select! {
                     _ = interval.tick() => {
-                        let now = std::time::SystemTime::now()
-                            .duration_since(std::time::UNIX_EPOCH)
-                            .map(|d| d.as_secs())
-                            .unwrap_or(0);
-                        let want = crate::identity_local::mlkem_dk::rotation_epoch(
-                            now,
-                            rotation_secs,
-                        );
-                        if want <= mlkem_keys.epoch() {
+                        mlkem_keys.prune();
+                        let now = if let Some(source) = publication_time.as_deref() {
+                            let Some(time) = crate::mlkem_resolver::current_certificate_time(
+                                Some(source), &logger,
+                            ).await else {
+                                continue;
+                            };
+                            time.earliest_unix
+                        } else {
+                            // Legacy calendar selection at startup, then only
+                            // elapsed time. An OS clock edit cannot jump epochs.
+                            let age = match local_suspend_start {
+                                Some(start) => {
+                                    let Some(now) = veil_util::suspend_clock::sample() else {
+                                        continue;
+                                    };
+                                    now.including_suspend.saturating_sub(start.including_suspend)
+                                }
+                                None => local_elapsed_start.elapsed(),
+                            };
+                            local_unix_start.saturating_add(age.as_secs())
+                        };
+                        let selected = SelectedEpoch::from_unix(now, rotation_secs);
+                        let want = selected.epoch;
+                        let previous = mlkem_keys.epoch();
+                        let ready = mlkem_keys.has_current_epoch();
+                        if ready && want <= previous {
                             // Also the first tick, which fires immediately:
                             // startup already derived this epoch's key.
-                            mlkem_keys.prune(now);
                             continue;
                         }
                         let Some((ek, dk)) = crate::identity_local::mlkem_dk::derive_for_epoch(
@@ -124,19 +149,19 @@ impl NodeRuntime {
                         match Self::rotate_and_announce(
                             &mlkem_keys,
                             &republish_now,
-                            now,
                             want,
                             dk,
                             ek,
                             rotation_secs,
+                            || {
+                                if !ready || want > previous.saturating_add(1) {
+                                    selected.restore_predecessor(&mlkem_keys, &mlkem_key_path, &veil_dir);
+                                }
+                            },
                         ) {
                             Ok(()) => logger.info(
                                 "node.mlkem_dk.rotated",
-                                format!(
-                                    "mailbox key now at epoch {want}; the previous one \
-                                     stays decrypt-capable for {rotation_secs}s so mail \
-                                     already sealed to it still opens",
-                                ),
+                                format!("mailbox key now at epoch {want}"),
                             ),
                             Err(e) => logger.warn(
                                 "node.mlkem_dk.rotation_refused",

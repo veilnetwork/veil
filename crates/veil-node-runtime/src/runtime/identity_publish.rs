@@ -192,14 +192,14 @@ pub(super) async fn publish_delegated_keys(
         None => veil_util::unix_secs_now_u64(),
     };
     let until = from.saturating_add(30 * 86_400);
-    let (kem, ratchet) = keys.mlkem_keys.current_public_keys();
     let relay_record = keys
         .relay_x25519_pk
         .map(|relay| sov.sign_relay_key(relay.to_vec(), from, until, 1));
-    let kem_published = match sov.sign_mlkem_cert(kem.to_vec(), ratchet, from, until, 1) {
-        Ok(cert) => match veil_identity::publish::publish_mlkem_cert(&cert, publisher).await {
-            Ok(()) => {
-                logger.info(
+    let kem_published = if let Some((kem, ratchet)) = keys.mlkem_keys.publishable_public_keys() {
+        match sov.sign_mlkem_cert(kem.to_vec(), ratchet, from, until, 1) {
+            Ok(cert) => match veil_identity::publish::publish_mlkem_cert(&cert, publisher).await {
+                Ok(()) => {
+                    logger.info(
                     "node.sovereign_identity.mlkem_cert_published",
                     format!(
                         "node_id={} instance_id={} cert_version={} advertises ratchet_pk={} ek={}",
@@ -210,23 +210,26 @@ pub(super) async fn publish_delegated_keys(
                         veil_util::bytes_to_hex(&kem[..4]),
                     ),
                 );
-                true
-            }
+                    true
+                }
+                Err(error) => {
+                    logger.warn(
+                        "node.sovereign_identity.mlkem_cert_publish_failed",
+                        error.to_string(),
+                    );
+                    false
+                }
+            },
             Err(error) => {
                 logger.warn(
-                    "node.sovereign_identity.mlkem_cert_publish_failed",
+                    "node.sovereign_identity.mlkem_cert_sign_failed",
                     error.to_string(),
                 );
                 false
             }
-        },
-        Err(error) => {
-            logger.warn(
-                "node.sovereign_identity.mlkem_cert_sign_failed",
-                error.to_string(),
-            );
-            false
         }
+    } else {
+        false
     };
     if let Some(record) = relay_record {
         match record {

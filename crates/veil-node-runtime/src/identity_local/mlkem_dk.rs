@@ -16,12 +16,14 @@
 //! mirroring [`super::anonymity_x25519::load_or_derive`].
 
 use std::path::Path;
+use std::time::Duration;
 
 use veil_crypto::identity::derive_mlkem_dk_seed_epoch;
 use veil_e2e::{
-    DK_SEED_BYTES, EK_BYTES, MlKemKeyAtRest, keypair_from_dk_seed,
-    load_or_generate_mlkem_key_encrypted,
+    DK_SEED_BYTES, EK_BYTES, MLKEM_SEED_MIN_OVERLAP_SECS, MlKemKeyAtRest, MlKemSeedRing,
+    keypair_from_dk_seed, load_or_generate_mlkem_key_encrypted,
 };
+use veil_identity::publication_time_transport::PublicationTimeSource;
 
 use crate::error::NodeError;
 
@@ -42,6 +44,75 @@ pub fn rotation_epoch(now_unix: u64, rotation_secs: u64) -> u64 {
     now_unix / rotation_secs
 }
 
+#[derive(Clone, Copy)]
+pub(crate) struct SelectedEpoch {
+    pub epoch: u64,
+    predecessor_budget: Duration,
+}
+
+impl SelectedEpoch {
+    pub fn from_unix(now: u64, rotation_secs: u64) -> Self {
+        let epoch = rotation_epoch(now, rotation_secs);
+        Self {
+            epoch,
+            predecessor_budget: if epoch == 0 {
+                Duration::ZERO
+            } else {
+                Duration::from_secs(rotation_secs - now % rotation_secs)
+            },
+        }
+    }
+
+    pub fn restore_predecessor(self, ring: &MlKemSeedRing, key_path: &Path, veil_dir: &Path) {
+        if let Some(previous) = self.epoch.checked_sub(1)
+            && let Some(seed) = derive_seed_for_epoch(key_path, veil_dir, previous)
+        {
+            ring.restore_predecessor(self.epoch, &seed, self.predecessor_budget);
+        }
+    }
+}
+
+/// One policy for cold starts and identity reloads. A temporarily missing
+/// configured quorum must not make an arbitrary OS date a key epoch.
+pub(crate) async fn select_start_epoch(
+    key_path: &Path,
+    veil_dir: &Path,
+    rotation_secs: u64,
+    ephemeral_identity: bool,
+    source: Option<&PublicationTimeSource>,
+    logger: &veil_observability::NodeLogger,
+) -> Option<SelectedEpoch> {
+    if rotation_secs < MLKEM_SEED_MIN_OVERLAP_SECS
+        || ephemeral_identity
+        || key_path.exists()
+        || !veil_dir
+            .join(veil_identity::sovereign_flow::DEVICE_IDENTITY_SK_FILE)
+            .exists()
+    {
+        return Some(SelectedEpoch::from_unix(0, 0));
+    }
+    crate::mlkem_resolver::current_certificate_time(source, logger)
+        .await
+        .map(|time| SelectedEpoch::from_unix(time.earliest_unix, rotation_secs))
+}
+
+pub(crate) fn build_derived_ring(
+    key_path: &Path,
+    veil_dir: &Path,
+    selected: Option<SelectedEpoch>,
+    dk: [u8; DK_SEED_BYTES],
+    ek: [u8; EK_BYTES],
+) -> MlKemSeedRing {
+    match selected {
+        Some(epoch) => {
+            let ring = MlKemSeedRing::new(epoch.epoch, dk, ek);
+            epoch.restore_predecessor(&ring, key_path, veil_dir);
+            ring
+        }
+        None => MlKemSeedRing::awaiting_epoch(dk, ek),
+    }
+}
+
 /// The ML-KEM keypair for `epoch`, or `None` if this node's key is not one that
 /// can be re-derived.
 ///
@@ -58,12 +129,20 @@ pub fn derive_for_epoch(
     veil_dir: &Path,
     epoch: u64,
 ) -> Option<([u8; EK_BYTES], [u8; DK_SEED_BYTES])> {
+    let dk_seed = derive_seed_for_epoch(mlkem_key_path, veil_dir, epoch)?;
+    keypair_from_dk_seed(&dk_seed).ok()
+}
+
+fn derive_seed_for_epoch(
+    mlkem_key_path: &Path,
+    veil_dir: &Path,
+    epoch: u64,
+) -> Option<zeroize::Zeroizing<[u8; DK_SEED_BYTES]>> {
     if mlkem_key_path.exists() {
         return None;
     }
     let seed = veil_identity::sovereign_flow::load_identity_sk(veil_dir).ok()?;
-    let dk_seed = derive_mlkem_dk_seed_epoch(seed.as_array(), epoch);
-    keypair_from_dk_seed(&dk_seed).ok()
+    Some(derive_mlkem_dk_seed_epoch(seed.as_array(), epoch))
 }
 
 /// Where the node's ML-KEM mailbox seed came from — surfaced at the call site

@@ -29,6 +29,7 @@ use veil_identity::publication_time_transport::PublicationTimeSource;
 
 #[allow(unused_imports)]
 use crate::error::{NodeError, Result};
+use crate::identity_local::mlkem_dk::{self, SelectedEpoch};
 use crate::listener_supervisor::lock_waiters;
 use crate::local_identity::HandshakeIdentity;
 use crate::metrics_http::RuntimeSummary;
@@ -670,7 +671,8 @@ impl NodeRuntime {
         let published_node_id = *self.identity.local_identity.node_id.as_bytes();
         let identity_changed = new_local_identity.node_id != self.identity.local_identity.node_id;
         let (promoted_mlkem, promoted_anonymity) = if identity_changed {
-            self.rederive_identity_bound_keys(&config)
+            self.rederive_identity_bound_keys(&config, publication_time.as_deref())
+                .await
         } else {
             (None, None)
         };
@@ -1185,16 +1187,25 @@ impl NodeRuntime {
     ///    Churning a key costs reachability until the next republish; keeping
     ///    one bound to the previous identity costs confidentiality, and that is
     ///    not a trade worth making silently.
-    fn rederive_identity_bound_keys(
+    async fn rederive_identity_bound_keys(
         &self,
         config: &veil_cfg::Config,
+        source: Option<&PublicationTimeSource>,
     ) -> (
         Option<Arc<veil_e2e::MlKemSeedRing>>,
         Option<Arc<x25519_dalek::StaticSecret>>,
     ) {
         rederive_identity_bound_keys(
             &self.identity_dir,
-            config.global.mlkem_rotation_secs,
+            mlkem_dk::select_start_epoch(
+                &self.identity_dir.join("mlkem.key"),
+                &self.identity_dir,
+                config.global.mlkem_rotation_secs,
+                config.ephemeral_identity,
+                source,
+                &self.logger,
+            )
+            .await,
             self.dispatcher.anonymity_x25519_sk.is_some(),
             &self.logger,
         )
@@ -1558,7 +1569,7 @@ impl NodeRuntime {
 /// from a test without standing up a whole runtime.
 pub(crate) fn rederive_identity_bound_keys(
     veil_dir: &std::path::Path,
-    mlkem_rotation_secs: u64,
+    selected_epoch: Option<SelectedEpoch>,
     wants_anonymity_key: bool,
     logger: &Arc<veil_observability::NodeLogger>,
 ) -> (
@@ -1566,11 +1577,7 @@ pub(crate) fn rederive_identity_bound_keys(
     Option<Arc<x25519_dalek::StaticSecret>>,
 ) {
     let mlkem_key_path = veil_dir.join("mlkem.key");
-    let now = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|d| d.as_secs())
-        .unwrap_or(0);
-    let epoch = crate::identity_local::mlkem_dk::rotation_epoch(now, mlkem_rotation_secs);
+    let epoch = selected_epoch.map_or(0, |selected| selected.epoch);
 
     // ── ML-KEM ─────────────────────────────────────────────────────────
     let mlkem = if mlkem_key_path.exists() {
@@ -1588,7 +1595,13 @@ pub(crate) fn rederive_identity_bound_keys(
                     "node.mlkem_dk.promotion_rederived",
                     format!("mailbox keypair re-derived for the applied identity at epoch {epoch}"),
                 );
-                Some(Arc::new(veil_e2e::MlKemSeedRing::new(epoch, dk, ek)))
+                Some(Arc::new(mlkem_dk::build_derived_ring(
+                    &mlkem_key_path,
+                    veil_dir,
+                    selected_epoch,
+                    dk,
+                    ek,
+                )))
             }
             None => {
                 // No Ed25519 seed for the new identity. A random key at
@@ -1656,7 +1669,12 @@ mod promotion_tests {
         let tmp = tempfile::tempdir().unwrap();
         save_identity(tmp.path(), 0x51);
 
-        let (ring, anon) = rederive_identity_bound_keys(tmp.path(), 0, true, &logger());
+        let (ring, anon) = rederive_identity_bound_keys(
+            tmp.path(),
+            Some(SelectedEpoch::from_unix(0, 0)),
+            true,
+            &logger(),
+        );
         let ring = ring.expect("a derivable identity must yield a mailbox keypair");
         let anon = anon.expect("a relay-capable node must yield an anonymity key");
 
@@ -1686,14 +1704,15 @@ mod promotion_tests {
         let tmp = tempfile::tempdir().unwrap();
         save_identity(tmp.path(), 0x52);
 
-        let (ring, _) = rederive_identity_bound_keys(tmp.path(), 0, false, &logger());
+        let (ring, _) = rederive_identity_bound_keys(
+            tmp.path(),
+            Some(SelectedEpoch::from_unix(0, 0)),
+            false,
+            &logger(),
+        );
         let ring = ring.unwrap();
-        let now = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map(|d| d.as_secs())
-            .unwrap_or(0);
         assert_eq!(
-            ring.decrypt_seeds(now).len(),
+            ring.decrypt_seeds().len(),
             1,
             "only the applied identity's own seed may open anything"
         );
@@ -1706,14 +1725,24 @@ mod promotion_tests {
     fn an_underivable_identity_still_replaces_the_old_keys() {
         let tmp = tempfile::tempdir().unwrap();
         // No identity seed on disk at all.
-        let (ring, anon) = rederive_identity_bound_keys(tmp.path(), 0, true, &logger());
+        let (ring, anon) = rederive_identity_bound_keys(
+            tmp.path(),
+            Some(SelectedEpoch::from_unix(0, 0)),
+            true,
+            &logger(),
+        );
         assert!(
             ring.is_some(),
             "must mint a fresh key rather than keep the previous identity's"
         );
         assert!(anon.is_some());
         // Two calls must differ — proving it is random, not some fixed fallback.
-        let (ring2, _) = rederive_identity_bound_keys(tmp.path(), 0, true, &logger());
+        let (ring2, _) = rederive_identity_bound_keys(
+            tmp.path(),
+            Some(SelectedEpoch::from_unix(0, 0)),
+            true,
+            &logger(),
+        );
         assert_ne!(ring.unwrap().current_ek(), ring2.unwrap().current_ek());
     }
 
@@ -1726,7 +1755,12 @@ mod promotion_tests {
         veil_e2e::load_or_generate_mlkem_key_encrypted(&tmp.path().join("mlkem.key"), None)
             .unwrap();
 
-        let (ring, _) = rederive_identity_bound_keys(tmp.path(), 0, false, &logger());
+        let (ring, _) = rederive_identity_bound_keys(
+            tmp.path(),
+            Some(SelectedEpoch::from_unix(0, 0)),
+            false,
+            &logger(),
+        );
         assert!(ring.is_none(), "a persisted key must not be replaced");
     }
 }
