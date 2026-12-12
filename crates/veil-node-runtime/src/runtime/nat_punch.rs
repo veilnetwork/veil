@@ -1128,6 +1128,7 @@ mod certified_target_tests {
                 mlkem_pubkey: vec![],
                 ratchet_x25519_pubkey: [0x44; 32],
                 cert_version: 1,
+                valid_from_unix: 0,
                 valid_until_unix: now + 60,
             },
             std::time::Instant::now(),

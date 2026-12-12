@@ -120,6 +120,7 @@ pub struct VerifiedMlkemCert {
     /// *verified* structure rather than re-parsing unverified wire bytes.
     pub ratchet_x25519_pubkey: [u8; 32],
     pub cert_version: u64,
+    pub valid_from_unix: u64,
     /// When this certificate stops being valid.
     ///
     /// Carried THROUGH, because verification checks it once and the receive
@@ -158,6 +159,14 @@ pub fn verify_mlkem_cert(
     cert: &MlKemKeyCert,
     doc: &IdentityDocument,
     now_unix_secs: u64,
+) -> Result<VerifiedMlkemCert, MlkemFanoutError> {
+    verify_mlkem_cert_in_interval(cert, doc, now_unix_secs.into())
+}
+
+pub fn verify_mlkem_cert_in_interval(
+    cert: &MlKemKeyCert,
+    doc: &IdentityDocument,
+    now: crate::publication_time::PublicationTimeInterval,
 ) -> Result<VerifiedMlkemCert, MlkemFanoutError> {
     if cert.node_id != doc.node_id {
         return Err(MlkemFanoutError::NodeIdMismatch {
@@ -201,11 +210,15 @@ pub fn verify_mlkem_cert(
         .valid_until_unix
         .min(subkey.valid_until_unix)
         .min(doc.valid_until_unix);
-    if now_unix_secs < effective_from || now_unix_secs > effective_until {
+    if !now.is_covered_by(effective_from, effective_until) {
         return Err(MlkemFanoutError::CertNotValidNow {
             from: effective_from,
             until: effective_until,
-            now: now_unix_secs,
+            now: if now.earliest_unix < effective_from {
+                now.earliest_unix
+            } else {
+                now.latest_unix
+            },
         });
     }
 
@@ -224,6 +237,7 @@ pub fn verify_mlkem_cert(
         mlkem_pubkey: cert.mlkem_pubkey.clone(),
         ratchet_x25519_pubkey: cert.ratchet_x25519_pubkey,
         cert_version: cert.cert_version,
+        valid_from_unix: effective_from,
         // The intersection, not the certificate's own claim: what the caller
         // caches is how long this key may be TRUSTED, and that ends when the
         // subkey or the document that vouches for it does.
@@ -281,6 +295,14 @@ pub fn verify_relay_key(
     doc: &IdentityDocument,
     now_unix_secs: u64,
 ) -> Result<VerifiedRelayKey, RelayKeyError> {
+    verify_relay_key_in_interval(record, doc, now_unix_secs.into())
+}
+
+pub fn verify_relay_key_in_interval(
+    record: &RelayKeyRecord,
+    doc: &IdentityDocument,
+    now: crate::publication_time::PublicationTimeInterval,
+) -> Result<VerifiedRelayKey, RelayKeyError> {
     if record.node_id != doc.node_id {
         return Err(RelayKeyError::NodeIdMismatch {
             record: record.node_id,
@@ -309,11 +331,15 @@ pub fn verify_relay_key(
         .valid_until_unix
         .min(subkey.valid_until_unix)
         .min(doc.valid_until_unix);
-    if now_unix_secs < effective_from || now_unix_secs > effective_until {
+    if !now.is_covered_by(effective_from, effective_until) {
         return Err(RelayKeyError::NotValidNow {
             from: effective_from,
             until: effective_until,
-            now: now_unix_secs,
+            now: if now.earliest_unix < effective_from {
+                now.earliest_unix
+            } else {
+                now.latest_unix
+            },
         });
     }
     let msg = record.signing_message();

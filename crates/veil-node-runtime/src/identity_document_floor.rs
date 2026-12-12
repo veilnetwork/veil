@@ -11,7 +11,11 @@ use std::{
 };
 
 use base64::{Engine as _, engine::general_purpose::STANDARD};
-use veil_identity::verify::{verify_identity_document, verify_identity_document_bindings};
+use veil_identity::publication_time::PublicationTimeInterval;
+use veil_identity::verify::{
+    TIME_VALIDITY_SKEW_SECS, verify_identity_document_bindings,
+    verify_identity_document_in_interval,
+};
 use veil_proto::{
     budget::MAX_PEER_MLKEM_CACHE,
     identity_document::{IdentityDocument, MAX_IDENTITY_DOCUMENT_BYTES},
@@ -201,7 +205,7 @@ impl IdentityDocumentFloor {
         restored.revision = state.revision.saturating_add(1);
         restored.host_restored = true;
         for doc in &transient {
-            self.observe_locked(&mut restored, doc, now);
+            self.observe_locked(&mut restored, doc, now.into());
         }
         // Both sources carry independently verified negative evidence. Neither
         // a newer timestamp nor a full cache permits restore to forget a
@@ -236,11 +240,17 @@ impl IdentityDocumentFloor {
     /// Touch an already applied document by digest while checking the shared
     /// floor under its lock. Like an ordinary repeat observation, this can
     /// retry a pending on-disk write. It does not settle host durability.
-    pub(crate) fn touch_if_current(&self, peer: &[u8; 32], digest: &[u8; 32], now: u64) -> bool {
+    pub(crate) fn touch_if_current(
+        &self,
+        peer: &[u8; 32],
+        digest: &[u8; 32],
+        time: impl Into<PublicationTimeInterval>,
+    ) -> bool {
+        let time = time.into();
         let mut state = lock!(self.state);
         if state.unreadable
             || !state.rows.get(peer).is_some_and(|floor| {
-                &floor.digest == digest && now <= floor.document.valid_until_unix
+                &floor.digest == digest && document_window_covers(&floor.document, time)
             })
         {
             return false;
@@ -253,7 +263,12 @@ impl IdentityDocumentFloor {
     /// been rebuilt. This is only a lookup hint: the resolver must revalidate
     /// the current document, registry and exact device certificate afterwards.
     /// The physical key's self document is not a second delegated identity.
-    pub(crate) fn identity_hint_for_device(&self, device: &[u8; 32], now: u64) -> Option<[u8; 32]> {
+    pub(crate) fn identity_hint_for_device(
+        &self,
+        device: &[u8; 32],
+        time: impl Into<PublicationTimeInterval>,
+    ) -> Option<[u8; 32]> {
+        let time = time.into();
         let state = lock!(self.state);
         if state.unreadable {
             return None;
@@ -265,15 +280,14 @@ impl IdentityDocumentFloor {
                 let doc = &floor.document;
                 *identity != device
                     && (!state.host_restored || floor.changed_revision <= state.durable_revision)
-                    && doc.valid_until_unix >= now
+                    && document_window_covers(doc, time)
                     && !doc
                         .revoked_devices
                         .iter()
                         .any(|revoked| &revoked.device_id == device)
                     && doc.identity_keys.iter().any(|key| {
                         &key.device_id == device
-                            && key.valid_from_unix <= now
-                            && now <= key.valid_until_unix
+                            && time.is_covered_by(key.valid_from_unix, key.valid_until_unix)
                     })
             })
             .map(|(identity, _)| *identity);
@@ -285,8 +299,12 @@ impl IdentityDocumentFloor {
         &self,
         peer: &[u8; 32],
         cert: &veil_identity::mlkem_fanout::VerifiedMlkemCert,
-        now: u64,
+        time: impl Into<PublicationTimeInterval>,
     ) -> bool {
+        let time = time.into();
+        if !time.is_covered_by(cert.valid_from_unix, cert.valid_until_unix) {
+            return false;
+        }
         let state = lock!(self.state);
         if state.unreadable || (self.path.is_some() && state.dirty) {
             return false;
@@ -298,13 +316,12 @@ impl IdentityDocumentFloor {
         };
         let doc = &floor.document;
         (!state.host_restored || floor.changed_revision <= state.durable_revision)
-            && doc.valid_until_unix >= now
+            && document_window_covers(doc, time)
             && cert.device_id.is_some_and(|device| {
                 !doc.revoked_devices.iter().any(|r| r.device_id == device)
                     && doc.identity_keys.iter().any(|key| {
                         key.device_id == device
-                            && key.valid_from_unix <= now
-                            && now <= key.valid_until_unix
+                            && time.is_covered_by(key.valid_from_unix, key.valid_until_unix)
                     })
             })
     }
@@ -425,10 +442,14 @@ impl IdentityDocumentFloor {
         }
     }
 
-    pub(crate) fn observe(&self, doc: &IdentityDocument, now: u64) -> bool {
+    pub(crate) fn observe(
+        &self,
+        doc: &IdentityDocument,
+        now: impl Into<PublicationTimeInterval>,
+    ) -> bool {
         let mut state = lock!(self.state);
         let before = state.revision;
-        let accepted = self.observe_locked(&mut state, doc, now);
+        let accepted = self.observe_locked(&mut state, doc, now.into());
         let changed = state.host_restored && state.revision != before;
         drop(state);
         // A local wake hint, never an authorization. Emit outside the floor
@@ -439,8 +460,13 @@ impl IdentityDocumentFloor {
         accepted
     }
 
-    fn observe_locked(&self, state: &mut State, doc: &IdentityDocument, now: u64) -> bool {
-        if state.unreadable || doc.valid_until_unix < now {
+    fn observe_locked(
+        &self,
+        state: &mut State,
+        doc: &IdentityDocument,
+        time: PublicationTimeInterval,
+    ) -> bool {
+        if state.unreadable || !document_window_covers(doc, time) {
             return false;
         }
         let bytes = doc.encode();
@@ -460,7 +486,7 @@ impl IdentityDocumentFloor {
                 return true;
             }
         }
-        if verify_identity_document(doc, now).is_err() {
+        if verify_identity_document_in_interval(doc, time).is_err() {
             return false;
         }
         if !state.rows.contains_key(&doc.node_id) && state.rows.len() >= MAX_PEER_MLKEM_CACHE {
@@ -530,6 +556,15 @@ impl IdentityDocumentFloor {
             self.checkpointed.notify_waiters();
         }
     }
+}
+
+fn document_window_covers(doc: &IdentityDocument, time: PublicationTimeInterval) -> bool {
+    let Some(signer) = doc.identity_keys.get(doc.sig_key_idx as usize) else {
+        return false;
+    };
+    doc.issued_at_unix.max(signer.valid_from_unix)
+        <= time.earliest_unix.saturating_add(TIME_VALIDITY_SKEW_SECS)
+        && time.latest_unix <= doc.valid_until_unix.min(signer.valid_until_unix)
 }
 
 #[cfg(test)]
@@ -936,6 +971,7 @@ mod tests {
             mlkem_pubkey: vec![1; 32],
             ratchet_x25519_pubkey: [2; 32],
             cert_version: 1,
+            valid_from_unix: 0,
             valid_until_unix: doc.valid_until_unix,
         };
         assert!(!store.allows_cert(&doc.node_id, &cert, 1000));
@@ -1042,6 +1078,7 @@ mod tests {
             mlkem_pubkey: vec![1; 32],
             ratchet_x25519_pubkey: [2; 32],
             cert_version: 1,
+            valid_from_unix: 0,
             valid_until_unix: current.valid_until_unix,
         };
         assert!(store.observe(&current, 1000));

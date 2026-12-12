@@ -32,13 +32,15 @@ use veil_dispatcher::PendingRecursive;
 use veil_e2e::PeerMlKemCache;
 use veil_identity::mailbox_seal::{self, MailboxSealError};
 use veil_identity::mlkem_fanout::VerifiedMlkemCert;
-use veil_identity::verify::verify_identity_document;
+use veil_identity::verify::verify_identity_document_in_interval;
 use veil_observability::NodeLogger;
 use veil_proto::ipc::AuthAppDeliver;
 use veil_session::SessionTxRegistry;
 
 use crate::mlkem_cert_store::MlKemCertStore;
-use crate::mlkem_resolver::{DhtMlKemEkResolver, PeerMlKemCertCache, ResolveStage, ResolvedCerts};
+use crate::mlkem_resolver::{
+    DhtMlKemEkResolver, PeerMlKemCertCache, ResolveStage, ResolvedCerts, current_certificate_time,
+};
 
 /// Auth-deliver freshness window for the OFFLINE (mailbox) open path. Unlike the
 /// 300s live-onion window, a stored-and-forwarded message is delivered whenever
@@ -70,6 +72,7 @@ fn local_verified_cert(
         mlkem_pubkey: ek.to_vec(),
         ratchet_x25519_pubkey,
         cert_version: LOCAL_MLKEM_CERT_VERSION,
+        valid_from_unix: 0,
         valid_until_unix: u64::MAX,
     })
 }
@@ -390,6 +393,8 @@ impl ResolvedCerts {
 pub enum OfflineSealError {
     #[error("no sovereign identity loaded")]
     NoIdentity,
+    #[error("no fresh publication time quorum for mailbox authentication")]
+    PublicationTimeUnavailable,
     #[error("no usable ML-KEM certificate for the recipient: {0}")]
     RecipientCertUnresolved(CertUnresolved),
     #[error("could not resolve + verify the sender's identity document from the DHT")]
@@ -432,6 +437,7 @@ pub struct RuntimeMailboxCrypto {
     mlkem_keys: Arc<veil_e2e::MlKemSeedRing>,
     logger: Arc<NodeLogger>,
     diagnostic_events: Option<Arc<veil_ipc::EventBus>>,
+    publication_time: Option<Arc<veil_identity::publication_time_transport::PublicationTimeSource>>,
 }
 
 impl RuntimeMailboxCrypto {
@@ -448,7 +454,8 @@ impl RuntimeMailboxCrypto {
             Arc::clone(&self.peer_mlkem_certs),
             Arc::clone(&self.peer_mlkem_cert_store),
             Arc::clone(&self.logger),
-        );
+        )
+        .with_publication_time(self.publication_time.clone());
         match &self.diagnostic_events {
             Some(bus) => resolver.with_diagnostic_events(Arc::clone(bus)),
             None => resolver,
@@ -525,7 +532,11 @@ impl RuntimeMailboxCrypto {
         // Read per call: a document merged since this handle was built is what
         // decides who "my other devices" are.
         let sovereign = self.sovereign.get().ok_or(OfflineSealError::NoIdentity)?;
-        let now = now_unix();
+        let time = current_certificate_time(self.publication_time.as_deref(), &self.logger)
+            .await
+            .ok_or(OfflineSealError::PublicationTimeUnavailable)?;
+        let resolver = self.mlkem_resolver();
+        let now = time.earliest_unix;
         let nonce = rand_core::OsRng.next_u64();
         // THE CRYPTOGRAPHIC RECIPIENT IS THE IDENTITY whenever the addressee is
         // any device of ours. Everything a recipient's crypto lives under — the
@@ -580,8 +591,8 @@ impl RuntimeMailboxCrypto {
                 // multi-device case the branch exists to serve. Every other
                 // caller, this resolver's own tests included, passes the
                 // document's node id; this one did not.
-                self.mlkem_resolver()
-                    .certs_for_instances(identity, &sovereign.document, &others, now)
+                resolver
+                    .certs_for_instances(identity, &sovereign.document, &others, time)
                     .await
             }
         } else if recipient_node_id == self.local_node_id || recipient_node_id == identity {
@@ -589,9 +600,8 @@ impl RuntimeMailboxCrypto {
                 sovereign.all_instance_entries(),
                 sovereign.active_instance_id(),
             );
-            let mut family = self
-                .mlkem_resolver()
-                .certs_for_instances(identity, &sovereign.document, &others, now)
+            let mut family = resolver
+                .certs_for_instances(identity, &sovereign.document, &others, time)
                 .await;
             family.certs.push(local_verified_cert(
                 // Under the identity, like the published copy: the fan-out
@@ -637,12 +647,12 @@ impl RuntimeMailboxCrypto {
                         veil_util::hex_short(&recipient_node_id),
                         veil_util::bytes_to_hex(&instance.instance_id[..4]),
                     );
-                    self.mlkem_resolver()
+                    resolver
                         .certs_for_instances(
                             identity,
                             &sovereign.document,
                             std::slice::from_ref(&instance),
-                            now,
+                            time,
                         )
                         .await
                 }
@@ -651,7 +661,7 @@ impl RuntimeMailboxCrypto {
                         "mailbox_seal: full identity fan for own device {} (no unique registry row maps to it)",
                         veil_util::hex_short(&recipient_node_id),
                     );
-                    self.mlkem_resolver().fetch_verified_certs(identity).await
+                    resolver.fetch_verified_certs(identity).await
                 }
             }
         } else {
@@ -659,9 +669,7 @@ impl RuntimeMailboxCrypto {
             // whichever instance the registry listed first and silently not to
             // the rest — they stayed online, correctly published, and simply
             // never saw the mail.
-            self.mlkem_resolver()
-                .fetch_verified_certs(recipient_node_id)
-                .await
+            resolver.fetch_verified_certs(recipient_node_id).await
         };
         // A DEVICE OUR DOCUMENT NAMES BUT THE NETWORK HAS NO KEY FOR UNDER OUR
         // IDENTITY IS, FOR NOW, REACHABLE ONLY AS ITSELF.
@@ -692,10 +700,7 @@ impl RuntimeMailboxCrypto {
             && recipient_node_id != identity
             && recipient_node_id != self.local_node_id
         {
-            let as_itself = self
-                .mlkem_resolver()
-                .fetch_verified_certs(recipient_node_id)
-                .await;
+            let as_itself = resolver.fetch_verified_certs(recipient_node_id).await;
             if !as_itself.is_empty() {
                 log::info!(
                     "mailbox_seal: {} has no certificate under our identity yet \
@@ -821,6 +826,9 @@ impl RuntimeMailboxCrypto {
         // open the message that previously failed `SenderDocUnresolved`. Fall back
         // to a DHT resolve only for a legacy v2 blob, or if the embed is
         // absent/forged (then it fails closed exactly like an unresolved lookup).
+        let time = current_certificate_time(self.publication_time.as_deref(), &self.logger)
+            .await
+            .ok_or(OfflineSealError::PublicationTimeUnavailable)?;
         let embedded = mailbox_seal::recover_embedded_sender_doc(
             blob,
             &our_instance,
@@ -829,16 +837,23 @@ impl RuntimeMailboxCrypto {
             &dk_seed,
             our_cert_version,
         )
-        .filter(|doc| doc.node_id == sender_node_id && verify_identity_document(doc, now).is_ok());
-        let sender_doc = match embedded {
-            Some(doc) => doc,
-            None => self
-                .mlkem_resolver()
-                // The blob's sender is an arbitrary third party, not necessarily a
-                // connected peer — keep the XOR-closest recursive walk.
-                .fetch_verified_document(sender_node_id, None)
-                .await
-                .ok_or(OfflineSealError::SenderDocUnresolved)?,
+        .filter(|doc| {
+            doc.node_id == sender_node_id && verify_identity_document_in_interval(doc, time).is_ok()
+        });
+        let (sender_doc, time) = match embedded {
+            Some(doc) => (doc, time),
+            None => {
+                let doc = self.mlkem_resolver()
+                    .fetch_verified_document(sender_node_id, None)
+                    .await
+                    .ok_or(OfflineSealError::SenderDocUnresolved)?;
+                let time = current_certificate_time(self.publication_time.as_deref(), &self.logger)
+                    .await
+                    .ok_or(OfflineSealError::PublicationTimeUnavailable)?;
+                verify_identity_document_in_interval(&doc, time)
+                    .map_err(|_| OfflineSealError::SenderDocUnresolved)?;
+                (doc, time)
+            }
         };
         mailbox_seal::open_mailbox_blob(
             blob,
@@ -848,7 +863,7 @@ impl RuntimeMailboxCrypto {
             &dk_seed,
             our_cert_version,
             &sender_doc,
-            now,
+            time,
             // OFFLINE freshness: a mailbox message is delivered when the recipient
             // next comes online — possibly days later — so the 300s LIVE-delivery
             // window would reject every legitimate offline message as "stale".
@@ -882,6 +897,7 @@ impl veil_ipc::MailboxCryptoSink for RuntimeMailboxCrypto {
             {
                 Ok(blob) => O::Ok(blob),
                 Err(OfflineSealError::NoIdentity) => O::NoIdentity,
+                Err(OfflineSealError::PublicationTimeUnavailable) => O::PeerUnresolved,
                 // The wire status stays `PeerUnresolved` — it is a numbered
                 // `MailboxCryptoStatus` the app decodes — but the class goes to
                 // the log, because "no certificate at all" and "the stored
@@ -929,7 +945,10 @@ impl veil_ipc::MailboxCryptoSink for RuntimeMailboxCrypto {
                     data: auth.data,
                 },
                 Err(OfflineSealError::NoIdentity) => O::NoIdentity,
-                Err(OfflineSealError::SenderDocUnresolved) => O::PeerUnresolved,
+                Err(
+                    OfflineSealError::SenderDocUnresolved
+                    | OfflineSealError::PublicationTimeUnavailable,
+                ) => O::PeerUnresolved,
                 Err(e) => {
                     // The IPC surface collapses every open failure into a
                     // generic `Failed`, which made the production loss class
@@ -965,6 +984,7 @@ impl super::NodeRuntime {
             mlkem_keys: Arc::clone(&self.identity.mlkem_keys),
             logger: Arc::clone(&self.logger),
             diagnostic_events: Some(Arc::clone(&self.event_bus)),
+            publication_time: self.identity.publication_time.clone(),
         }
     }
 }
@@ -1206,6 +1226,7 @@ mod tests {
             mlkem_keys: ring,
             logger: Arc::new(NodeLogger::new_noop()),
             diagnostic_events: None,
+            publication_time: None,
         }
     }
 
@@ -1255,6 +1276,7 @@ mod tests {
             mlkem_keys: ring,
             logger: Arc::new(NodeLogger::new_noop()),
             diagnostic_events: None,
+            publication_time: None,
         };
 
         assert!(

@@ -25,7 +25,7 @@
 //!    → decode + verify Ed25519 sig against one of the document's subkeys.
 //! 3. Pick the most-recent-active instance by `last_seen_unix_ms`.
 //! 4. Recursive-walk `MlKemKeyCert::dht_key(target_node_id, instance_id)`
-//!    → decode + verify via `mlkem_fanout::verify_mlkem_cert(cert, doc, now)`.
+//!    → decode + verify via `mlkem_fanout::verify_mlkem_cert_in_interval(cert, doc, now)`.
 //! 5. Insert `(node_id, (ek, Instant::now()))` into `peer_mlkem_keys`.
 //! 6. Return the EK bytes so that the IPC handler can retry encryption.
 //!
@@ -45,8 +45,16 @@ use rand_core::RngCore;
 use veil_dht::KademliaService;
 use veil_dispatcher::PendingRecursive;
 use veil_e2e::PeerMlKemCache;
-use veil_identity::mlkem_fanout::{VerifiedMlkemCert, verify_mlkem_cert, verify_relay_key};
+#[cfg(test)]
+use veil_identity::mlkem_fanout::verify_mlkem_cert;
+use veil_identity::mlkem_fanout::{
+    VerifiedMlkemCert, verify_mlkem_cert_in_interval, verify_relay_key_in_interval,
+};
+use veil_identity::publication_time::PublicationTimeInterval;
+use veil_identity::publication_time_transport::PublicationTimeSource;
+#[cfg(test)]
 use veil_identity::verify::verify_identity_document;
+use veil_identity::verify::verify_identity_document_in_interval;
 use veil_observability::NodeLogger;
 use veil_proto::header::FrameHeader;
 use veil_proto::identity_document::{IdentityDocument, document_cache_query};
@@ -183,13 +191,32 @@ fn unix_now() -> u64 {
         .unwrap_or(0)
 }
 
+pub(crate) async fn current_certificate_time(
+    source: Option<&PublicationTimeSource>,
+    logger: &NodeLogger,
+) -> Option<PublicationTimeInterval> {
+    let Some(source) = source else {
+        return Some(unix_now().into());
+    };
+    match source.current().await.and_then(|time| time.current_interval()) {
+        Ok(time) => Some(time),
+        Err(error) => {
+            logger.debug("mlkem_resolver.publication_time_unavailable", error.to_string());
+            None
+        }
+    }
+}
+
 fn cert_is_still_usable(
     cert: &VerifiedMlkemCert,
     cached_at: &std::time::Instant,
     ttl: std::time::Duration,
-    now_unix: u64,
+    time: impl Into<PublicationTimeInterval>,
 ) -> bool {
-    cached_at.elapsed() < ttl && cert.valid_until_unix >= now_unix
+    cached_at.elapsed() < ttl
+        && time
+            .into()
+            .is_covered_by(cert.valid_from_unix, cert.valid_until_unix)
 }
 
 impl ResolvedCerts {
@@ -285,6 +312,7 @@ pub struct DhtMlKemEkResolver {
     /// Per-resolver, fixed-size diagnostics. No destination-derived state.
     key_lookup_failures: [AtomicU32; 6],
     diagnostic_events: Option<Arc<veil_ipc::EventBus>>,
+    publication_time: Option<Arc<PublicationTimeSource>>,
     /// Added to every instance walk. Zero outside tests; a test sets it so
     /// that concurrent callers really do overlap a walk, which an empty DHT —
     /// answering at once — would otherwise never let them do.
@@ -480,6 +508,25 @@ fn miss_window(base: Duration, streak: u32) -> Duration {
 }
 
 impl DhtMlKemEkResolver {
+    pub(crate) fn with_publication_time(
+        mut self,
+        source: Option<Arc<PublicationTimeSource>>,
+    ) -> Self {
+        self.publication_time = source;
+        self
+    }
+
+    fn cached_time(&self) -> Option<PublicationTimeInterval> {
+        match &self.publication_time {
+            Some(source) => source.cached_interval(),
+            None => Some(unix_now().into()),
+        }
+    }
+
+    async fn current_time(&self) -> Option<PublicationTimeInterval> {
+        current_certificate_time(self.publication_time.as_deref(), &self.logger).await
+    }
+
     pub(crate) fn with_diagnostic_events(mut self, bus: Arc<veil_ipc::EventBus>) -> Self {
         self.diagnostic_events = Some(bus);
         self
@@ -519,7 +566,7 @@ impl DhtMlKemEkResolver {
         target: &[u8; 32],
         instance: &[u8; 16],
         doc: &IdentityDocument,
-        now: u64,
+        now: PublicationTimeInterval,
     ) -> Option<MlKemKeyCert> {
         let cert = match MlKemKeyCert::decode(bytes) {
             Ok(cert) => cert,
@@ -532,7 +579,7 @@ impl DhtMlKemEkResolver {
             self.certificate_rejection(2);
             return None;
         }
-        match verify_mlkem_cert(&cert, doc, now) {
+        match verify_mlkem_cert_in_interval(&cert, doc, now) {
             Ok(_) => Some(cert),
             Err(e) => {
                 self.certificate_verification_rejection(&e);
@@ -574,10 +621,13 @@ impl DhtMlKemEkResolver {
     /// remain usable only while the same device is endorsed by the current
     /// master-signed document. No network work is performed here.
     fn observe_document(&self, doc: &IdentityDocument) -> bool {
+        let Some(now) = self.cached_time() else {
+            return false;
+        };
         // Shared by resolver instances and persisted beside remembered certs.
         // Consult before the per-resolver digest shortcut: another resolver may
         // already have learned a newer revocation for this same identity.
-        if !self.cert_store.document_floor.observe(doc, unix_now()) {
+        if !self.cert_store.document_floor.observe(doc, now) {
             return false;
         }
         let digest = *blake3::hash(&doc.encode()).as_bytes();
@@ -590,16 +640,11 @@ impl DhtMlKemEkResolver {
         // Monotonic authorization belongs to the shared floor above. This
         // table only avoids repeated cache invalidation; a pre-restore replica
         // must not outrank the host's durable floor.
-        let now = unix_now();
-        if verify_identity_document(doc, now).is_err() {
-            return false;
-        }
         let allowed: std::collections::HashMap<_, _> = doc
             .identity_keys
             .iter()
             .filter(|key| {
-                key.valid_from_unix <= now
-                    && now <= key.valid_until_unix
+                now.is_covered_by(key.valid_from_unix, key.valid_until_unix)
                     && !doc
                         .revoked_devices
                         .iter()
@@ -621,7 +666,7 @@ impl DhtMlKemEkResolver {
                 return false;
             };
             cert.valid_until_unix = cert.valid_until_unix.min(until);
-            now <= cert.valid_until_unix
+            now.is_covered_by(cert.valid_from_unix, cert.valid_until_unix)
         };
         let mut survivors = Vec::new();
         {
@@ -659,13 +704,19 @@ impl DhtMlKemEkResolver {
     }
 
     async fn observe_document_ready(&self, doc: &IdentityDocument) -> bool {
+        if self.current_time().await.is_none() {
+            return false;
+        }
         if self.observe_document(doc) {
             return true;
         }
         // A host checkpoint is local work, not an absent DHT record. Wait
         // briefly rather than installing a 10-second negative resolve cache.
         let pending = self.cert_store.peer_authorization_is_pending(&doc.node_id);
-        let ready = if pending && self.cert_store.wait_peer_authorization(&doc.node_id).await {
+        let ready = if pending
+            && self.cert_store.wait_peer_authorization(&doc.node_id).await
+            && self.current_time().await.is_some()
+        {
             self.observe_document(doc)
         } else {
             false
@@ -679,6 +730,9 @@ impl DhtMlKemEkResolver {
     }
 
     pub(crate) fn refresh_local_document(&self, peer: NodeIdBytes) {
+        let Some(now) = self.cached_time() else {
+            return;
+        };
         let floor = &self.cert_store.document_floor;
         let key = IdentityDocument::dht_key(&peer);
         let checked = lock!(self.checked_documents)
@@ -688,7 +742,7 @@ impl DhtMlKemEkResolver {
             // Compare the actual local record, so a new local revocation
             // always reaches the full path before the caller uses a key.
             && self.dht.get_local(&key).is_none_or(|bytes| blake3::hash(&bytes).as_bytes() == &digest)
-            && floor.touch_if_current(&peer, &digest, unix_now())
+            && floor.touch_if_current(&peer, &digest, now)
         {
             return;
         }
@@ -721,9 +775,12 @@ impl DhtMlKemEkResolver {
         peer: &NodeIdBytes,
         instance: &[u8; 16],
     ) -> bool {
+        let Some(now) = self.cached_time() else {
+            return false;
+        };
         rlock!(self.peer_ratchet_keys)
             .get(peer)
-            .is_some_and(|keys| keys.names_instance(instance, unix_now()))
+            .is_some_and(|keys| keys.names_instance(instance, now.latest_unix))
     }
 
     /// New resolver bound to a node's runtime components.  `step_timeout`
@@ -766,6 +823,7 @@ impl DhtMlKemEkResolver {
             instance_walks: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
             key_lookup_failures: Default::default(),
             diagnostic_events: None,
+            publication_time: None,
             instance_walk_delay: Duration::ZERO,
         }
     }
@@ -809,10 +867,13 @@ impl DhtMlKemEkResolver {
     /// maps are bounded independently and this one can have been evicted while
     /// the certificate is still cached.
     fn publish_ratchet_key(&self, target_node_id: [u8; 32], cert: &VerifiedMlkemCert) {
+        let Some(now) = self.cached_time() else {
+            return;
+        };
         if !self
             .cert_store
             .document_floor
-            .allows_cert(&target_node_id, cert, unix_now())
+            .allows_cert(&target_node_id, cert, now)
         {
             return;
         }
@@ -852,7 +913,7 @@ impl DhtMlKemEkResolver {
         target_node_id: [u8; 32],
         instance_id: [u8; 16],
         doc: &IdentityDocument,
-        now_unix: u64,
+        now_unix: PublicationTimeInterval,
     ) -> CertRecall {
         let recall = self
             .cert_store
@@ -871,7 +932,7 @@ impl DhtMlKemEkResolver {
                 "mlkem_resolver.cert.remembered_expired",
                 &target_node_id,
                 &format!(
-                    "instance={} valid_until={valid_until_unix} now={now_unix} — \
+                    "instance={} valid_until={valid_until_unix} time={now_unix:?} — \
                      the device must republish before anything can be sealed for it",
                     veil_util::bytes_to_hex(&instance_id[..4]),
                 ),
@@ -911,10 +972,7 @@ impl DhtMlKemEkResolver {
         target_node_id: [u8; 32],
         direct_peer: Option<[u8; 32]>,
     ) -> Option<IdentityDocument> {
-        let now_unix = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .ok()?
-            .as_secs();
+        let now_unix = self.current_time().await?;
         let doc_key = IdentityDocument::dht_key(&target_node_id);
         // No authoritative holder given → compare EVERY reachable holder and
         // take the freshest issue (see [`Self::dht_get_freshest`]): a stale
@@ -944,13 +1002,15 @@ impl DhtMlKemEkResolver {
                     candidates.push(bytes);
                 }
             }
+            let now_unix = self.current_time().await?;
             let doc = self.select_freshest_candidate(
                 doc_key,
                 Some(DetailStage::Document),
                 candidates,
                 |b| {
                     IdentityDocument::decode(b).ok().filter(|d| {
-                        d.node_id == target_node_id && verify_identity_document(d, now_unix).is_ok()
+                        d.node_id == target_node_id
+                            && verify_identity_document_in_interval(d, now_unix).is_ok()
                     })
                 },
                 |d| (d.issued_at_unix, 0),
@@ -985,7 +1045,8 @@ impl DhtMlKemEkResolver {
         let doc_bytes = match self
             .dht_recursive_get(doc_key, self.step_timeout, direct_peer, |b| {
                 IdentityDocument::decode(b).ok().is_some_and(|d| {
-                    d.node_id == target_node_id && verify_identity_document(&d, now_unix).is_ok()
+                    d.node_id == target_node_id
+                        && verify_identity_document_in_interval(&d, now_unix).is_ok()
                 })
             })
             .await
@@ -1005,7 +1066,7 @@ impl DhtMlKemEkResolver {
                 )
             })
             .ok()?;
-        verify_identity_document(&doc, now_unix)
+        verify_identity_document_in_interval(&doc, self.current_time().await?)
             .map_err(|e| {
                 self.log_dbg(
                     "mlkem_resolver.doc.verify_failed",
@@ -1047,7 +1108,11 @@ impl DhtMlKemEkResolver {
         let floor = &self.cert_store.document_floor;
         let known = floor
             .current(&node_id)
-            .filter(|doc| doc.valid_until_unix >= unix_now() && floor.is_durable(&node_id))
+            .filter(|doc| {
+                self.cached_time()
+                    .is_some_and(|time| doc.valid_until_unix >= time.latest_unix)
+                    && floor.is_durable(&node_id)
+            })
             .map(|doc| doc.encode());
         let digest = known.as_deref().map(blake3::hash);
         let mut candidates = recursive_dht_get_candidates_observed(
@@ -1095,6 +1160,7 @@ impl DhtMlKemEkResolver {
     /// cert_version, which the EK-only [`resolve_ek`](MlKemEkResolver::resolve_ek)
     /// surface discards).
     pub async fn fetch_verified_cert(&self, target_node_id: [u8; 32]) -> Option<VerifiedMlkemCert> {
+        self.current_time().await?;
         self.refresh_local_document(target_node_id);
         self.log_dbg("mlkem_resolver.start", &target_node_id, "");
         // ── Step 0: verified-cert fast path ─────────────────────────
@@ -1120,10 +1186,7 @@ impl DhtMlKemEkResolver {
 
     /// The node-keyed verified-cert cache, both clocks.
     fn node_cache_hit(&self, target_node_id: [u8; 32]) -> Option<VerifiedMlkemCert> {
-        let now_for_cache = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map(|d| d.as_secs())
-            .unwrap_or(0);
+        let now_for_cache = self.cached_time()?;
         let cert = {
             let cache = rlock!(self.cert_cache);
             let (cert, ts) = cache.get(&target_node_id)?;
@@ -1150,10 +1213,7 @@ impl DhtMlKemEkResolver {
             self.count_key_lookup_failure(KeyLookupFailure::Document);
             return None;
         };
-        let now_unix = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .ok()?
-            .as_secs();
+        let now_unix = self.current_time().await?;
 
         // ── Step 2: InstanceRegistry ────────────────────────────────
         // Freshest-of-candidates (see [`Self::dht_get_freshest`]): a stale
@@ -1220,7 +1280,7 @@ impl DhtMlKemEkResolver {
             )
             .await
         {
-            Some(cert) => match verify_mlkem_cert(&cert, &doc, now_unix) {
+            Some(cert) => match verify_mlkem_cert_in_interval(&cert, &doc, now_unix) {
                 Ok(verified) => {
                     self.cert_store.remember(&cert, now_unix);
                     Some(verified)
@@ -1261,11 +1321,12 @@ impl DhtMlKemEkResolver {
         // A verified revocation can arrive while the document/certificate
         // replies are in flight. Recheck the shared current floor before
         // publishing keys, caching, or returning this snapshot as seal authority.
+        let now = self.current_time().await?;
         self.refresh_local_document(target_node_id);
         if !self
             .cert_store
             .document_floor
-            .allows_cert(&target_node_id, &verified, unix_now())
+            .allows_cert(&target_node_id, &verified, now)
         {
             self.count_key_lookup_failure(KeyLookupFailure::Authorization);
             return None;
@@ -1315,6 +1376,7 @@ impl DhtMlKemEkResolver {
         target_node_id: [u8; 32],
         instance_id: [u8; 16],
     ) -> Option<VerifiedMlkemCert> {
+        self.current_time().await?;
         // ── Step 0: fast paths ──────────────────────────────────────
         let key = (target_node_id, Some(instance_id));
         if let Some(cert) = self.instance_cache_hit(target_node_id, instance_id) {
@@ -1377,7 +1439,7 @@ impl DhtMlKemEkResolver {
                     found.is_some(),
                 ),
             );
-            if found.is_none() {
+            if found.is_none() && self.cached_time().is_some() {
                 self.remember_miss(key);
             } else {
                 self.forget_misses(&key);
@@ -1398,7 +1460,7 @@ impl DhtMlKemEkResolver {
         instance_id: [u8; 16],
     ) -> Option<VerifiedMlkemCert> {
         self.refresh_local_document(target_node_id);
-        let now_for_cache = unix_now();
+        let now_for_cache = self.cached_time()?;
         if let Some((cert, ts)) =
             rlock!(self.instance_cert_cache).get(&(target_node_id, instance_id))
             && cert_is_still_usable(cert, ts, self.cert_ttl, now_for_cache)
@@ -1505,10 +1567,7 @@ impl DhtMlKemEkResolver {
             self.count_key_lookup_failure(KeyLookupFailure::Document);
             return None;
         };
-        let now_unix = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .ok()?
-            .as_secs();
+        let now_unix = self.current_time().await?;
 
         // ── Step 2: MlKemKeyCert at the named device's slot ─────────
         // Freshest-of-candidates by the cert's own supersede order, exactly as
@@ -1532,7 +1591,7 @@ impl DhtMlKemEkResolver {
                             Some("certificate addresses another node or instance".into());
                         return false;
                     }
-                    match verify_mlkem_cert(c, &doc, now_unix) {
+                    match verify_mlkem_cert_in_interval(c, &doc, now_unix) {
                         Ok(_) => true,
                         Err(e) => {
                             self.certificate_verification_rejection(&e);
@@ -1544,7 +1603,7 @@ impl DhtMlKemEkResolver {
             },
             |c| (c.cert_version, c.valid_from_unix),
         ) {
-            Some(cert) => match verify_mlkem_cert(&cert, &doc, now_unix) {
+            Some(cert) => match verify_mlkem_cert_in_interval(&cert, &doc, now_unix) {
                 Ok(verified) => {
                     self.cert_store.remember(&cert, now_unix);
                     Some(verified)
@@ -1613,11 +1672,12 @@ impl DhtMlKemEkResolver {
         // A verified revocation can arrive while the document/certificate
         // replies are in flight. Recheck the shared current floor before
         // publishing keys, caching, or returning this snapshot as seal authority.
+        let now = self.current_time().await?;
         self.refresh_local_document(target_node_id);
         if !self
             .cert_store
             .document_floor
-            .allows_cert(&target_node_id, &verified, unix_now())
+            .allows_cert(&target_node_id, &verified, now)
         {
             self.count_key_lookup_failure(KeyLookupFailure::Authorization);
             return None;
@@ -1735,10 +1795,9 @@ impl DhtMlKemEkResolver {
             self.count_key_lookup_failure(KeyLookupFailure::Document);
             return ResolvedCerts::stopped_at(ResolveStage::DocumentUnresolved);
         };
-        let Ok(now) = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH) else {
-            return ResolvedCerts::default();
+        let Some(now_unix) = self.current_time().await else {
+            return ResolvedCerts::stopped_at(ResolveStage::DocumentUnresolved);
         };
-        let now_unix = now.as_secs();
 
         // Verify, store and follow registry rows only after the document is
         // authorized. The mirror may have received a newer copy in the interim.
@@ -1818,9 +1877,17 @@ impl DhtMlKemEkResolver {
         target_node_id: [u8; 32],
         doc: &IdentityDocument,
         instances: &[veil_proto::instance_registry::InstanceEntry],
-        now_unix: u64,
+        now_unix: impl Into<PublicationTimeInterval>,
     ) -> ResolvedCerts {
         use futures::StreamExt;
+        let fallback = now_unix.into();
+        let time_for_candidates = || async {
+            if self.publication_time.is_some() {
+                self.current_time().await
+            } else {
+                Some(fallback)
+            }
+        };
 
         let mut out = ResolvedCerts {
             certs: Vec::with_capacity(instances.len()),
@@ -1839,29 +1906,34 @@ impl DhtMlKemEkResolver {
                             MlKemKeyCert::decode(bytes).is_ok()
                         })
                         .await;
-                    let fetched = self.select_freshest_candidate(
-                        cert_key,
-                        Some(DetailStage::Certificate),
-                        candidates,
-                        |bytes| {
-                            self.checked_certificate_candidate(
-                                bytes,
-                                &target_node_id,
-                                &instance_id,
-                                doc,
-                                now_unix,
-                            )
-                        },
-                        |cert| (cert.cert_version, cert.valid_from_unix),
-                    );
+                    let fetched = time_for_candidates().await.and_then(|now| {
+                        self.select_freshest_candidate(
+                            cert_key,
+                            Some(DetailStage::Certificate),
+                            candidates,
+                            |bytes| {
+                                self.checked_certificate_candidate(
+                                    bytes,
+                                    &target_node_id,
+                                    &instance_id,
+                                    doc,
+                                    now,
+                                )
+                            },
+                            |cert| (cert.cert_version, cert.valid_from_unix),
+                        )
+                    });
                     (instance_id, fetched)
                 }
             })
             .buffered(MAX_CONCURRENT_CERT_WALKS);
         while let Some((instance_id, fetched)) = lookups.next().await {
+            let Some(now_unix) = time_for_candidates().await else {
+                return ResolvedCerts::stopped_at(ResolveStage::DocumentUnresolved);
+            };
             match fetched
                 .as_ref()
-                .map(|c| (c, verify_mlkem_cert(c, doc, now_unix)))
+                .map(|c| (c, verify_mlkem_cert_in_interval(c, doc, now_unix)))
             {
                 Some((cert, Ok(verified))) => {
                     // Kept so this device stays sealable after it goes quiet:
@@ -1892,11 +1964,14 @@ impl DhtMlKemEkResolver {
         // network waits. A verified revocation can arrive while they are in
         // flight. Do not return an old-document certificate as authority for
         // a new outgoing copy after the live floor has retired its device.
+        let Some(now) = self.current_time().await else {
+            return ResolvedCerts::stopped_at(ResolveStage::DocumentUnresolved);
+        };
         self.refresh_local_document(target_node_id);
         out.certs.retain(|cert| {
             self.cert_store
                 .document_floor
-                .allows_cert(&target_node_id, cert, unix_now())
+                .allows_cert(&target_node_id, cert, now)
         });
         self.logger.debug(
             "mlkem_resolver.resolved_all",
@@ -1939,7 +2014,7 @@ impl DhtMlKemEkResolver {
         let doc = self
             .fetch_verified_document(target_node_id, Some(target_node_id))
             .await?;
-        let now = unix_now();
+        let now = self.current_time().await?;
         let key = RelayKeyRecord::dht_key(&target_node_id);
         let local = self.dht.get_local(&key);
         // Match the recipient's mailbox renewal window. A successor record
@@ -1949,20 +2024,21 @@ impl DhtMlKemEkResolver {
         let renew_document = local
             .as_deref()
             .and_then(|bytes| RelayKeyRecord::decode(bytes).ok())
-            .and_then(|record| verify_relay_key(&record, &doc, now).ok())
+            .and_then(|record| verify_relay_key_in_interval(&record, &doc, now).ok())
             .is_some_and(|entry| {
-                entry.valid_until_unix <= now.saturating_add(RELAY_KEY_REFRESH_LEAD_SECS)
+                entry.valid_until_unix
+                    <= now.latest_unix.saturating_add(RELAY_KEY_REFRESH_LEAD_SECS)
             });
         let doc = if renew_document {
             self.fetch_verified_document(target_node_id, None).await?
         } else {
             doc
         };
-        let now = unix_now();
+        let now = self.current_time().await?;
         let decode_verified = |bytes: &[u8]| {
             RelayKeyRecord::decode(bytes)
                 .ok()
-                .filter(|record| verify_relay_key(record, &doc, now).is_ok())
+                .filter(|record| verify_relay_key_in_interval(record, &doc, now).is_ok())
         };
         let freshness = |record: &RelayKeyRecord| (record.record_version, record.valid_from_unix);
         let connected = rlock!(self.session_tx_registry).has_session(&target_node_id);
@@ -1989,7 +2065,8 @@ impl DhtMlKemEkResolver {
             self.log_dbg("relay_key_resolver.dht_miss", &target_node_id, "");
             return None;
         };
-        let verified = verify_relay_key(&record, &doc, unix_now()).ok()?;
+        let verified =
+            verify_relay_key_in_interval(&record, &doc, self.current_time().await?).ok()?;
         self.logger.debug(
             "relay_key_resolver.resolved",
             format!(
@@ -2764,10 +2841,7 @@ impl DhtMlKemEkResolver {
     /// counterpart of [`fetch_verified_cert`](Self::fetch_verified_cert).
     fn cached_cert(&self, target_node_id: [u8; 32]) -> Option<VerifiedMlkemCert> {
         self.refresh_local_document(target_node_id);
-        let now_unix = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .ok()?
-            .as_secs();
+        let now_unix = self.cached_time()?;
 
         if let Some((cert, ts)) = rlock!(self.cert_cache).get(&target_node_id)
             && cert_is_still_usable(cert, ts, self.cert_ttl, now_unix)
@@ -2807,7 +2881,7 @@ impl DhtMlKemEkResolver {
         if !cert_addresses_instance(&cert, &target_node_id, &instance.instance_id) {
             return None;
         }
-        let verified = verify_mlkem_cert(&cert, &doc, now_unix).ok()?;
+        let verified = verify_mlkem_cert_in_interval(&cert, &doc, now_unix).ok()?;
         self.cache_verified(target_node_id, &verified);
         self.log_dbg("mlkem_resolver.cert.local_hit", &target_node_id, "");
         Some(verified)
@@ -2824,7 +2898,7 @@ impl DhtMlKemEkResolver {
     ) -> Option<VerifiedMlkemCert> {
         self.refresh_local_document(target_node_id);
         // Both clocks, as in the async twin above.
-        let now_for_cache = unix_now();
+        let now_for_cache = self.cached_time()?;
         if let Some((cert, ts)) =
             rlock!(self.instance_cert_cache).get(&(target_node_id, instance_id))
             && cert_is_still_usable(cert, ts, self.cert_ttl, now_for_cache)
@@ -2852,10 +2926,7 @@ impl DhtMlKemEkResolver {
             return Some(cert);
         }
 
-        let now_unix = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .ok()?
-            .as_secs();
+        let now_unix = self.cached_time()?;
         let doc = IdentityDocument::decode(
             &self
                 .dht
@@ -2874,7 +2945,7 @@ impl DhtMlKemEkResolver {
                 .get_local(&MlKemKeyCert::dht_key(&target_node_id, &instance_id))?,
         )
         .ok()?;
-        let verified = verify_mlkem_cert(&cert, &doc, now_unix).ok()?;
+        let verified = verify_mlkem_cert_in_interval(&cert, &doc, now_unix).ok()?;
         if verified.instance_id != instance_id {
             return None;
         }
@@ -2923,7 +2994,7 @@ impl MlKemEkResolver for DhtMlKemEkResolver {
     fn identity_hint_for_device(&self, device: &[u8; 32]) -> Option<[u8; 32]> {
         self.cert_store
             .document_floor
-            .identity_hint_for_device(device, unix_now())
+            .identity_hint_for_device(device, self.cached_time()?)
     }
 
     fn resolve_device_certs_cached(
@@ -2943,14 +3014,16 @@ impl MlKemEkResolver for DhtMlKemEkResolver {
         let Some(reg) = self.verified_local_registry(&doc) else {
             return Vec::new();
         };
+        let Some(now) = self.cached_time() else {
+            return Vec::new();
+        };
         reg.instances
             .iter()
             .filter_map(|entry| {
                 let key = doc
                     .identity_keys
                     .get(entry.bound_identity_key_idx as usize)?;
-                if key.valid_from_unix > unix_now()
-                    || key.valid_until_unix < unix_now()
+                if !now.is_covered_by(key.valid_from_unix, key.valid_until_unix)
                     || doc
                         .revoked_devices
                         .iter()
@@ -2966,6 +3039,9 @@ impl MlKemEkResolver for DhtMlKemEkResolver {
 
     fn resolve_device_certs(&self, target: NodeIdBytes) -> veil_types::DeviceCertsFuture<'_> {
         Box::pin(async move {
+            if self.current_time().await.is_none() {
+                return Vec::new();
+            }
             let cached = self.resolve_device_certs_cached(target);
             let expected = self
                 .dht
@@ -3299,12 +3375,32 @@ mod tests {
             mlkem_pubkey: vec![3u8; 8],
             ratchet_x25519_pubkey: [4u8; 32],
             cert_version: 1,
+            valid_from_unix: 0,
             valid_until_unix: now + 600,
         };
         assert!(
             super::cert_is_still_usable(&cert, &fresh, ttl, now),
             "a recently verified certificate inside its signed life was refused"
         );
+        cert.valid_from_unix = now;
+        assert!(!super::cert_is_still_usable(
+            &cert,
+            &fresh,
+            ttl,
+            PublicationTimeInterval {
+                earliest_unix: now - 1,
+                latest_unix: now,
+            },
+        ));
+        assert!(!super::cert_is_still_usable(
+            &cert,
+            &fresh,
+            ttl,
+            PublicationTimeInterval {
+                earliest_unix: now + 600,
+                latest_unix: now + 601,
+            },
+        ));
 
         cert.valid_until_unix = now - 1;
         assert!(
@@ -5697,20 +5793,25 @@ mod tests {
     #[tokio::test]
     async fn a_stored_cert_seals_for_a_device_the_dht_no_longer_answers_for() {
         use crate::mlkem_cert_store::MlKemCertStore;
-        use crate::mlkem_cert_store::fixture::{NOW, signer};
+        use crate::mlkem_cert_store::fixture::signer_at;
 
-        let s = signer(0x21);
+        let now = unix_now();
+        let stored_at = now - 86_400;
+        let s = signer_at(0x21, stored_at);
         let store = Arc::new(MlKemCertStore::ephemeral());
         // Stored while the device was up; a full day later it is still inside
         // the 30-day window its certificate was SIGNED for.
-        assert!(store.remember(&s.cert([0xab; 16], NOW, NOW + 30 * 86_400, 4), NOW));
+        assert!(store.remember(
+            &s.cert([0xab; 16], stored_at, stored_at + 30 * 86_400, 4),
+            stored_at,
+        ));
         let resolver = make_test_resolver_with_store(
             Arc::new(KademliaService::new([1u8; 32])),
             Arc::clone(&store),
         );
 
         let resolved = resolver
-            .certs_for_instances(s.doc.node_id, &s.doc, &[entry([0xab; 16])], NOW + 86_400)
+            .certs_for_instances(s.doc.node_id, &s.doc, &[entry([0xab; 16])], now)
             .await;
         assert_eq!(
             resolved.certs.len(),
@@ -5833,6 +5934,7 @@ mod tests {
             mlkem_pubkey: vec![0x42; 32],
             ratchet_x25519_pubkey: [0x5A; 32],
             cert_version: 7,
+            valid_from_unix: 0,
             valid_until_unix: u64::MAX,
         }
     }

@@ -298,6 +298,7 @@ impl NodeRuntime {
                 Arc::clone(&self.identity.peer_mlkem_cert_store),
                 Arc::clone(&self.logger),
             )
+            .with_publication_time(self.identity.publication_time.clone())
             .with_diagnostic_events(Arc::clone(&self.event_bus)),
         );
         let mlkem_ek_resolver: Arc<dyn veil_types::MlKemEkResolver> =

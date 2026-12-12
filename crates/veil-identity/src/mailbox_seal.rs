@@ -43,11 +43,12 @@ use veil_crypto::x3dh::ML_KEM_768_DK_SEED_LEN;
 use veil_proto::identity_document::IdentityDocument;
 use veil_proto::ipc::{AuthAppDeliver, MAX_AUTH_DELIVER_MSG_BYTES};
 
-use crate::auth_deliver::{AuthDeliverError, verify_auth_deliver};
+use crate::auth_deliver::{AuthDeliverError, verify_auth_deliver_in_interval};
 use crate::mlkem_fanout::{
     MlkemFanoutError, VerifiedMlkemCert, decode_fanout_blob, encode_fanout_blob,
     fanout_decrypt_one, fanout_encrypt,
 };
+use crate::publication_time::PublicationTimeInterval;
 
 /// Errors from sealing or opening a mailbox blob.
 #[derive(Debug, thiserror::Error)]
@@ -254,7 +255,7 @@ pub fn open_mailbox_blob(
     dk_seed: &[u8; ML_KEM_768_DK_SEED_LEN],
     cert_version: u64,
     sender_doc: &IdentityDocument,
-    now_unix: u64,
+    time: impl Into<PublicationTimeInterval>,
     freshness_window_secs: u64,
 ) -> Result<AuthAppDeliver, MailboxSealError> {
     let (_sidecar, _doc, main_blob) = split_mailbox_blob(blob)?;
@@ -268,11 +269,11 @@ pub fn open_mailbox_blob(
         cert_version,
     )?;
     let auth = AuthAppDeliver::decode(inner.as_slice()).map_err(MailboxSealError::Decode)?;
-    verify_auth_deliver(
+    verify_auth_deliver_in_interval(
         &auth,
         sender_doc,
         our_node_id,
-        now_unix,
+        time.into(),
         freshness_window_secs,
     )?;
     Ok(auth)
@@ -359,6 +360,7 @@ mod tests {
             mlkem_pubkey: ek,
             ratchet_x25519_pubkey: [0x5A; 32],
             cert_version: 1,
+            valid_from_unix: 0,
             valid_until_unix: u64::MAX,
         };
         (cert, node_id, instance_id, dk_seed)
@@ -379,6 +381,7 @@ mod tests {
                 mlkem_pubkey: ek,
                 ratchet_x25519_pubkey: [0x5A; 32],
                 cert_version: 1,
+                valid_from_unix: 0,
                 valid_until_unix: u64::MAX,
             },
             instance_id,

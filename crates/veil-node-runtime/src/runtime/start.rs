@@ -655,10 +655,14 @@ impl NodeRuntime {
             Arc::new(crate::mlkem_cert_store::MlKemCertStore::for_runtime(
                 &config_path,
                 config.persist_enabled,
-                std::time::SystemTime::now()
-                    .duration_since(std::time::UNIX_EPOCH)
-                    .map(|d| d.as_secs())
-                    .unwrap_or(0),
+                match &publication_time {
+                    // A cold cache with no evidence can be loaded and kept
+                    // bounded. It will be checked against a quorum on use.
+                    Some(source) => source
+                        .cached_interval()
+                        .map_or(0, |time| time.earliest_unix),
+                    None => veil_util::unix_secs_now_u64(),
+                },
             ));
         // The device Diffie-Hellman half of the same certificates, kept apart
         // so the frame dispatcher can read it: the dispatcher decides sender

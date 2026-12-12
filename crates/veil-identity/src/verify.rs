@@ -223,13 +223,7 @@ pub fn verify_identity_document(
     doc: &IdentityDocument,
     now_unix_secs: u64,
 ) -> Result<ValidatedIdentity, VerifyError> {
-    verify_document_inner(
-        doc,
-        Some(PublicationTimeInterval {
-            earliest_unix: now_unix_secs,
-            latest_unix: now_unix_secs,
-        }),
-    )
+    verify_identity_document_in_interval(doc, now_unix_secs.into())
 }
 
 /// Use the earliest possible time for activation and the latest for expiry.
@@ -237,7 +231,14 @@ pub fn verify_identity_document_at_publication_time(
     doc: &IdentityDocument,
     time: &VerifiedPublicationTime,
 ) -> Result<ValidatedIdentity, VerifyError> {
-    verify_document_inner(doc, Some(time.current_interval()?))
+    verify_identity_document_in_interval(doc, time.current_interval()?)
+}
+
+pub fn verify_identity_document_in_interval(
+    doc: &IdentityDocument,
+    time: PublicationTimeInterval,
+) -> Result<ValidatedIdentity, VerifyError> {
+    verify_document_inner(doc, Some(time))
 }
 
 /// The same ladder with the two clock-dependent rungs (document freshness

@@ -2,7 +2,12 @@
 //! Each endpoint is configured alongside its pinned witness key. Freshness
 //! and authenticity are verified by the signed challenge.
 
-use std::{io, net::SocketAddr, sync::Arc, time::Duration};
+use std::{
+    io,
+    net::SocketAddr,
+    sync::{Arc, RwLock},
+    time::Duration,
+};
 
 use ed25519_dalek::SigningKey;
 use serde::{Deserialize, Serialize};
@@ -15,8 +20,8 @@ use tokio::{
 };
 
 use crate::publication_time::{
-    PublicationTimeError, PublicationTimeQuery, TIME_QUERY_BYTES, TIME_REPLY_BYTES,
-    VerifiedPublicationTime, sign_publication_time,
+    PublicationTimeError, PublicationTimeInterval, PublicationTimeQuery, TIME_QUERY_BYTES,
+    TIME_REPLY_BYTES, VerifiedPublicationTime, sign_publication_time,
 };
 
 const EXCHANGE_TIMEOUT: Duration = Duration::from_secs(3);
@@ -64,13 +69,8 @@ pub struct PublicationTimeWitness {
 pub struct PublicationTimeSource {
     network: [u8; 32],
     witnesses: [PublicationTimeWitness; 3],
-    state: Mutex<PublicationTimeState>,
-}
-
-#[derive(Default)]
-struct PublicationTimeState {
-    evidence: Option<Arc<VerifiedPublicationTime>>,
-    retry_after: Option<Instant>,
+    evidence: RwLock<Option<Arc<VerifiedPublicationTime>>>,
+    retry_after: Mutex<Option<Instant>>,
 }
 
 impl PublicationTimeSource {
@@ -83,36 +83,52 @@ impl PublicationTimeSource {
         Ok(Self {
             network,
             witnesses,
-            state: Mutex::default(),
+            evidence: RwLock::default(),
+            retry_after: Mutex::default(),
         })
     }
 
+    /// Synchronous lookups may use already verified, still-fresh evidence.
+    pub fn cached_interval(&self) -> Option<PublicationTimeInterval> {
+        self.cached_evidence()?.current_interval().ok()
+    }
+
+    fn cached_evidence(&self) -> Option<Arc<VerifiedPublicationTime>> {
+        self.evidence
+            .read()
+            .unwrap_or_else(|p| p.into_inner())
+            .clone()
+    }
+
     pub async fn current(&self) -> Result<Arc<VerifiedPublicationTime>, PublicationTimeError> {
-        let mut state = self.state.lock().await;
-        if let Some(time) = &state.evidence
-            && time.current_interval().is_ok()
+        if let Some(time) = self
+            .cached_evidence()
+            .filter(|time| time.current_interval().is_ok())
         {
-            return Ok(Arc::clone(time));
+            return Ok(time);
         }
-        state.evidence = None;
-        if state
-            .retry_after
-            .is_some_and(|retry_after| Instant::now() < retry_after)
+        let mut retry_after = self.retry_after.lock().await;
+        if let Some(time) = self
+            .cached_evidence()
+            .filter(|time| time.current_interval().is_ok())
         {
+            return Ok(time);
+        }
+        if retry_after.is_some_and(|deadline| Instant::now() < deadline) {
             return Err(PublicationTimeError::NoQuorum);
         }
         // Set the retry deadline before awaiting as well, so cancellations
         // during a handshake storm cannot force unbounded refresh attempts.
-        state.retry_after = Some(Instant::now() + FAILURE_RETRY_INTERVAL);
+        *retry_after = Some(Instant::now() + FAILURE_RETRY_INTERVAL);
         match query_publication_time(self.network, self.witnesses).await {
             Ok(time) => {
                 let time = Arc::new(time);
-                state.evidence = Some(Arc::clone(&time));
-                state.retry_after = None;
+                *self.evidence.write().unwrap_or_else(|p| p.into_inner()) = Some(Arc::clone(&time));
+                *retry_after = None;
                 Ok(time)
             }
             Err(error) => {
-                state.retry_after = Some(Instant::now() + FAILURE_RETRY_INTERVAL);
+                *retry_after = Some(Instant::now() + FAILURE_RETRY_INTERVAL);
                 Err(error)
             }
         }

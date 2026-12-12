@@ -40,6 +40,12 @@ pub struct PublicationTimeInterval {
 }
 
 impl PublicationTimeInterval {
+    pub fn is_covered_by(self, valid_from: u64, valid_until: u64) -> bool {
+        valid_from <= self.earliest_unix
+            && self.earliest_unix <= self.latest_unix
+            && self.latest_unix <= valid_until
+    }
+
     fn overlaps(self, other: Self) -> bool {
         self.earliest_unix <= other.latest_unix && other.earliest_unix <= self.latest_unix
     }
@@ -48,6 +54,15 @@ impl PublicationTimeInterval {
         Self {
             earliest_unix: self.earliest_unix.min(other.earliest_unix),
             latest_unix: self.latest_unix.max(other.latest_unix),
+        }
+    }
+}
+
+impl From<u64> for PublicationTimeInterval {
+    fn from(now_unix: u64) -> Self {
+        Self {
+            earliest_unix: now_unix,
+            latest_unix: now_unix,
         }
     }
 }

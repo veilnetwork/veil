@@ -2661,6 +2661,25 @@ async fn standalone_issuance_and_maintenance_use_witnessed_time() {
         assert_eq!(verified_kem.mlkem_pubkey.as_slice(), local_kem);
         assert_eq!(verified_kem.ratchet_x25519_pubkey, local_ratchet);
         assert_eq!(Some(verified_relay.pk), runtime.anonymity_x25519_pk());
+
+        let resolver = runtime.proxy_mlkem_ek_resolver();
+        let resolved = resolver.resolve_cert(*issued.node_id()).await.unwrap();
+        assert_eq!(resolved.valid_until_unix, issued.document.valid_until_unix);
+        assert_eq!(resolved.mlkem_ek, local_kem);
+        let cached = resolver
+            .resolve_cert_for_instance_cached(*issued.node_id(), issued.active_instance_id())
+            .unwrap();
+        assert_eq!(cached.ratchet_x25519_pk, local_ratchet);
+
+        let mailbox = runtime.mailbox_crypto();
+        let blob = mailbox
+            .seal(*issued.node_id(), [0x53; 32], 1, b"mail under witness time")
+            .await
+            .unwrap();
+        let opened = mailbox.open(&blob, 1).await.unwrap();
+        assert_eq!(opened.sender_node_id, *issued.node_id());
+        assert_eq!(opened.data, b"mail under witness time");
+        assert!(opened.timestamp.abs_diff(witnessed_now) <= 10);
         while let Some(joined) = servers.join_next().await {
             joined.unwrap();
         }
@@ -2718,6 +2737,23 @@ async fn delegated_key_publication_requires_a_configured_witness_quorum() {
             .get_local(&RelayKeyRecord::dht_key(sov.node_id()))
             .is_none()
     );
+    // A real signature verifies under the local date, which a configured
+    // resolver must not use as a substitute for its unavailable witnesses.
+    let (kem, ratchet) = runtime.identity.mlkem_keys.current_public_keys();
+    let certificate = sov
+        .sign_mlkem_cert(kem.to_vec(), ratchet, now, now + 60, 1)
+        .unwrap();
+    runtime.dht.store_local(
+        MlKemKeyCert::dht_key(sov.node_id(), &sov.active_instance_id()),
+        certificate.encode(),
+    );
+    let resolver = runtime.proxy_mlkem_ek_resolver();
+    assert!(
+        resolver
+            .resolve_cert_for_instance_cached(*sov.node_id(), sov.active_instance_id())
+            .is_none()
+    );
+    assert!(resolver.resolve_cert(*sov.node_id()).await.is_none());
     while let Some(joined) = servers.join_next().await {
         joined.unwrap();
     }

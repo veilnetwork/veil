@@ -51,7 +51,10 @@ use std::sync::Mutex;
 
 use base64::{Engine as _, engine::general_purpose::STANDARD};
 
-use veil_identity::mlkem_fanout::{MlkemFanoutError, VerifiedMlkemCert, verify_mlkem_cert};
+use veil_identity::mlkem_fanout::{
+    MlkemFanoutError, VerifiedMlkemCert, verify_mlkem_cert_in_interval,
+};
+use veil_identity::publication_time::PublicationTimeInterval;
 use veil_proto::identity_document::IdentityDocument;
 use veil_proto::mlkem_cert::MlKemKeyCert;
 use veil_util::lock;
@@ -293,8 +296,9 @@ impl MlKemCertStore {
     /// A write that fails leaves the row standing in memory and is logged by
     /// the shared snapshot writer; the row is then exactly as durable as the
     /// process, which is what the store had before it existed.
-    pub fn remember(&self, cert: &MlKemKeyCert, now_unix: u64) -> bool {
-        if !cert.is_valid_at(now_unix) {
+    pub fn remember(&self, cert: &MlKemKeyCert, time: impl Into<PublicationTimeInterval>) -> bool {
+        let time = time.into();
+        if !time.is_covered_by(cert.valid_from_unix, cert.valid_until_unix) {
             return false;
         }
         let key = (cert.node_id, cert.instance_id);
@@ -307,7 +311,7 @@ impl MlKemCertStore {
                 return false;
             }
             rows.insert(key, row);
-            prune(&mut rows, now_unix);
+            prune(&mut rows, time.earliest_unix);
             // A rotation the peer published while we were holding the old row
             // could have been evicted right back out by the cap; say so rather
             // than claim a row that is not there.
@@ -338,7 +342,7 @@ impl MlKemCertStore {
         node_id: &[u8; 32],
         instance_id: &[u8; 16],
         doc: &IdentityDocument,
-        now_unix: u64,
+        time: impl Into<PublicationTimeInterval>,
     ) -> CertRecall {
         let key = (*node_id, *instance_id);
         let Some(row) = lock!(self.rows).get(&key).cloned() else {
@@ -346,7 +350,7 @@ impl MlKemCertStore {
         };
         let verdict = MlKemKeyCert::decode(&row.bytes)
             .ok()
-            .map(|cert| verify_mlkem_cert(&cert, doc, now_unix));
+            .map(|cert| verify_mlkem_cert_in_interval(&cert, doc, time.into()));
         match verdict {
             Some(Ok(verified)) => CertRecall::Verified(Box::new(verified)),
             Some(Err(MlkemFanoutError::CertNotValidNow { until, .. })) => CertRecall::Expired {
@@ -479,6 +483,10 @@ pub(crate) mod fixture {
     }
 
     pub(crate) fn signer(seed: u8) -> Signer {
+        signer_at(seed, NOW)
+    }
+
+    pub(crate) fn signer_at(seed: u8, now: u64) -> Signer {
         let master_sk = SigningKey::from_bytes(&[seed; 32]);
         let master_pk = master_sk.verifying_key();
         let node_id = compute_node_id(master_pk.as_bytes());
@@ -486,8 +494,8 @@ pub(crate) mod fixture {
         let sub_sk = SigningKey::from_bytes(&[seed ^ 0xFF; 32]);
         let sub_pk = sub_sk.verifying_key();
         let device_id = compute_node_id(sub_pk.as_bytes());
-        let valid_from = NOW - 60;
-        let valid_until = NOW + 3650 * 86_400;
+        let valid_from = now - 60;
+        let valid_until = now + 3650 * 86_400;
 
         let cert_msg = certify_message(
             &node_id,
@@ -509,7 +517,7 @@ pub(crate) mod fixture {
             node_id,
             master_algo: ALGO_ED25519,
             master_pubkey: master_pk.as_bytes().to_vec(),
-            issued_at_unix: NOW,
+            issued_at_unix: now,
             valid_until_unix: valid_until,
             sig_key_idx: 0,
             identity_keys: vec![identity_key],

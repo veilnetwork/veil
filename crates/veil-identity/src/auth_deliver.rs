@@ -408,15 +408,37 @@ pub fn verify_auth_deliver(
     now_unix: u64,
     freshness_window_secs: u64,
 ) -> Result<[u8; 32], AuthDeliverError> {
+    verify_auth_deliver_in_interval(
+        p,
+        sender_doc,
+        self_node_id,
+        now_unix.into(),
+        freshness_window_secs,
+    )
+}
+
+pub fn verify_auth_deliver_in_interval(
+    p: &AuthAppDeliver,
+    sender_doc: &IdentityDocument,
+    self_node_id: &[u8; 32],
+    time: crate::publication_time::PublicationTimeInterval,
+    freshness_window_secs: u64,
+) -> Result<[u8; 32], AuthDeliverError> {
     // The claimed sender must match the document we resolved for it.
     if p.sender_node_id != sender_doc.node_id {
         return Err(AuthDeliverError::SenderMismatch);
     }
     // Freshness (both directions — future timestamps are clock skew).
-    if now_unix.abs_diff(p.timestamp) > freshness_window_secs {
+    let furthest =
+        if time.earliest_unix.abs_diff(p.timestamp) > time.latest_unix.abs_diff(p.timestamp) {
+            time.earliest_unix
+        } else {
+            time.latest_unix
+        };
+    if furthest.abs_diff(p.timestamp) > freshness_window_secs {
         return Err(AuthDeliverError::Stale {
             timestamp: p.timestamp,
-            now: now_unix,
+            now: furthest,
             window: freshness_window_secs,
         });
     }
@@ -424,7 +446,7 @@ pub fn verify_auth_deliver(
         .identity_keys
         .get(p.sig_key_idx as usize)
         .ok_or(AuthDeliverError::BadKeyIndex(p.sig_key_idx))?;
-    if now_unix < subkey.valid_from_unix || now_unix > subkey.valid_until_unix {
+    if !time.is_covered_by(subkey.valid_from_unix, subkey.valid_until_unix) {
         return Err(AuthDeliverError::SubkeyNotValid);
     }
     let algo = match subkey.algo {
