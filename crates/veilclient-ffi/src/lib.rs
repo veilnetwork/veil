@@ -158,6 +158,9 @@ pub const VEIL_ERR_CLOSED: c_int = -3;
 /// (e.g. main UI thread, dedicated worker pool).
 pub const VEIL_ERR_REENTRANT: c_int = -4;
 
+/// No usable authenticated publication time is currently available.
+pub const VEIL_ERR_PUBLICATION_TIME_UNAVAILABLE: c_int = -41;
+
 /// Returned when too many runtime threads from previous tunnels never came
 /// back, so starting another would strand more.
 ///
@@ -7332,7 +7335,6 @@ pub unsafe extern "C" fn veil_provision_identity_at_publication_time_zeroize(
     }
 }
 
-#[cfg(feature = "node-embedded")]
 unsafe fn query_publication_time(
     configuration: *const u8,
     configuration_len: usize,
@@ -7370,7 +7372,7 @@ unsafe fn query_publication_time(
     };
     runtime.block_on(source.current()).map_err(|error| {
         unsafe { write_err(err_out, format!("publication time: {error}")) };
-        VEIL_ERR
+        VEIL_ERR_PUBLICATION_TIME_UNAVAILABLE
     })
 }
 
@@ -7478,6 +7480,71 @@ pub unsafe extern "C" fn veil_delegate_device_zeroize(
     err_out: *mut *mut c_char,
 ) -> c_int {
     unsafe {
+        delegate_device_ffi(
+            credential,
+            credential_len,
+            secret,
+            secret_len,
+            veil_dir,
+            veil_dir_len,
+            device_pubkey,
+            device_pubkey_len,
+            None,
+            err_out,
+        )
+    }
+}
+
+/// Certify a device key using the pinned publication witnesses.
+/// Run on a worker thread. Failure to obtain a quorum leaves the document intact.
+///
+/// # Safety
+/// In addition to the requirements of [`veil_delegate_device_zeroize`],
+/// `configuration` must be readable for `configuration_len` bytes.
+#[cfg(feature = "node-embedded")]
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn veil_delegate_device_at_publication_time_zeroize(
+    credential: *const u8,
+    credential_len: usize,
+    secret: *mut u8,
+    secret_len: usize,
+    veil_dir: *const u8,
+    veil_dir_len: usize,
+    device_pubkey: *const u8,
+    device_pubkey_len: usize,
+    configuration: *const u8,
+    configuration_len: usize,
+    err_out: *mut *mut c_char,
+) -> c_int {
+    unsafe {
+        delegate_device_ffi(
+            credential,
+            credential_len,
+            secret,
+            secret_len,
+            veil_dir,
+            veil_dir_len,
+            device_pubkey,
+            device_pubkey_len,
+            Some((configuration, configuration_len)),
+            err_out,
+        )
+    }
+}
+
+unsafe fn delegate_device_ffi(
+    credential: *const u8,
+    credential_len: usize,
+    secret: *mut u8,
+    secret_len: usize,
+    veil_dir: *const u8,
+    veil_dir_len: usize,
+    device_pubkey: *const u8,
+    device_pubkey_len: usize,
+    witness_config: Option<(*const u8, usize)>,
+    err_out: *mut *mut c_char,
+) -> c_int {
+    unsafe {
         clear_err(err_out);
     }
     let Some(_guard) = (unsafe { ZeroOnDrop::arm(secret, secret_len) }) else {
@@ -7523,21 +7590,33 @@ pub unsafe extern "C" fn veil_delegate_device_zeroize(
         Err(code) => return code,
     };
 
-    let now_unix = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|d| d.as_secs())
-        .unwrap_or(0);
-
-    match veil_identity::sovereign_flow::delegate_device(
-        veil_identity::sovereign_flow::DelegateDeviceOptions {
-            veil_dir: dir,
-            master,
-            device_pubkey: pubkey,
-            now_unix,
-            valid_until_unix: now_unix + VEIL_DEFAULT_RESTORE_VALIDITY_SECS,
-            out_path: None,
-        },
-    ) {
+    let mut options = veil_identity::sovereign_flow::DelegateDeviceOptions {
+        veil_dir: dir,
+        master,
+        device_pubkey: pubkey,
+        now_unix: 0,
+        valid_until_unix: 0,
+        out_path: None,
+    };
+    let result = if let Some((configuration, len)) = witness_config {
+        let time = match unsafe { query_publication_time(configuration, len, err_out) } {
+            Ok(time) => time,
+            Err(rc) => return rc,
+        };
+        veil_identity::sovereign_flow::delegate_device_at_publication_time(
+            options,
+            &time,
+            VEIL_DEFAULT_RESTORE_VALIDITY_SECS,
+        )
+    } else {
+        options.now_unix = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_secs())
+            .unwrap_or(0);
+        options.valid_until_unix = options.now_unix + VEIL_DEFAULT_RESTORE_VALIDITY_SECS;
+        veil_identity::sovereign_flow::delegate_device(options)
+    };
+    match result {
         Ok(_output) => VEIL_OK,
         Err(e) => {
             unsafe {
@@ -7928,6 +8007,110 @@ pub unsafe extern "C" fn veil_adopt_identity_document_named_zeroize(
     }
 }
 
+/// Adopt a signed identity document using pinned publication witnesses.
+/// With `allow_append`, try the supplied classic master (or the config key)
+/// before trying the named-device path with the config key. One witness
+/// interval covers both attempts. Call on a worker thread.
+///
+/// # Safety
+/// `config_toml` is NULL or writable for its length, `master_sk` is NULL or
+/// writable for 32 bytes. Both are wiped before returning. Other input
+/// pointers must be readable for their lengths, `err_out` a writable slot.
+#[cfg(feature = "node-embedded")]
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn veil_adopt_identity_document_at_publication_time_zeroize(
+    config_toml: *mut u8,
+    config_toml_len: usize,
+    master_sk: *mut u8,
+    allow_append: u8,
+    veil_dir: *const u8,
+    veil_dir_len: usize,
+    document: *const u8,
+    document_len: usize,
+    configuration: *const u8,
+    configuration_len: usize,
+    err_out: *mut *mut c_char,
+) -> c_int {
+    use veil_identity::sovereign_flow::{
+        MasterSecret, adopt_identity_document_at_publication_time,
+        adopt_named_identity_document_at_publication_time,
+    };
+
+    unsafe { clear_err(err_out) };
+    let config_guard = unsafe { ZeroOnDrop::arm(config_toml, config_toml_len) };
+    let _master_guard = unsafe { ZeroOnDrop::arm(master_sk, 32) };
+    if (config_guard.is_none() && (!config_toml.is_null() || config_toml_len != 0))
+        || document.is_null()
+        || (config_toml.is_null() && (master_sk.is_null() || allow_append == 0))
+    {
+        unsafe { write_err(err_out, "invalid adoption arguments") };
+        return VEIL_ERR_INVALID_ARG;
+    }
+    let Some(dir) = (unsafe { slice_to_str(veil_dir, veil_dir_len) }) else {
+        unsafe { write_err(err_out, "veil_dir is NULL or invalid UTF-8") };
+        return VEIL_ERR_INVALID_ARG;
+    };
+    let device_key = if config_toml.is_null() {
+        None
+    } else {
+        let Some(toml) = (unsafe { slice_to_str(config_toml, config_toml_len) }) else {
+            unsafe { write_err(err_out, "config_toml is invalid UTF-8") };
+            return VEIL_ERR_INVALID_ARG;
+        };
+        match master_signing_key_from_config(toml, err_out) {
+            Ok(key) => Some(key),
+            Err(code) => return code,
+        }
+    };
+    let time = match unsafe { query_publication_time(configuration, configuration_len, err_out) } {
+        Ok(time) => time,
+        Err(code) => return code,
+    };
+    let incoming = unsafe { std::slice::from_raw_parts(document, document_len) };
+    let dir = std::path::Path::new(dir);
+    if allow_append != 0 {
+        let mut key = zeroize::Zeroizing::new([0u8; 32]);
+        if master_sk.is_null() {
+            key.copy_from_slice(
+                device_key
+                    .as_ref()
+                    .expect("validated device config")
+                    .as_ref(),
+            );
+        } else {
+            unsafe { std::ptr::copy_nonoverlapping(master_sk, key.as_mut_ptr(), 32) };
+        }
+        match adopt_identity_document_at_publication_time(
+            dir,
+            incoming,
+            MasterSecret::SigningKey(key),
+            &time,
+            VEIL_DEFAULT_RESTORE_VALIDITY_SECS,
+        ) {
+            Ok(_) => return VEIL_OK,
+            Err(error) if device_key.is_none() => {
+                unsafe { write_err(err_out, format!("adopt_identity_document: {error}")) };
+                return VEIL_ERR;
+            }
+            Err(_) => {}
+        }
+    }
+    let mut own_sk = veil_util::sensitive_bytes::SensitiveBytesN::<32>::new();
+    own_sk.as_mut_slice().copy_from_slice(
+        device_key
+            .as_ref()
+            .expect("validated device config")
+            .as_ref(),
+    );
+    match adopt_named_identity_document_at_publication_time(dir, incoming, &own_sk, &time) {
+        Ok(_) => VEIL_OK,
+        Err(error) => {
+            unsafe { write_err(err_out, format!("adopt_named_identity_document: {error}")) };
+            VEIL_ERR
+        }
+    }
+}
+
 /// Revoke a device's key from the identity document, with the master derived
 /// from `phrase`. The cryptographic half of device revocation: the group
 /// membership half already exists, but the document kept VOUCHING for the
@@ -8002,6 +8185,72 @@ pub unsafe extern "C" fn veil_revoke_identity_device_zeroize(
     err_out: *mut *mut c_char,
 ) -> c_int {
     unsafe {
+        revoke_identity_device_ffi(
+            credential,
+            credential_len,
+            secret,
+            secret_len,
+            veil_dir,
+            veil_dir_len,
+            device_id,
+            changed_out,
+            None,
+            err_out,
+        )
+    }
+}
+
+/// Retire a device key using the pinned publication witnesses.
+/// Run on a worker thread. Failure to obtain a quorum leaves the document intact.
+///
+/// # Safety
+/// In addition to the requirements of [`veil_revoke_identity_device_zeroize`],
+/// `configuration` must be readable for `configuration_len` bytes.
+#[cfg(feature = "node-embedded")]
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn veil_revoke_identity_device_at_publication_time_zeroize(
+    credential: *const u8,
+    credential_len: usize,
+    secret: *mut u8,
+    secret_len: usize,
+    veil_dir: *const u8,
+    veil_dir_len: usize,
+    device_id: *const u8,
+    changed_out: *mut u8,
+    configuration: *const u8,
+    configuration_len: usize,
+    err_out: *mut *mut c_char,
+) -> c_int {
+    unsafe {
+        revoke_identity_device_ffi(
+            credential,
+            credential_len,
+            secret,
+            secret_len,
+            veil_dir,
+            veil_dir_len,
+            device_id,
+            changed_out,
+            Some((configuration, configuration_len)),
+            err_out,
+        )
+    }
+}
+
+#[cfg(feature = "node-embedded")]
+unsafe fn revoke_identity_device_ffi(
+    credential: *const u8,
+    credential_len: usize,
+    secret: *mut u8,
+    secret_len: usize,
+    veil_dir: *const u8,
+    veil_dir_len: usize,
+    device_id: *const u8,
+    changed_out: *mut u8,
+    witness_config: Option<(*const u8, usize)>,
+    err_out: *mut *mut c_char,
+) -> c_int {
+    unsafe {
         clear_err(err_out);
     }
     let Some(_guard) = (unsafe { ZeroOnDrop::arm(secret, secret_len) }) else {
@@ -8036,17 +8285,23 @@ pub unsafe extern "C" fn veil_revoke_identity_device_zeroize(
     let mut id = [0u8; 32];
     id.copy_from_slice(unsafe { std::slice::from_raw_parts(device_id, 32) });
 
-    let now_unix = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|d| d.as_secs())
-        .unwrap_or(0);
-
-    match veil_identity::sovereign_flow::revoke_identity_device(
-        std::path::Path::new(dir_str),
-        master,
-        &id,
-        now_unix,
-    ) {
+    let dir = std::path::Path::new(dir_str);
+    let result = if let Some((configuration, len)) = witness_config {
+        let time = match unsafe { query_publication_time(configuration, len, err_out) } {
+            Ok(time) => time,
+            Err(rc) => return rc,
+        };
+        veil_identity::sovereign_flow::revoke_identity_device_at_publication_time(
+            dir, master, &id, &time,
+        )
+    } else {
+        let now_unix = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_secs())
+            .unwrap_or(0);
+        veil_identity::sovereign_flow::revoke_identity_device(dir, master, &id, now_unix)
+    };
+    match result {
         Ok(changed) => {
             if !changed_out.is_null() {
                 unsafe { *changed_out = u8::from(changed) };

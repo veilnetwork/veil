@@ -2314,6 +2314,32 @@ fn check_delegation_inputs(
     Ok(())
 }
 
+fn verify_device_window_at_publication_time(
+    doc: &IdentityDocument,
+    idx: usize,
+    time: &VerifiedPublicationTime,
+) -> Result<(), crate::verify::VerifyError> {
+    let interval = time.current_interval()?;
+    let key = &doc.identity_keys[idx];
+    if key.valid_until_unix < interval.latest_unix {
+        return Err(crate::verify::VerifyError::KeyExpired {
+            idx,
+            now: interval.latest_unix,
+            valid_until: key.valid_until_unix,
+        });
+    }
+    let skew = crate::verify::TIME_VALIDITY_SKEW_SECS;
+    if key.valid_from_unix > interval.earliest_unix.saturating_add(skew) {
+        return Err(crate::verify::VerifyError::KeyNotYetValid {
+            idx,
+            now: interval.earliest_unix,
+            valid_from: key.valid_from_unix,
+            skew,
+        });
+    }
+    Ok(())
+}
+
 /// Everything [`delegate_device`] does EXCEPT read and write files: every
 /// precondition, the master cert, the append and the re-signature, against a
 /// document held in memory.
@@ -2335,6 +2361,7 @@ fn delegate_into_document(
     device_pubkey: &[u8],
     now_unix: u64,
     valid_until_unix: u64,
+    time: Option<&VerifiedPublicationTime>,
 ) -> Result<DelegateDeviceOutput, DelegateDeviceError> {
     use veil_proto::identity_document::MAX_IDENTITY_KEYS;
 
@@ -2348,6 +2375,10 @@ fn delegate_into_document(
     }
     for (idx, k) in doc.identity_keys.iter().enumerate() {
         if k.pubkey == device_pubkey {
+            if let Some(time) = time {
+                crate::verify::verify_identity_document_at_publication_time(&doc, time)?;
+                verify_device_window_at_publication_time(&doc, idx, time)?;
+            }
             return Err(DelegateDeviceError::AlreadyPresent { idx });
         }
     }
@@ -2436,7 +2467,13 @@ fn delegate_into_document(
     doc.sig_key_idx = signer_idx as u16;
     let signed_by_new_key = signer_idx as u16 == new_key_idx;
 
-    doc.issued_at_unix = now_unix;
+    // Independent quorums can move the lower bound slightly backward. Keep
+    // the previously signed revision reachable by peers that have seen it.
+    doc.issued_at_unix = if time.is_some() {
+        doc.issued_at_unix.max(now_unix)
+    } else {
+        now_unix
+    };
     if valid_until_unix > doc.valid_until_unix {
         doc.valid_until_unix = valid_until_unix;
     }
@@ -2444,6 +2481,10 @@ fn delegate_into_document(
     doc_msg.extend_from_slice(DOC_SIG_CONTEXT);
     doc_msg.extend_from_slice(&doc.canonical_signing_bytes());
     doc.document_sig = local_sk.sign(&doc_msg).to_bytes().to_vec();
+    if let Some(time) = time {
+        crate::verify::verify_identity_document_at_publication_time(&doc, time)?;
+        verify_device_window_at_publication_time(&doc, new_key_idx as usize, time)?;
+    }
 
     Ok(DelegateDeviceOutput {
         document: doc,
@@ -2454,6 +2495,26 @@ fn delegate_into_document(
 
 pub fn delegate_device(
     opts: DelegateDeviceOptions,
+) -> Result<DelegateDeviceOutput, DelegateDeviceError> {
+    delegate_device_inner(opts, None)
+}
+
+pub fn delegate_device_at_publication_time(
+    mut opts: DelegateDeviceOptions,
+    time: &VerifiedPublicationTime,
+    validity_secs: u64,
+) -> Result<DelegateDeviceOutput, DelegateDeviceError> {
+    opts.now_unix = time.current_interval()?.earliest_unix;
+    opts.valid_until_unix = opts
+        .now_unix
+        .checked_add(validity_secs)
+        .ok_or(PublicationTimeError::CalendarRange)?;
+    delegate_device_inner(opts, Some(time))
+}
+
+fn delegate_device_inner(
+    opts: DelegateDeviceOptions,
+    time: Option<&VerifiedPublicationTime>,
 ) -> Result<DelegateDeviceOutput, DelegateDeviceError> {
     // Cheap, doc-independent refusals first — the pre-split order, so a bad
     // window is still reported ahead of a missing document.
@@ -2475,6 +2536,7 @@ pub fn delegate_device(
         &opts.device_pubkey,
         opts.now_unix,
         opts.valid_until_unix,
+        time,
     )?;
 
     atomic_write(
@@ -2488,6 +2550,8 @@ pub fn delegate_device(
 pub enum AdoptDocumentError {
     #[error("io: {0}")]
     Io(#[from] std::io::Error),
+    #[error("publication time: {0}")]
+    PublicationTime(#[from] PublicationTimeError),
     #[error("incoming document decode: {0}")]
     DocumentDecode(String),
     #[error("incoming document does not verify: {0}")]
@@ -2644,6 +2708,7 @@ fn resign_and_store_document(
     own_sk: &SigningKey,
     own_pk: &[u8],
     now_unix: u64,
+    time: Option<&VerifiedPublicationTime>,
 ) -> Result<u16, AdoptDocumentError> {
     let Some(idx) = doc.identity_keys.iter().position(|k| k.pubkey == own_pk) else {
         return Err(AdoptDocumentError::Verify(
@@ -2652,11 +2717,19 @@ fn resign_and_store_document(
     };
     let idx = idx as u16;
     doc.sig_key_idx = idx;
-    doc.issued_at_unix = now_unix;
+    doc.issued_at_unix = if time.is_some() {
+        doc.issued_at_unix.max(now_unix)
+    } else {
+        now_unix
+    };
     let mut doc_msg = Vec::with_capacity(DOC_SIG_CONTEXT.len() + 512);
     doc_msg.extend_from_slice(DOC_SIG_CONTEXT);
     doc_msg.extend_from_slice(&doc.canonical_signing_bytes());
     doc.document_sig = own_sk.sign(&doc_msg).to_bytes().to_vec();
+    if let Some(time) = time {
+        crate::verify::verify_identity_document_at_publication_time(&doc, time)
+            .map_err(|error| AdoptDocumentError::Verify(error.to_string()))?;
+    }
     write_document_and_index(veil_dir, &doc, idx)?;
     Ok(idx)
 }
@@ -2685,12 +2758,63 @@ pub fn adopt_identity_document(
     now_unix: u64,
     valid_until_unix: u64,
 ) -> Result<AdoptOutcome, AdoptDocumentError> {
+    adopt_identity_document_inner(
+        veil_dir,
+        incoming_bytes,
+        master,
+        now_unix,
+        valid_until_unix,
+        None,
+    )
+}
+
+pub fn adopt_identity_document_at_publication_time(
+    veil_dir: &Path,
+    incoming_bytes: &[u8],
+    master: MasterSecret,
+    time: &VerifiedPublicationTime,
+    validity_secs: u64,
+) -> Result<AdoptOutcome, AdoptDocumentError> {
+    let now_unix = time.current_interval()?.earliest_unix;
+    let valid_until_unix = now_unix
+        .checked_add(validity_secs)
+        .ok_or(PublicationTimeError::CalendarRange)?;
+    adopt_identity_document_inner(
+        veil_dir,
+        incoming_bytes,
+        master,
+        now_unix,
+        valid_until_unix,
+        Some(time),
+    )
+}
+
+fn verify_document_for_adoption(
+    doc: &IdentityDocument,
+    now_unix: u64,
+    time: Option<&VerifiedPublicationTime>,
+) -> Result<(), AdoptDocumentError> {
+    match time {
+        Some(time) => crate::verify::verify_identity_document_at_publication_time(doc, time),
+        None => crate::verify::verify_identity_document(doc, now_unix),
+    }
+    .map(|_| ())
+    .map_err(|error| AdoptDocumentError::Verify(error.to_string()))
+}
+
+fn adopt_identity_document_inner(
+    veil_dir: &Path,
+    incoming_bytes: &[u8],
+    master: MasterSecret,
+    now_unix: u64,
+    valid_until_unix: u64,
+    time: Option<&VerifiedPublicationTime>,
+) -> Result<AdoptOutcome, AdoptDocumentError> {
     let incoming = IdentityDocument::decode(incoming_bytes)
         .map_err(|e| AdoptDocumentError::DocumentDecode(e.to_string()))?;
     // Verified BEFORE anything is written. An unverifiable document from a
     // device that is not what the ceremony took it for must not reach disk.
-    crate::verify::verify_identity_document(&incoming, now_unix)
-        .map_err(|e| AdoptDocumentError::Verify(e.to_string()))?;
+    verify_document_for_adoption(&incoming, now_unix, time)?;
 
     // Ahead of the identity comparison, for the reason spelled out in
     // `delegate_into_document`: a hybrid master can never match a node_id
@@ -2732,6 +2856,11 @@ pub fn adopt_identity_document(
             && let Ok(local) = IdentityDocument::decode(&local_bytes)
             && local.node_id == incoming.node_id
         {
+            let revision = if time.is_some() {
+                now_unix.max(incoming.issued_at_unix)
+            } else {
+                now_unix
+            };
             match union_identity_keys(&local, &incoming) {
                 None => {
                     // Nothing new — refresh expiry at most.
@@ -2739,8 +2868,9 @@ pub fn adopt_identity_document(
                     if incoming.valid_until_unix > keep.valid_until_unix {
                         keep.valid_until_unix = incoming.valid_until_unix;
                         let own_sk = SigningKey::from_bytes(own_seed.as_array());
-                        let key_idx =
-                            resign_and_store_document(veil_dir, keep, &own_sk, &own_pk, now_unix)?;
+                        let key_idx = resign_and_store_document(
+                            veil_dir, keep, &own_sk, &own_pk, revision, time,
+                        )?;
                         return Ok(AdoptOutcome::Adopted { key_idx });
                     }
                     let key_idx = keep
@@ -2760,11 +2890,16 @@ pub fn adopt_identity_document(
                         merged.valid_until_unix = incoming.valid_until_unix;
                     }
                     let own_sk = SigningKey::from_bytes(own_seed.as_array());
-                    let key_idx =
-                        resign_and_store_document(veil_dir, merged, &own_sk, &own_pk, now_unix)?;
+                    let key_idx = resign_and_store_document(
+                        veil_dir, merged, &own_sk, &own_pk, revision, time,
+                    )?;
                     return Ok(AdoptOutcome::Adopted { key_idx });
                 }
             }
+        }
+        if let Some(time) = time {
+            verify_device_window_at_publication_time(&incoming, idx as usize, time)
+                .map_err(|error| AdoptDocumentError::Verify(error.to_string()))?;
         }
         write_document_and_index(veil_dir, &incoming, idx)?;
         return Ok(AdoptOutcome::Adopted { key_idx: idx });
@@ -2792,6 +2927,7 @@ pub fn adopt_identity_document(
         &own_pk,
         now_unix,
         valid_until_unix,
+        time,
     )?;
     write_document_and_index(veil_dir, &out.document, out.new_key_idx)?;
     Ok(AdoptOutcome::Delegated {
@@ -2911,6 +3047,26 @@ pub fn revoke_identity_device(
     device_id: &[u8; 32],
     now_unix: u64,
 ) -> Result<bool, AdoptDocumentError> {
+    revoke_identity_device_inner(veil_dir, master, device_id, now_unix, None)
+}
+
+pub fn revoke_identity_device_at_publication_time(
+    veil_dir: &Path,
+    master: MasterSecret,
+    device_id: &[u8; 32],
+    time: &VerifiedPublicationTime,
+) -> Result<bool, AdoptDocumentError> {
+    let now_unix = time.current_interval()?.earliest_unix;
+    revoke_identity_device_inner(veil_dir, master, device_id, now_unix, Some(time))
+}
+
+fn revoke_identity_device_inner(
+    veil_dir: &Path,
+    master: MasterSecret,
+    device_id: &[u8; 32],
+    now_unix: u64,
+    time: Option<&VerifiedPublicationTime>,
+) -> Result<bool, AdoptDocumentError> {
     use veil_proto::identity_document::RevokedDevice;
 
     let doc_path = veil_dir.join(IDENTITY_DOCUMENT_FILE);
@@ -2972,7 +3128,7 @@ pub fn revoke_identity_device(
         .unwrap_err();
     doc.revoked_devices.insert(at, tombstone);
 
-    resign_and_store_document(veil_dir, doc, &own_sk, &own_pk, now_unix)?;
+    resign_and_store_document(veil_dir, doc, &own_sk, &own_pk, now_unix, time)?;
     Ok(true)
 }
 
@@ -3003,10 +3159,35 @@ pub fn adopt_named_identity_document(
     own_identity_sk: &SensitiveBytesN<32>,
     now_unix: u64,
 ) -> Result<AdoptOutcome, AdoptDocumentError> {
+    adopt_named_identity_document_inner(veil_dir, incoming_bytes, own_identity_sk, now_unix, None)
+}
+
+pub fn adopt_named_identity_document_at_publication_time(
+    veil_dir: &Path,
+    incoming_bytes: &[u8],
+    own_identity_sk: &SensitiveBytesN<32>,
+    time: &VerifiedPublicationTime,
+) -> Result<AdoptOutcome, AdoptDocumentError> {
+    let now_unix = time.current_interval()?.earliest_unix;
+    adopt_named_identity_document_inner(
+        veil_dir,
+        incoming_bytes,
+        own_identity_sk,
+        now_unix,
+        Some(time),
+    )
+}
+
+fn adopt_named_identity_document_inner(
+    veil_dir: &Path,
+    incoming_bytes: &[u8],
+    own_identity_sk: &SensitiveBytesN<32>,
+    now_unix: u64,
+    time: Option<&VerifiedPublicationTime>,
+) -> Result<AdoptOutcome, AdoptDocumentError> {
     let incoming = IdentityDocument::decode(incoming_bytes)
         .map_err(|e| AdoptDocumentError::DocumentDecode(e.to_string()))?;
-    crate::verify::verify_identity_document(&incoming, now_unix)
-        .map_err(|e| AdoptDocumentError::Verify(e.to_string()))?;
+    verify_document_for_adoption(&incoming, now_unix, time)?;
 
     let own_sk = SigningKey::from_bytes(own_identity_sk.as_array());
     let own_pk = own_sk.verifying_key().as_bytes().to_vec();
@@ -3039,8 +3220,13 @@ pub fn adopt_named_identity_document(
                 if incoming.valid_until_unix > merged.valid_until_unix {
                     merged.valid_until_unix = incoming.valid_until_unix;
                 }
+                let revision = if time.is_some() {
+                    now_unix.max(incoming.issued_at_unix)
+                } else {
+                    now_unix
+                };
                 let key_idx =
-                    resign_and_store_document(veil_dir, merged, &own_sk, &own_pk, now_unix)?;
+                    resign_and_store_document(veil_dir, merged, &own_sk, &own_pk, revision, time)?;
                 Ok(AdoptOutcome::Adopted { key_idx })
             }
         };
@@ -3071,6 +3257,11 @@ pub fn adopt_named_identity_document(
             "document does not name this device's key".into(),
         ));
     };
+
+    if let Some(time) = time {
+        verify_device_window_at_publication_time(&incoming, idx, time)
+            .map_err(|error| AdoptDocumentError::Verify(error.to_string()))?;
+    }
 
     // The sk file first: a document on disk whose recorded index names a key
     // this directory cannot load is exactly the fail-closed state the

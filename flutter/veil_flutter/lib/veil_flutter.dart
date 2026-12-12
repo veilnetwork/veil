@@ -24,6 +24,7 @@
 /// ```
 library veil_flutter;
 
+export 'src/abi_contract.dart' show veilErrPublicationTimeUnavailable;
 export 'src/background.dart' show VeilBackground, VeilBackgroundRetirement;
 // Debug-only: runtime toggle for the embedded node's slow-inbound-dispatch
 // trace (call-RTT-spike investigation) — driven by the xVeil debug hook.

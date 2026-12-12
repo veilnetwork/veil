@@ -17,7 +17,7 @@
 /// Compare against `veil_abi_contract_hash()` from the loaded library
 /// BEFORE using it. See `native.dart`.
 const String veilAbiContractHash =
-    '4f9642e444f8253ec16c6ad9e3fc7a0611645f5fa99076b5d3cc6bde163b085a';
+    'f4da583b11e8add9b9a460746bc46f8eb49a574ade8e053e806940dc2a1058e4';
 
 // -- Constants lifted from the generated header --------------------------
 
@@ -31,6 +31,8 @@ const int veilErrInvalidArg = -2;
 const int veilErrClosed = -3;
 /// `VEIL_ERR_REENTRANT`
 const int veilErrReentrant = -4;
+/// `VEIL_ERR_PUBLICATION_TIME_UNAVAILABLE`
+const int veilErrPublicationTimeUnavailable = -41;
 /// `VEIL_ERR_TUNNEL_WORKERS_STRANDED`
 const int veilErrTunnelWorkersStranded = -23;
 /// `VEIL_MAX_DATA_LEN`

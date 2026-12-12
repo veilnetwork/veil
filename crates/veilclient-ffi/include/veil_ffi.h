@@ -67,6 +67,11 @@
 #define VEIL_ERR_REENTRANT -4
 
 /**
+ * No usable authenticated publication time is currently available.
+ */
+#define VEIL_ERR_PUBLICATION_TIME_UNAVAILABLE -41
+
+/**
  * Returned when too many runtime threads from previous tunnels never came
  * back, so starting another would strand more.
  *
@@ -2554,6 +2559,30 @@ int veil_delegate_device_zeroize(const uint8_t *credential,
 
 #if defined(VEIL_FFI_NODE_EMBEDDED)
 /**
+ * Certify a device key using the pinned publication witnesses.
+ * Run on a worker thread. Failure to obtain a quorum leaves the document intact.
+ *
+ * # Safety
+ * In addition to the requirements of [`veil_delegate_device_zeroize`],
+ * `configuration` must be readable for `configuration_len` bytes.
+ */
+
+int veil_delegate_device_at_publication_time_zeroize(const uint8_t *credential,
+                                                     uintptr_t credential_len,
+                                                     uint8_t *secret,
+                                                     uintptr_t secret_len,
+                                                     const uint8_t *veil_dir,
+                                                     uintptr_t veil_dir_len,
+                                                     const uint8_t *device_pubkey,
+                                                     uintptr_t device_pubkey_len,
+                                                     const uint8_t *configuration,
+                                                     uintptr_t configuration_len,
+                                                     char **err_out)
+;
+#endif
+
+#if defined(VEIL_FFI_NODE_EMBEDDED)
+/**
  * When THIS device's delegation runs out, in Unix seconds.
  *
  * The one question a host needs to answer both of its own: whether to renew
@@ -2677,6 +2706,33 @@ int veil_adopt_identity_document_named_zeroize(uint8_t *config_toml,
 
 #if defined(VEIL_FFI_NODE_EMBEDDED)
 /**
+ * Adopt a signed identity document using pinned publication witnesses.
+ * With `allow_append`, try the supplied classic master (or the config key)
+ * before trying the named-device path with the config key. One witness
+ * interval covers both attempts. Call on a worker thread.
+ *
+ * # Safety
+ * `config_toml` is NULL or writable for its length, `master_sk` is NULL or
+ * writable for 32 bytes. Both are wiped before returning. Other input
+ * pointers must be readable for their lengths, `err_out` a writable slot.
+ */
+
+int veil_adopt_identity_document_at_publication_time_zeroize(uint8_t *config_toml,
+                                                             uintptr_t config_toml_len,
+                                                             uint8_t *master_sk,
+                                                             uint8_t allow_append,
+                                                             const uint8_t *veil_dir,
+                                                             uintptr_t veil_dir_len,
+                                                             const uint8_t *document,
+                                                             uintptr_t document_len,
+                                                             const uint8_t *configuration,
+                                                             uintptr_t configuration_len,
+                                                             char **err_out)
+;
+#endif
+
+#if defined(VEIL_FFI_NODE_EMBEDDED)
+/**
  * Revoke a device's key from the identity document, with the master derived
  * from `phrase`. The cryptographic half of device revocation: the group
  * membership half already exists, but the document kept VOUCHING for the
@@ -2733,6 +2789,30 @@ int veil_revoke_identity_device_zeroize(const uint8_t *credential,
                                         const uint8_t *device_id,
                                         uint8_t *changed_out,
                                         char **err_out)
+;
+#endif
+
+#if defined(VEIL_FFI_NODE_EMBEDDED)
+/**
+ * Retire a device key using the pinned publication witnesses.
+ * Run on a worker thread. Failure to obtain a quorum leaves the document intact.
+ *
+ * # Safety
+ * In addition to the requirements of [`veil_revoke_identity_device_zeroize`],
+ * `configuration` must be readable for `configuration_len` bytes.
+ */
+
+int veil_revoke_identity_device_at_publication_time_zeroize(const uint8_t *credential,
+                                                            uintptr_t credential_len,
+                                                            uint8_t *secret,
+                                                            uintptr_t secret_len,
+                                                            const uint8_t *veil_dir,
+                                                            uintptr_t veil_dir_len,
+                                                            const uint8_t *device_id,
+                                                            uint8_t *changed_out,
+                                                            const uint8_t *configuration,
+                                                            uintptr_t configuration_len,
+                                                            char **err_out)
 ;
 #endif
 
