@@ -22,6 +22,8 @@ use veil_session::SessionTxRegistry;
 use veil_dht::KademliaService;
 use veil_observability::NodeLogger;
 
+use veil_identity::publication_time::PublicationTimeError;
+use veil_identity::publication_time_transport::PublicationTimeSource;
 use veil_identity::sovereign::SovereignIdentity;
 
 impl crate::runtime::NodeRuntime {
@@ -79,7 +81,11 @@ impl crate::runtime::NodeRuntime {
         super::identity_publish::publish_sovereign_identity(
             &sov,
             &self.dht,
-            &self.identity.mlkem_keys,
+            DelegatedKeyPublication {
+                mlkem_keys: &self.identity.mlkem_keys,
+                relay_x25519_pk: self.anonymity_x25519_pk(),
+                publication_time: self.identity.publication_time.as_deref(),
+            },
             &dir,
             // Sessions exist by the time a host merges anything, so replicate —
             // a local-only publish is a record no peer can resolve.
@@ -152,6 +158,97 @@ pub(crate) fn full_registry(
     sov.build_and_sign_registry(sov.registry_version(), sov.all_instance_entries())
 }
 
+pub(super) struct DelegatedKeyPublication<'a> {
+    pub mlkem_keys: &'a veil_e2e::MlKemSeedRing,
+    pub relay_x25519_pk: Option<[u8; 32]>,
+    pub publication_time: Option<&'a PublicationTimeSource>,
+}
+
+/// Signs both delegated key records from the same clock reading. Returns
+/// whether the local ML-KEM publication succeeded. A missing witness quorum
+/// is separate so the periodic publisher can retry without a network event.
+pub(super) async fn publish_delegated_keys(
+    sov: &SovereignIdentity,
+    keys: DelegatedKeyPublication<'_>,
+    publisher: &crate::identity_local::publisher_dht::DhtBackedPublisher,
+    logger: &NodeLogger,
+) -> Result<bool, PublicationTimeError> {
+    let from = match keys.publication_time {
+        Some(source) => {
+            let interval = source.current().await?.current_interval()?;
+            let doc = &sov.document;
+            let key = &doc.identity_keys[sov.sig_key_idx as usize];
+            let valid_from = doc.issued_at_unix.max(key.valid_from_unix);
+            let valid_until = doc.valid_until_unix.min(key.valid_until_unix);
+            if interval.earliest_unix < valid_from || interval.latest_unix > valid_until {
+                logger.warn(
+                    "node.sovereign_identity.key_certificate_window",
+                    "delegation does not cover the verified publication time interval",
+                );
+                return Ok(false);
+            }
+            interval.earliest_unix
+        }
+        None => veil_util::unix_secs_now_u64(),
+    };
+    let until = from.saturating_add(30 * 86_400);
+    let (kem, ratchet) = keys.mlkem_keys.current_public_keys();
+    let relay_record = keys
+        .relay_x25519_pk
+        .map(|relay| sov.sign_relay_key(relay.to_vec(), from, until, 1));
+    let kem_published = match sov.sign_mlkem_cert(kem.to_vec(), ratchet, from, until, 1) {
+        Ok(cert) => match veil_identity::publish::publish_mlkem_cert(&cert, publisher).await {
+            Ok(()) => {
+                logger.info(
+                    "node.sovereign_identity.mlkem_cert_published",
+                    format!(
+                        "node_id={} instance_id={} cert_version={} advertises ratchet_pk={} ek={}",
+                        veil_util::bytes_to_hex(sov.node_id()),
+                        veil_util::bytes_to_hex(&sov.active_instance_id()),
+                        cert.cert_version,
+                        veil_util::bytes_to_hex(&ratchet[..4]),
+                        veil_util::bytes_to_hex(&kem[..4]),
+                    ),
+                );
+                true
+            }
+            Err(error) => {
+                logger.warn(
+                    "node.sovereign_identity.mlkem_cert_publish_failed",
+                    error.to_string(),
+                );
+                false
+            }
+        },
+        Err(error) => {
+            logger.warn(
+                "node.sovereign_identity.mlkem_cert_sign_failed",
+                error.to_string(),
+            );
+            false
+        }
+    };
+    if let Some(record) = relay_record {
+        match record {
+            Ok(record) => {
+                if let Err(error) =
+                    veil_identity::publish::publish_relay_key(&record, publisher).await
+                {
+                    logger.warn(
+                        "node.sovereign_identity.relay_key_publish_failed",
+                        error.to_string(),
+                    );
+                }
+            }
+            Err(error) => logger.warn(
+                "node.sovereign_identity.relay_key_sign_failed",
+                error.to_string(),
+            ),
+        }
+    }
+    Ok(kem_published)
+}
+
 /// Publish [`sov`]'s document, instance registry, ML-KEM certificate and any
 /// persisted name claims.
 ///
@@ -160,7 +257,7 @@ pub(crate) fn full_registry(
 pub(crate) async fn publish_sovereign_identity(
     sov: &SovereignIdentity,
     dht: &Arc<KademliaService>,
-    mlkem_keys: &Arc<veil_e2e::MlKemSeedRing>,
+    keys: DelegatedKeyPublication<'_>,
     veil_dir_path: &std::path::Path,
     // Present once sessions exist: without it the records are written to THIS
     // node's shard only and no peer ever sees them. The boot-time call passes
@@ -233,60 +330,11 @@ pub(crate) async fn publish_sovereign_identity(
         ),
     }
 
-    // per-instance ML-KEM cert — binds this node's
-    // ML-KEM-768 encapsulation key (already loaded or generated
-    // at startup into `mlkem_ek`) to the active identity subkey.
-    // Peers resolving this identity can E2E-encrypt toward
-    // `(node_id, instance_id)` without a separate X3DH-style
-    // prekey fetch. `cert_version = 1` for MVP (parallels
-    // `reg_version` above — future persist + bump). Validity
-    // window: 30 days from startup, per spec.
-    let cert_valid_from = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|d| d.as_secs())
-        .unwrap_or(0);
-    let cert_valid_until = cert_valid_from + 30 * 86_400;
-    match sov.sign_mlkem_cert(
-        mlkem_keys.current_ek().to_vec(),
-        mlkem_keys.current_ratchet_pk(),
-        cert_valid_from,
-        cert_valid_until,
-        1,
-    ) {
-        Ok(cert) => {
-            match veil_identity::publish::publish_mlkem_cert(&cert, &publisher).await {
-                Ok(()) => logger.info(
-                    "node.sovereign_identity.mlkem_cert_published",
-                    format!(
-                        "node_id={} instance_id={} cert_version={} \
-                             advertises ratchet_pk={} ek={}",
-                        veil_util::bytes_to_hex(sov.node_id()),
-                        veil_util::bytes_to_hex(&sov.active_instance_id()),
-                        cert.cert_version,
-                        // What a peer will seal to. Printed so it can be
-                        // compared against what this node still HOLDS: if
-                        // they differ, every peer working from this record
-                        // is sealing to a key we cannot answer.
-                        veil_util::bytes_to_hex(&mlkem_keys.current_ratchet_pk()[..4]),
-                        veil_util::bytes_to_hex(&mlkem_keys.current_ek()[..4]),
-                    ),
-                ),
-                Err(e) => logger.warn(
-                    "node.sovereign_identity.mlkem_cert_publish_failed",
-                    format!(
-                        "node_id={} — ML-KEM cert DHT publish failed: {e}",
-                        veil_util::bytes_to_hex(sov.node_id()),
-                    ),
-                ),
-            }
-        }
-        Err(e) => logger.warn(
-            "node.sovereign_identity.mlkem_cert_sign_failed",
-            format!(
-                "node_id={} — ML-KEM cert signing failed: {e}",
-                veil_util::bytes_to_hex(sov.node_id()),
-            ),
-        ),
+    if let Err(error) = publish_delegated_keys(sov, keys, &publisher, logger).await {
+        logger.warn(
+            "node.sovereign_identity.publication_time_unavailable",
+            error.to_string(),
+        );
     }
 
     // publish any persisted NameClaim files the user

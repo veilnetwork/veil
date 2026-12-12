@@ -196,6 +196,15 @@ impl MlKemSeedRing {
         *x25519_dalek::PublicKey::from(&x25519_dalek::StaticSecret::from(*sk)).as_bytes()
     }
 
+    /// Snapshot the two keys carried by one certificate under a single read.
+    pub fn current_public_keys(&self) -> ([u8; EK_BYTES], [u8; 32]) {
+        let state = self.read();
+        let ratchet_sk = veil_crypto::identity::derive_ratchet_x25519_sk(state.seed.as_array());
+        let ratchet_pk =
+            x25519_dalek::PublicKey::from(&x25519_dalek::StaticSecret::from(*ratchet_sk));
+        (state.ek, *ratchet_pk.as_bytes())
+    }
+
     /// Every ratchet secret a peer could still have addressed a first message
     /// to, current first, then retired newest-first.
     ///
@@ -420,7 +429,9 @@ mod tests {
         let r = ring(0x11);
         r.rotate(1_000, 1, [0x22; DK_SEED_BYTES], [0x22; EK_BYTES], OVERLAP)
             .expect("advancing epoch with a full overlap");
-        assert_eq!(r.current_ek(), [0x22u8; EK_BYTES]);
+        let (ek, ratchet) = r.current_public_keys();
+        assert_eq!(ek, [0x22u8; EK_BYTES]);
+        assert_eq!(ratchet, r.current_ratchet_pk());
         assert_eq!(*r.current_seed(), [0x22u8; DK_SEED_BYTES]);
         assert_eq!(r.epoch(), 1);
     }

@@ -190,6 +190,7 @@ impl NodeRuntime {
         let mut shutdown = shutdown.subscribe();
         let veil_dir = self.identity_dir.clone();
         let logger = Arc::clone(&self.logger);
+        let republish = Arc::clone(&self.mlkem_republish_now);
         let handle = tokio::spawn(async move {
             let mut tick = tokio::time::interval(Duration::from_secs(60));
             tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
@@ -238,6 +239,7 @@ impl NodeRuntime {
                     Some(&time),
                 ) {
                     cell.set(reissued);
+                    republish.notify_one();
                 }
                 if let (Some(current), Some(elapsed)) = (cell.get(), elapsed) {
                     let valid_until = current.document.valid_until_unix;

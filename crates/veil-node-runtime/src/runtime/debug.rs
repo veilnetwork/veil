@@ -159,31 +159,19 @@ impl NodeRuntime {
         let Ok(sov) = veil_identity::sovereign::SovereignIdentity::load_from_dir(&veil_dir) else {
             return Ok(());
         };
-        let sov = Arc::new(sov);
-        let publisher =
-            crate::identity_local::publisher_dht::DhtBackedPublisher::new(Arc::clone(&self.dht));
-        let _ = veil_identity::publish::publish_identity_document(&sov.document, &publisher).await;
-        let registry = super::identity_publish::full_registry(&sov);
-        let _ = veil_identity::publish::publish_instance_registry(&registry, &publisher).await;
-        let cert_valid_from = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map(|d| d.as_secs())
-            .unwrap_or(0);
-        if let Ok(cert) = sov.sign_mlkem_cert(
-            self.identity.mlkem_keys.current_ek().to_vec(),
-            self.identity.mlkem_keys.current_ratchet_pk(),
-            cert_valid_from,
-            cert_valid_from + 30 * 86_400,
-            1,
-        ) {
-            let _ = veil_identity::publish::publish_mlkem_cert(&cert, &publisher).await;
-        }
-        let veil_dir = self.identity_dir.clone();
-        if let Ok(claims) = veil_identity::sovereign::load_persisted_name_claims(&veil_dir) {
-            for claim in &claims {
-                let _ = veil_identity::publish::publish_name_claim(claim, &publisher).await;
-            }
-        }
+        super::identity_publish::publish_sovereign_identity(
+            &sov,
+            &self.dht,
+            super::identity_publish::DelegatedKeyPublication {
+                mlkem_keys: &self.identity.mlkem_keys,
+                relay_x25519_pk: self.anonymity_x25519_pk(),
+                publication_time: self.identity.publication_time.as_deref(),
+            },
+            &veil_dir,
+            None,
+            &self.logger,
+        )
+        .await;
         Ok(())
     }
 

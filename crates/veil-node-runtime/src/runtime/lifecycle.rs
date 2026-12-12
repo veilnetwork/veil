@@ -874,7 +874,11 @@ impl NodeRuntime {
             super::identity_publish::publish_sovereign_identity(
                 &sov,
                 &self.dht,
-                &self.identity.mlkem_keys,
+                super::identity_publish::DelegatedKeyPublication {
+                    mlkem_keys: &self.identity.mlkem_keys,
+                    relay_x25519_pk: self.anonymity_x25519_pk(),
+                    publication_time: self.identity.publication_time.as_deref(),
+                },
                 &self.identity_dir,
                 Some((
                     &self.session_tx_registry,

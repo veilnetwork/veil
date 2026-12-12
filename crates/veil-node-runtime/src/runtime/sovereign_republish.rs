@@ -156,7 +156,8 @@ impl NodeRuntime {
         // MlKemCert republish needs the node's own ML-KEM ek to re-sign
         // with a fresh validity window each tick.
         let mlkem_keys = Arc::clone(&self.identity.mlkem_keys);
-        // Poked by `spawn_mlkem_rotation_task`; see the select arm below.
+        let publication_time = self.identity.publication_time.clone();
+        // Rotation, delegation renewal and wake recovery request a refresh.
         let mlkem_republish_now = Arc::clone(&self.mlkem_republish_now);
         // RelayKeyRecord republish: only relay-capable nodes have an anonymity
         // X25519 keypair to advertise (`None` for non-relays — we skip the
@@ -260,8 +261,9 @@ impl NodeRuntime {
                                 // Read the current keys after the awaited lookup: a
                                 // rotation may have completed while it was pending.
                                 // Compare full keys, not abbreviated log labels.
-                                let agree = c.ratchet_x25519_pk == ring.current_ratchet_pk()
-                                    && c.mlkem_ek.as_slice() == ring.current_ek().as_slice();
+                                let (kem, ratchet) = ring.current_public_keys();
+                                let agree = c.ratchet_x25519_pk == ratchet
+                                    && c.mlkem_ek.as_slice() == kem.as_slice();
                                 // The resolver can answer from the local mirror or
                                 // remembered certificates. This is a local
                                 // consistency check, NOT a remote storage receipt.
@@ -398,6 +400,7 @@ impl NodeRuntime {
                 const PLACEMENT_COALESCE: Duration = Duration::from_millis(100);
                 const PLACEMENT_RETRY: Duration = Duration::from_secs(1);
                 let mut next_publish_reason = "warmup";
+                let mut witness_retry_delay = Duration::from_secs(30);
                 // A session may predate subscription during startup/reload.
                 if !sessions_for_first_publish
                     .read()
@@ -414,15 +417,10 @@ impl NodeRuntime {
                         Ok(_) = shutdown_rx.changed() => {
                             if *shutdown_rx.borrow() { break; }
                         }
-                        // The ML-KEM mailbox key just rotated. Every branch that
-                        // republishes the `MlKemCert` lives in the interval arm
-                        // below, so rather than duplicate it, pull that arm
-                        // forward — the next loop turn takes it immediately and
-                        // re-signs the cert around whatever `mlkem_keys` now
-                        // holds. Until it does, the node is advertising an EK it
-                        // has already replaced.
+                        // Refresh the bundle immediately after a requested
+                        // key, delegation or connectivity change.
                         _ = mlkem_republish_now.notified() => {
-                            next_publish_reason = "key_rotation";
+                            next_publish_reason = "requested";
                             interval.reset_immediately();
                         }
                         _ = first_network_tick.tick(), if first_network_publish_pending => {
@@ -665,99 +663,28 @@ impl NodeRuntime {
                                     ),
                                 ),
                             }
-                            // MlKemCert — rebuild with fresh validity
-                            // window on each tick so the cert's
-                            // `valid_until` rolls forward (30 days from
-                            // now). Same `cert_version = 1` for MVP.
-                            let cert_valid_from = std::time::SystemTime::now()
-                                .duration_since(std::time::UNIX_EPOCH)
-                                .map(|d| d.as_secs())
-                                .unwrap_or(0);
-                            match sov.sign_mlkem_cert(
-                                mlkem_keys.current_ek().to_vec(),
-                                mlkem_keys.current_ratchet_pk(),
-                                cert_valid_from,
-                                cert_valid_from + 30 * 86_400,
-                                1,
-                            ) {
-                                Ok(cert) => {
-                                    if let Err(e) =
-                                        veil_identity::publish::publish_mlkem_cert(
-                                            &cert, &publisher,
-                                        ).await
-                                    {
-                                        logger.warn(
-                                            "node.sovereign_identity.mlkem_cert_republish_failed",
-                                            format!(
-                                                "node_id={} — ML-KEM cert republish failed: {e}",
-                                                veil_util::bytes_to_hex(sov.node_id()),
-                                            ),
-                                        );
-                                    } else {
-                                        local_written |= 4;
-                                        logger.debug(
-                                            "node.sovereign_identity.mlkem_cert_republished",
-                                            format!(
-                                                "node_id={} cert_version={}",
-                                                veil_util::bytes_to_hex(sov.node_id()),
-                                                cert.cert_version,
-                                            ),
-                                        );
-                                    }
+                            let witness_unavailable = match super::identity_publish::publish_delegated_keys(
+                                &sov,
+                                super::identity_publish::DelegatedKeyPublication {
+                                    mlkem_keys: &mlkem_keys,
+                                    relay_x25519_pk,
+                                    publication_time: publication_time.as_deref(),
+                                },
+                                &publisher, &logger,
+                            ).await {
+                                Ok(true) => {
+                                    local_written |= 4;
+                                    false
                                 }
-                                Err(e) => logger.warn(
-                                    "node.sovereign_identity.mlkem_cert_sign_failed",
-                                    format!(
-                                        "node_id={} — ML-KEM cert sign failed: {e}",
-                                        veil_util::bytes_to_hex(sov.node_id()),
-                                    ),
-                                ),
-                            }
-
-                            // RelayKeyRecord — only relay-capable nodes have an
-                            // anonymity X25519 key to advertise. Rebuilt each
-                            // tick with a fresh 30-day validity window so a
-                            // resolver always sees an unexpired record; keyed by
-                            // node_id, so the put replaces the prior slot.
-                            if let Some(relay_pk) = relay_x25519_pk {
-                                match sov.sign_relay_key(
-                                    relay_pk.to_vec(),
-                                    cert_valid_from,
-                                    cert_valid_from + 30 * 86_400,
-                                    1,
-                                ) {
-                                    Ok(record) => {
-                                        if let Err(e) =
-                                            veil_identity::publish::publish_relay_key(
-                                                &record, &publisher,
-                                            ).await
-                                        {
-                                            logger.warn(
-                                                "node.sovereign_identity.relay_key_republish_failed",
-                                                format!(
-                                                    "node_id={} — relay-key republish failed: {e}",
-                                                    veil_util::bytes_to_hex(sov.node_id()),
-                                                ),
-                                            );
-                                        } else {
-                                            logger.debug(
-                                                "node.sovereign_identity.relay_key_republished",
-                                                format!(
-                                                    "node_id={} relay_x25519 advertised",
-                                                    veil_util::bytes_to_hex(sov.node_id()),
-                                                ),
-                                            );
-                                        }
-                                    }
-                                    Err(e) => logger.warn(
-                                        "node.sovereign_identity.relay_key_sign_failed",
-                                        format!(
-                                            "node_id={} — relay-key sign failed: {e}",
-                                            veil_util::bytes_to_hex(sov.node_id()),
-                                        ),
-                                    ),
+                                Ok(false) => false,
+                                Err(error) => {
+                                    logger.warn(
+                                        "node.sovereign_identity.publication_time_unavailable",
+                                        error.to_string(),
+                                    );
+                                    true
                                 }
-                            }
+                            };
 
                             // Persisted NameClaims — re-scan every tick
                             // so newly-claimed names published via CLI
@@ -847,7 +774,11 @@ impl NodeRuntime {
                                     ],
                                     MOBILE_WARMUP_MIN_REPLICAS,
                                 );
-                            let next_period = if warmup_republishes_left > 0
+                            let next_period = if witness_unavailable {
+                                let retry = witness_retry_delay;
+                                witness_retry_delay = (retry * 2).min(Duration::from_secs(300));
+                                retry
+                            } else if warmup_republishes_left > 0
                                 && contacts < WARMUP_HEALTHY_CONTACTS
                                 && !mobile_placement_ready
                             {
@@ -860,7 +791,12 @@ impl NodeRuntime {
                                     TARGET_ROUTING_TABLE_DENSITY,
                                 )
                             };
-                            next_publish_reason = if next_period == WARMUP_REPUBLISH_PERIOD {
+                            if !witness_unavailable {
+                                witness_retry_delay = Duration::from_secs(30);
+                            }
+                            next_publish_reason = if witness_unavailable {
+                                "publication_time_retry"
+                            } else if next_period == WARMUP_REPUBLISH_PERIOD {
                                 "warmup"
                             } else {
                                 "scheduled"

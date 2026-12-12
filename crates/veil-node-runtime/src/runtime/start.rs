@@ -719,32 +719,6 @@ impl NodeRuntime {
         // handshake) hold the same `Arc` — no double init.
         let shared_session_registry = Arc::new(Mutex::new(veil_session::SessionRegistry::new()));
 
-        // one-shot sovereign-identity publish at startup.
-        // When this node was provisioned with an IdentityDocument
-        // publish it — plus its single-entry `InstanceRegistry` —
-        // to the local DHT shard so peers walking the DHT keyspace
-        // can retrieve the signed records without going through the
-        // legacy node_id-keyed path. Scheduled periodic republish
-        // (every 6h) + on-change republish (rotate/revoke) are the
-        // remaining plumbing steps — this one-shot covers the common
-        // case of a freshly-started node being immediately queryable.
-        // Runs before any outbound session so the first handshake
-        // that triggers a resolver query finds the document.
-        if let Some(ref sov) = sovereign_identity {
-            // Also re-run whenever the identity in force CHANGES — see
-            // [`identity_publish`] for the promotion that used to leave the
-            // DHT holding a placeholder's records.
-            crate::runtime::identity_publish::publish_sovereign_identity(
-                sov,
-                &dht,
-                &mlkem_keys,
-                &veil_dir_path,
-                // No peers yet at boot — this one is local-only by design.
-                None,
-                &logger,
-            )
-            .await;
-        }
         // create congestion monitor once; shared with dispatcher and runtime.
         let shared_congestion_monitor = Arc::new(veil_congestion::CongestionMonitor::new(
             config.capacity.clone(),
@@ -828,49 +802,25 @@ impl NodeRuntime {
                 None
             };
 
-        // One-shot relay-key publish at startup. If this node has an anonymity
-        // X25519 key (relay_capable / receive_anonymous / onion_service), publish
-        // a signed `RelayKeyRecord` so peers can resolve its relay X25519 by
-        // node_id alone (e.g. to advertise it as an always-on mailbox host). The
-        // 6h republish task refreshes it; this one-shot makes it resolvable
-        // immediately, mirroring the identity/registry/mlkem one-shots above.
-        if let (Some(sov), Some(relay_sk)) =
-            (&sovereign_identity, &anonymity_x25519_sk_for_dispatcher)
-        {
-            let relay_pk = x25519_dalek::PublicKey::from(relay_sk.as_ref()).to_bytes();
-            let publisher =
-                crate::identity_local::publisher_dht::DhtBackedPublisher::new(Arc::clone(&dht));
-            let now = std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .map(|d| d.as_secs())
-                .unwrap_or(0);
-            match sov.sign_relay_key(relay_pk.to_vec(), now, now + 30 * 86_400, 1) {
-                Ok(rec) => {
-                    match veil_identity::publish::publish_relay_key(&rec, &publisher).await {
-                        Ok(()) => logger.info(
-                            "node.sovereign_identity.relay_key_published",
-                            format!(
-                                "node_id={} relay_x25519 advertised",
-                                veil_util::bytes_to_hex(sov.node_id()),
-                            ),
-                        ),
-                        Err(e) => logger.warn(
-                            "node.sovereign_identity.relay_key_publish_failed",
-                            format!(
-                                "node_id={} — relay-key DHT publish failed: {e}",
-                                veil_util::bytes_to_hex(sov.node_id()),
-                            ),
-                        ),
-                    }
-                }
-                Err(e) => logger.warn(
-                    "node.sovereign_identity.relay_key_sign_failed",
-                    format!(
-                        "node_id={} — relay-key signing failed: {e}",
-                        veil_util::bytes_to_hex(sov.node_id()),
-                    ),
-                ),
-            }
+        // Publish the full local bundle before the first outbound session so
+        // a peer can resolve the document, instance and both delegated keys.
+        if let Some(sov) = &sovereign_identity {
+            let relay_x25519_pk = anonymity_x25519_sk_for_dispatcher
+                .as_deref()
+                .map(|secret| x25519_dalek::PublicKey::from(secret).to_bytes());
+            super::identity_publish::publish_sovereign_identity(
+                sov,
+                &dht,
+                super::identity_publish::DelegatedKeyPublication {
+                    mlkem_keys: &mlkem_keys,
+                    relay_x25519_pk,
+                    publication_time: publication_time.as_deref(),
+                },
+                &veil_dir_path,
+                None,
+                &logger,
+            )
+            .await;
         }
         //.4 P2: open mailbox if operator
         // opted in. Storage lives at `<veil_dir>/mailbox/blobs.db`

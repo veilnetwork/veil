@@ -2568,7 +2568,9 @@ async fn applied_publication_time_is_used_at_the_live_listener() {
 #[tokio::test(flavor = "current_thread")]
 async fn standalone_issuance_and_maintenance_use_witnessed_time() {
     use veil_cfg::sovereign_flow::{IDENTITY_DOCUMENT_FILE, save_standalone_identity_to_dir};
+    use veil_identity::mlkem_fanout::{verify_mlkem_cert, verify_relay_key};
     use veil_proto::identity_document::{DELEGATION_VALIDITY_SECS, IdentityDocument};
+    use veil_proto::{mlkem_cert::MlKemKeyCert, relay_key::RelayKeyRecord};
 
     let local_now = veil_util::unix_secs_now_u64();
     let ten_years = 3650 * 86_400;
@@ -2588,6 +2590,7 @@ async fn standalone_issuance_and_maintenance_use_witnessed_time() {
         config.peers.clear();
         config.global.builtin_seed_policy = veil_cfg::BuiltinSeedPolicy::Never;
         config.global.meeting_points = veil_cfg::MeetingPoints::Only(Vec::new());
+        config.anonymity.receive_anonymous = true;
         config.publication_time = Some(source);
         veil_cfg::save_config(&path, &config).unwrap();
         if renewal {
@@ -2626,11 +2629,99 @@ async fn standalone_issuance_and_maintenance_use_witnessed_time() {
             issued.node_id(),
             runtime.identity.local_identity.node_id.as_bytes()
         );
+        let kem_key = MlKemKeyCert::dht_key(issued.node_id(), &issued.active_instance_id());
+        let relay_key = RelayKeyRecord::dht_key(issued.node_id());
+        let bundle = || {
+            let kem = MlKemKeyCert::decode(&runtime.dht.get_local(&kem_key)?).ok()?;
+            let relay = RelayKeyRecord::decode(&runtime.dht.get_local(&relay_key)?).ok()?;
+            (kem.valid_until_unix == issued.document.valid_until_unix
+                && relay.valid_until_unix == issued.document.valid_until_unix)
+                .then_some((kem, relay))
+        };
+        let (kem, relay) = if renewal {
+            timeout(Duration::from_secs(8), async {
+                loop {
+                    if let Some(keys) = bundle() {
+                        break keys;
+                    }
+                    sleep(Duration::from_millis(10)).await;
+                }
+            })
+            .await
+            .expect("renewal republished both delegated keys")
+        } else {
+            bundle().expect("cold start published both delegated keys")
+        };
+        assert!(verify_mlkem_cert(&kem, &issued.document, local_now).is_err());
+        assert!(verify_relay_key(&relay, &issued.document, local_now).is_err());
+        let verified_kem = verify_mlkem_cert(&kem, &issued.document, witnessed_now + 10).unwrap();
+        let verified_relay =
+            verify_relay_key(&relay, &issued.document, witnessed_now + 10).unwrap();
+        let (local_kem, local_ratchet) = runtime.identity.mlkem_keys.current_public_keys();
+        assert_eq!(verified_kem.mlkem_pubkey.as_slice(), local_kem);
+        assert_eq!(verified_kem.ratchet_x25519_pubkey, local_ratchet);
+        assert_eq!(Some(verified_relay.pk), runtime.anonymity_x25519_pk());
         while let Some(joined) = servers.join_next().await {
             joined.unwrap();
         }
         runtime.stop().await.unwrap();
     }
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn delegated_key_publication_requires_a_configured_witness_quorum() {
+    use veil_cfg::sovereign_flow::save_standalone_identity_to_dir;
+    use veil_proto::identity_document::{DELEGATION_VALIDITY_SECS, IdentityDocument};
+    use veil_proto::{mlkem_cert::MlKemKeyCert, relay_key::RelayKeyRecord};
+
+    let now = veil_util::unix_secs_now_u64();
+    let (source, mut servers) = publication_time_fixture([now - 3600, now, now + 3600]).await;
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("node.toml");
+    let mut config = runtime_config_with_listen();
+    config.peers.clear();
+    config.global.builtin_seed_policy = veil_cfg::BuiltinSeedPolicy::Never;
+    config.global.meeting_points = veil_cfg::MeetingPoints::Only(Vec::new());
+    config.anonymity.receive_anonymous = true;
+    config.publication_time = Some(source);
+    veil_cfg::save_config(&path, &config).unwrap();
+    let seed = veil_util::sensitive_bytes::SensitiveBytesN::from_bytes(
+        super::load_signing_key(&config).unwrap().to_bytes(),
+    );
+    save_standalone_identity_to_dir(
+        dir.path(),
+        &seed,
+        now - 60,
+        now + DELEGATION_VALIDITY_SECS - 60,
+    )
+    .unwrap();
+    let mut runtime = NodeRuntime::start(&path, true).await.unwrap();
+    let sov = runtime.identity.sovereign_identity.get().unwrap();
+    assert!(
+        runtime
+            .dht
+            .get_local(&IdentityDocument::dht_key(sov.node_id()))
+            .is_some()
+    );
+    assert!(
+        runtime
+            .dht
+            .get_local(&MlKemKeyCert::dht_key(
+                sov.node_id(),
+                &sov.active_instance_id()
+            ))
+            .is_none()
+    );
+    assert!(
+        runtime
+            .dht
+            .get_local(&RelayKeyRecord::dht_key(sov.node_id()))
+            .is_none()
+    );
+    while let Some(joined) = servers.join_next().await {
+        joined.unwrap();
+    }
+    runtime.stop().await.unwrap();
 }
 
 #[tokio::test(flavor = "current_thread")]
