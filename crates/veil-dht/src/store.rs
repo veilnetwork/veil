@@ -210,6 +210,25 @@ pub trait ColdBackend: Send + Sync + std::fmt::Debug {
         put
     }
 
+    /// Persist the original local elapsed age alongside the compatible
+    /// calendar stamp. Backends without same-boot evidence keep the existing
+    /// wall projection; the durable one can preserve age across a restart.
+    fn put_with_elapsed_age(
+        &mut self,
+        key: [u8; 32],
+        value: Vec<u8>,
+        origin: Option<[u8; 32]>,
+        unix_now: u64,
+        age: Duration,
+    ) -> ColdPut {
+        self.put_with_side(
+            key,
+            value,
+            origin,
+            Some(unix_now.saturating_sub(age.as_secs())),
+        )
+    }
+
     /// Forget `key`'s origin, when the value it described is gone.
     fn forget_origin(&mut self, _key: &[u8; 32]) {}
 
@@ -247,6 +266,18 @@ pub trait ColdBackend: Send + Sync + std::fmt::Debug {
     /// every row had before this existed.
     fn first_seen_all(&self) -> Option<Vec<([u8; 32], u64)>> {
         None
+    }
+
+    /// Restore elapsed age from the strongest local evidence the backend
+    /// has. The compatibility implementation uses the original calendar
+    /// records. A durable implementation can stream without allocating a
+    /// duplicate vector of all first-seen rows.
+    fn visit_first_seen_ages(&self, unix_now: u64, visitor: &mut dyn FnMut([u8; 32], Duration)) {
+        if let Some(rows) = self.first_seen_all() {
+            for (key, stamped) in rows {
+                visitor(key, Duration::from_secs(unix_now.saturating_sub(stamped)));
+            }
+        }
     }
 
     /// Whether this backend persists across a process restart (disk-backed).
@@ -416,6 +447,9 @@ pub mod rocks {
     /// the reverse suffix and treat the 72-byte keys
     /// as removable leftovers. Values and the old timestamp index survive a
     /// downgrade; the next new open validates or rebuilds the order.
+    /// A separately optional local-age suffix follows the sequence. Legacy
+    /// first-seen rows keep their exact eight-byte format, including on
+    /// downgrade; no local age is ever interpreted as a signed timestamp.
     const CF_KEY_TS: &str = "key_ts_v1";
     const ORDER_PREFIX: [u8; 32] = [0; 32];
     const ORDER_START: [u8; 40] = [0; 40];
@@ -433,6 +467,88 @@ pub mod rocks {
     /// `CF_KEY_TS`, whose stamp is when the entry was DEMOTED and therefore
     /// says nothing about how old the record is.
     const CF_KEY_FIRST_SEEN: &str = "key_first_seen_v1";
+
+    const REVERSE_WITH_AGE_BYTES: usize = 68;
+    const LOCAL_AGE_FORMAT: &[u8; 4] = b"age1";
+
+    /// Fixed local evidence, bound to the unchanged calendar first-seen row
+    /// and the reverse record that owns it. Only this OS boot can interpret
+    /// the uptime coordinates, never a peer or a calendar-time authority.
+    #[derive(Clone, Copy, Debug)]
+    struct LocalAgeStamp {
+        wall: u64,
+        boot_tag: [u8; 16],
+        observed_ns: u64,
+        age_ns: u64,
+    }
+
+    impl LocalAgeStamp {
+        fn observe(
+            wall: u64,
+            boot_tag: [u8; 16],
+            uptime: std::time::Duration,
+            age: std::time::Duration,
+        ) -> Option<Self> {
+            Some(Self {
+                wall,
+                boot_tag,
+                observed_ns: u64::try_from(uptime.as_nanos()).ok()?,
+                age_ns: u64::try_from(age.as_nanos()).ok()?,
+            })
+        }
+
+        fn bytes(self) -> [u8; 44] {
+            let mut bytes = [0u8; 44];
+            bytes[..4].copy_from_slice(LOCAL_AGE_FORMAT);
+            bytes[4..12].copy_from_slice(&self.wall.to_be_bytes());
+            bytes[12..28].copy_from_slice(&self.boot_tag);
+            bytes[28..36].copy_from_slice(&self.observed_ns.to_be_bytes());
+            bytes[36..].copy_from_slice(&self.age_ns.to_be_bytes());
+            bytes
+        }
+
+        fn from_reverse(reverse: &[u8]) -> Option<Self> {
+            if reverse.len() != REVERSE_WITH_AGE_BYTES {
+                return None;
+            }
+            let bytes = &reverse[24..];
+            if &bytes[..4] != LOCAL_AGE_FORMAT {
+                return None;
+            }
+            Some(Self {
+                wall: u64::from_be_bytes(bytes[4..12].try_into().ok()?),
+                boot_tag: bytes[12..28].try_into().ok()?,
+                observed_ns: u64::from_be_bytes(bytes[28..36].try_into().ok()?),
+                age_ns: u64::from_be_bytes(bytes[36..44].try_into().ok()?),
+            })
+        }
+
+        fn age(
+            self,
+            wall: u64,
+            boot_tag: [u8; 16],
+            uptime: std::time::Duration,
+        ) -> Option<std::time::Duration> {
+            if self.wall != wall || self.boot_tag != boot_tag {
+                return None;
+            }
+            let observed = std::time::Duration::from_nanos(self.observed_ns);
+            let elapsed = uptime.checked_sub(observed)?;
+            Some(std::time::Duration::from_nanos(self.age_ns).saturating_add(elapsed))
+        }
+    }
+
+    fn local_boot_tag() -> Option<[u8; 16]> {
+        let sample = veil_util::boot_clock::sample()?;
+        // Domain-separated local digest. Neither the boot identifier nor
+        // its digest is a network identity or a protocol field.
+        let digest = blake3::derive_key("Veil local DHT cache boot v1", &sample.marker);
+        Some(digest[..16].try_into().expect("16-byte digest prefix"))
+    }
+
+    fn local_uptime() -> Option<std::time::Duration> {
+        Some(veil_util::suspend_clock::sample()?.including_suspend)
+    }
 
     /// The entry `evict_oldest` settled on: its ts-index row (kept so the row
     /// can be deleted by its own key), the 32-byte store key, and the value.
@@ -465,6 +581,8 @@ pub mod rocks {
         /// metadata could not be established; preserve the legacy eviction
         /// path until a successful reopen. No per-key RAM order is retained.
         order_high: Option<u64>,
+        /// Local OS boot evidence acquired once per open, not per demotion.
+        boot_tag: Option<[u8; 16]>,
         /// Test-only: how many `WriteBatch`es this store has pushed to disk.
         ///
         /// The instrument for atomicity. "The eviction and the entry it makes
@@ -562,6 +680,7 @@ pub mod rocks {
                 seed_bytes,
                 tally_complete: complete,
                 order_high,
+                boot_tag: local_boot_tag(),
                 #[cfg(test)]
                 writes: std::sync::atomic::AtomicUsize::new(0),
             })
@@ -597,6 +716,7 @@ pub mod rocks {
                 seed_bytes,
                 tally_complete: complete,
                 order_high,
+                boot_tag: local_boot_tag(),
                 #[cfg(test)]
                 writes: std::sync::atomic::AtomicUsize::new(0),
             })
@@ -713,7 +833,10 @@ pub mod rocks {
                         if recorded != Some(actual)
                             && let Some(ts) = ts
                         {
-                            if let Some(seq) = Self::order_sequence(&kt) {
+                            let seq = Self::order_sequence(&kt);
+                            if let Some(age) = LocalAgeStamp::from_reverse(&kt) {
+                                batch.put_cf(cf_kt, key, Self::kt_aged_value(ts, actual, seq, age));
+                            } else if let Some(seq) = seq {
                                 batch.put_cf(cf_kt, key, Self::kt_ordered_value(ts, actual, seq));
                             } else {
                                 batch.put_cf(cf_kt, key, Self::kt_value(ts, actual));
@@ -843,6 +966,22 @@ pub mod rocks {
             v
         }
 
+        fn kt_aged_value(
+            ts: u64,
+            byte_len: u64,
+            sequence: Option<u64>,
+            age: LocalAgeStamp,
+        ) -> [u8; REVERSE_WITH_AGE_BYTES] {
+            let mut value = [0u8; REVERSE_WITH_AGE_BYTES];
+            value[..24].copy_from_slice(&Self::kt_ordered_value(
+                ts,
+                byte_len,
+                sequence.unwrap_or(0),
+            ));
+            value[24..].copy_from_slice(&age.bytes());
+            value
+        }
+
         fn order_sequence(reverse: &[u8]) -> Option<u64> {
             let seq = u64::from_be_bytes(reverse.get(16..24)?.try_into().ok()?);
             (seq != 0).then_some(seq)
@@ -946,10 +1085,16 @@ pub mod rocks {
                     return Ok(None);
                 };
                 seq = next;
-                let mut updated = [0u8; 24];
+                let mut updated = [0u8; REVERSE_WITH_AGE_BYTES];
                 updated[..16].copy_from_slice(prefix);
-                updated[16..].copy_from_slice(&seq.to_be_bytes());
-                batch.put_cf(cf, key, updated);
+                updated[16..24].copy_from_slice(&seq.to_be_bytes());
+                let len = if let Some(age) = LocalAgeStamp::from_reverse(&reverse) {
+                    updated[24..].copy_from_slice(&age.bytes());
+                    REVERSE_WITH_AGE_BYTES
+                } else {
+                    24
+                };
+                batch.put_cf(cf, key, &updated[..len]);
                 batch.put_cf(cf, Self::order_key(seq, &key), []);
                 if batch.len() >= ORDER_REPAIR_BATCH {
                     db.write(std::mem::take(&mut batch))?;
@@ -1341,6 +1486,7 @@ pub mod rocks {
             value: Vec<u8>,
             origin: Option<[u8; 32]>,
             first_seen_unix: Option<u64>,
+            local_age: Option<LocalAgeStamp>,
             ts: u64,
         ) -> ColdPut {
             let byte_len = value.len() as u64;
@@ -1428,15 +1574,19 @@ pub mod rocks {
             };
             batch.put(key, &value);
             let sequence = self.order_high.and_then(|high| high.checked_add(1));
-            if let Some(sequence) = sequence {
+            if let Some(age) = local_age {
                 batch.put_cf(
                     self.cf_kt(),
                     key,
-                    Self::kt_ordered_value(ts, byte_len, sequence),
+                    Self::kt_aged_value(ts, byte_len, sequence, age),
                 );
-                batch.put_cf(self.cf_kt(), Self::order_key(sequence, &key), []);
+            } else if let Some(seq) = sequence {
+                batch.put_cf(self.cf_kt(), key, Self::kt_ordered_value(ts, byte_len, seq));
             } else {
                 batch.put_cf(self.cf_kt(), key, Self::kt_value(ts, byte_len));
+            }
+            if let Some(seq) = sequence {
+                batch.put_cf(self.cf_kt(), Self::order_key(seq, &key), []);
             }
             batch.put_cf(self.cf_ix(), Self::ix_key(ts, &key), []);
             match origin {
@@ -1475,6 +1625,56 @@ pub mod rocks {
             // Room was made above, so anything reported here is a different
             // entry by construction.
             ColdPut::Stored(evicted)
+        }
+
+        fn each_first_seen(&self, visit: &mut dyn FnMut([u8; 32], u64)) {
+            for item in self
+                .db
+                .iterator_cf(self.cf_first_seen(), rocksdb::IteratorMode::Start)
+            {
+                let Ok((key, value)) = item else { continue };
+                let Ok(key) = <[u8; 32]>::try_from(key.as_ref()) else {
+                    continue;
+                };
+                let Ok(bytes) = <[u8; 8]>::try_from(value.as_ref()) else {
+                    continue;
+                };
+                // An orphaned side row is not a record. Pin rather than
+                // copying the full value merely to check existence.
+                if matches!(self.db.get_pinned(key), Ok(Some(_))) {
+                    visit(key, u64::from_be_bytes(bytes));
+                }
+            }
+        }
+
+        fn each_first_seen_age(
+            &self,
+            unix_now: u64,
+            boot: Option<([u8; 16], std::time::Duration)>,
+            visit: &mut dyn FnMut([u8; 32], std::time::Duration),
+        ) {
+            self.each_first_seen(&mut |key, wall| {
+                let stamp = self
+                    .db
+                    .get_pinned_cf(self.cf_kt(), key)
+                    .ok()
+                    .flatten()
+                    .and_then(|reverse| LocalAgeStamp::from_reverse(&reverse))
+                    .filter(|stamp| stamp.wall == wall);
+                let same_boot = stamp
+                    .zip(boot)
+                    .and_then(|(stamp, (tag, uptime))| stamp.age(wall, tag, uptime));
+                let age = same_boot.unwrap_or_else(|| {
+                    // Without boot continuity no elapsed downtime can be
+                    // established. Do not discard age already observed
+                    // before the record was written, even on wall rollback.
+                    let observed = stamp.map_or(std::time::Duration::ZERO, |stamp| {
+                        std::time::Duration::from_nanos(stamp.age_ns)
+                    });
+                    std::time::Duration::from_secs(unix_now.saturating_sub(wall)).max(observed)
+                });
+                visit(key, age);
+            });
         }
 
         /// Test-only fixture: plant a ts-index row pointing at `key` while
@@ -1516,7 +1716,32 @@ pub mod rocks {
 
         #[cfg(test)]
         pub fn put_at_for_test(&mut self, key: [u8; 32], value: Vec<u8>, ts: u64) -> ColdPut {
-            self.put_at(key, value, None, None, ts)
+            self.put_at(key, value, None, None, None, ts)
+        }
+
+        #[cfg(test)]
+        pub fn put_with_local_age_for_test(
+            &mut self,
+            key: [u8; 32],
+            value: Vec<u8>,
+            wall: u64,
+            boot: [u8; 16],
+            uptime: std::time::Duration,
+            age: std::time::Duration,
+        ) -> ColdPut {
+            let stamp = LocalAgeStamp::observe(wall, boot, uptime, age);
+            self.put_at(key, value, None, Some(wall), stamp, wall)
+        }
+
+        #[cfg(test)]
+        pub fn local_age_rows_for_test(
+            &self,
+            unix_now: u64,
+            boot: Option<([u8; 16], std::time::Duration)>,
+        ) -> Vec<([u8; 32], std::time::Duration)> {
+            let mut rows = Vec::new();
+            self.each_first_seen_age(unix_now, boot, &mut |key, age| rows.push((key, age)));
+            rows
         }
 
         #[cfg(test)]
@@ -1606,7 +1831,22 @@ pub mod rocks {
             origin: Option<[u8; 32]>,
             first_seen_unix: Option<u64>,
         ) -> ColdPut {
-            self.put_at(key, value, origin, first_seen_unix, Self::now_secs())
+            self.put_at(key, value, origin, first_seen_unix, None, Self::now_secs())
+        }
+
+        fn put_with_elapsed_age(
+            &mut self,
+            key: [u8; 32],
+            value: Vec<u8>,
+            origin: Option<[u8; 32]>,
+            unix_now: u64,
+            age: std::time::Duration,
+        ) -> ColdPut {
+            let wall = unix_now.saturating_sub(age.as_secs());
+            let stamp = self
+                .boot_tag
+                .and_then(|tag| LocalAgeStamp::observe(wall, tag, local_uptime()?, age));
+            self.put_at(key, value, origin, Some(wall), stamp, Self::now_secs())
         }
 
         fn set_origin(&mut self, key: &[u8; 32], origin: &[u8; 32]) {
@@ -1624,41 +1864,51 @@ pub mod rocks {
         }
 
         fn set_first_seen(&mut self, key: &[u8; 32], unix_secs: u64) {
-            if let Err(e) = self
-                .db
-                .put_cf(self.cf_first_seen(), key, unix_secs.to_be_bytes())
-            {
-                // Best effort: a row with no stamp is aged from the moment it
-                // is read back, which is where every row was before this.
+            let result = (|| -> Result<(), rocksdb::Error> {
+                let mut batch = rocksdb::WriteBatch::default();
+                if let Some(reverse) = self.db.get_pinned_cf(self.cf_kt(), key)?
+                    && LocalAgeStamp::from_reverse(&reverse).is_some()
+                {
+                    // This legacy API sets only a calendar date, so retire
+                    // any previous local observation even for the same date.
+                    batch.put_cf(self.cf_kt(), key, &reverse[..24]);
+                }
+                batch.put_cf(self.cf_first_seen(), key, unix_secs.to_be_bytes());
+                self.db.write(batch)
+            })();
+            if let Err(e) = result {
                 log::warn!("dht.cold.rocksdb: first-seen write failed: {e}");
             }
         }
 
         fn forget_first_seen(&mut self, key: &[u8; 32]) {
-            let _ = self.db.delete_cf(self.cf_first_seen(), key);
+            let result = (|| -> Result<(), rocksdb::Error> {
+                let mut batch = rocksdb::WriteBatch::default();
+                if let Some(reverse) = self.db.get_pinned_cf(self.cf_kt(), key)?
+                    && LocalAgeStamp::from_reverse(&reverse).is_some()
+                {
+                    batch.put_cf(self.cf_kt(), key, &reverse[..24]);
+                }
+                batch.delete_cf(self.cf_first_seen(), key);
+                self.db.write(batch)
+            })();
+            if let Err(e) = result {
+                log::warn!("dht.cold.rocksdb: first-seen removal failed: {e}");
+            }
         }
 
         fn first_seen_all(&self) -> Option<Vec<([u8; 32], u64)>> {
             let mut out = Vec::new();
-            for item in self
-                .db
-                .iterator_cf(self.cf_first_seen(), rocksdb::IteratorMode::Start)
-            {
-                let Ok((k, v)) = item else { continue };
-                if k.len() != 32 || v.len() != 8 {
-                    continue;
-                }
-                // A stamp for a key whose value is gone describes nothing.
-                if !matches!(self.db.get(&k[..]), Ok(Some(_))) {
-                    continue;
-                }
-                let mut key = [0u8; 32];
-                key.copy_from_slice(&k);
-                let mut ts = [0u8; 8];
-                ts.copy_from_slice(&v);
-                out.push((key, u64::from_be_bytes(ts)));
-            }
+            self.each_first_seen(&mut |key, wall| out.push((key, wall)));
             Some(out)
+        }
+
+        fn visit_first_seen_ages(
+            &self,
+            unix_now: u64,
+            visitor: &mut dyn FnMut([u8; 32], std::time::Duration),
+        ) {
+            self.each_first_seen_age(unix_now, self.boot_tag.zip(local_uptime()), visitor);
         }
 
         fn origins(&self) -> Option<Vec<super::PersistedOrigin>> {
@@ -2061,30 +2311,25 @@ impl TieredStore {
         // it is the honest state: the global total still counts them.
         let mut origin_bytes: HashMap<[u8; 32], u64> = HashMap::new();
         let mut entry_origin: HashMap<[u8; 32], [u8; 32]> = HashMap::new();
-        // How old each persisted row is, so the expiry sweep does not start
-        // it over. A stamp from the FUTURE is what a clock moved backwards
-        // looks like, and it is clamped to "now" rather than believed
-        // (report14 V14-L2).
+        // Reconstruct the original elapsed age when the backend has
+        // same-boot evidence, otherwise use the existing calendar fallback.
+        // Stream into the existing map; do not keep another per-key age list.
         let mut cold_first_seen: HashMap<[u8; 32], Instant> = HashMap::new();
-        if let Some(rows) = cold.first_seen_all() {
-            let now = Instant::now();
-            let unix_now = veil_util::unix_secs_now_u64();
-            for (key, stamped) in rows {
-                let age = unix_now.saturating_sub(stamped);
-                // A stamp older than this platform can represent as an
-                // Instant supplies no elapsed witness. Keep that row eligible
-                // for the legacy backend age check instead of marking it as
-                // freshly observed and shielding it from that check.
-                if let Some(first_seen) = now.checked_sub(Duration::from_secs(age)) {
-                    cold_first_seen.insert(key, first_seen);
-                }
+        let now = Instant::now();
+        let unix_now = veil_util::unix_secs_now_u64();
+        cold.visit_first_seen_ages(unix_now, &mut |key, age| {
+            // An age older than this platform can project as an Instant
+            // cannot establish an elapsed witness. Do not mark it fresh;
+            // retain the legacy backend-age eligibility in that case.
+            if let Some(first_seen) = now.checked_sub(age) {
+                cold_first_seen.insert(key, first_seen);
             }
-            if !cold_first_seen.is_empty() {
-                log::info!(
-                    "DHT cold tier: seeded {} first-seen stamp(s) from disk",
-                    cold_first_seen.len()
-                );
-            }
+        });
+        if !cold_first_seen.is_empty() {
+            log::info!(
+                "DHT cold tier: seeded {} first-seen stamp(s) from disk",
+                cold_first_seen.len()
+            );
         }
         if let Some(rows) = cold.origins() {
             for (key, origin, bytes) in rows {
@@ -2624,7 +2869,11 @@ impl TieredStore {
                 .iter_entries_with_ts(now)
                 .into_iter()
                 .map(|(k, v, inserted_at)| {
-                    let (origin, age) = self.entry_meta(&k, inserted_at, now);
+                    // The backend insertion stamp dates the demotion, not
+                    // the original record. A snapshot must preserve the
+                    // same elapsed age used by retention and promotion.
+                    let first_seen = self.cold_first_seen.get(&k).copied().unwrap_or(inserted_at);
+                    let (origin, age) = self.entry_meta(&k, first_seen, now);
                     StoredEntry {
                         key: k,
                         value: v,
@@ -2789,31 +3038,32 @@ impl TieredStore {
                         .retain_newer_than_where(cutoff, &|key| !tracked.contains_key(key)),
                 );
             }
-            // A backend's own stamp is when the entry was DEMOTED — it has no
-            // idea when the record was first seen, and a durable one keeps no
-            // stamp at all. So age the cold tier by what we kept for it: an
-            // entry demoted a moment ago can still be long past its lifetime,
-            // and before this it simply outlived the sweep (report12 V-M7).
-            let stale: Vec<[u8; 32]> = self
-                .cold_first_seen
-                .iter()
-                .filter(|(_, first)| **first < cutoff)
-                .map(|(k, _)| *k)
-                .collect();
-            for key in stale {
-                // Only the stale keys' sizes are read, never the whole tier —
-                // the materialization audit U2 warns about is a full scan.
-                let bytes = self.value_bytes(&key);
-                // Counted as freed only if it really went. A delete that
-                // failed leaves the record on disk AND its stamp in place, so
-                // the next sweep tries again rather than forgetting an entry
-                // it can no longer age (report14 V14-M4).
-                // Zero bytes on purpose: the subtraction for this tier happens
-                // once below, from `removed_cold`, and doing it here as well
-                // would take the value off the total twice.
-                if self.release_cold(&key, 0, now).0 {
-                    removed_cold.push((key, bytes));
-                }
+        }
+        // A backend's own stamp is when the entry was DEMOTED — it has no
+        // idea when the record was first seen. Use the established
+        // elapsed age directly, even if a backend cutoff cannot be
+        // represented on this platform. An entry demoted a moment ago can
+        // still be long past its lifetime,
+        // and before this it simply outlived the sweep (report12 V-M7).
+        let stale: Vec<[u8; 32]> = self
+            .cold_first_seen
+            .iter()
+            .filter(|(_, first)| now.saturating_duration_since(**first) > ttl)
+            .map(|(k, _)| *k)
+            .collect();
+        for key in stale {
+            // Only the stale keys' sizes are read, never the whole tier —
+            // the materialization audit U2 warns about is a full scan.
+            let bytes = self.value_bytes(&key);
+            // Counted as freed only if it really went. A delete that
+            // failed leaves the record on disk AND its stamp in place, so
+            // the next sweep tries again rather than forgetting an entry
+            // it can no longer age (report14 V14-M4).
+            // Zero bytes on purpose: the subtraction for this tier happens
+            // once below, from `removed_cold`, and doing it here as well
+            // would take the value off the total twice.
+            if self.release_cold(&key, 0, now).0 {
+                removed_cold.push((key, bytes));
             }
         }
         let mut freed_cold: u64 = 0;
@@ -2890,10 +3140,9 @@ impl TieredStore {
             let replaced = self.cold.get(&key).map(|v| v.len() as u64).unwrap_or(0);
             let age = Instant::now().saturating_duration_since(first_seen);
             let unix_now = veil_util::unix_secs_now_u64();
-            let first_seen_unix = unix_now.saturating_sub(age.as_secs());
             match self
                 .cold
-                .put_with_side(key, entry.0, origin, Some(first_seen_unix))
+                .put_with_elapsed_age(key, entry.0, origin, unix_now, age)
             {
                 ColdPut::Stored(evicted) => {
                     // The overwritten copy is gone; stop counting it.
@@ -3069,17 +3318,15 @@ mod tests {
         // hot_capacity 1 so the first entry is demoted into the cold tier —
         // the snapshot must describe BOTH tiers, not just the hot one.
         let mut store = TieredStore::new(1, 8);
-        let t0 = Instant::now();
+        let t1 = Instant::now();
+        let t0 = t1 - Duration::from_secs(1800);
         assert!(store.put_with_origin_at([1u8; 32], vec![1u8; 40], origin_a, t0));
-        assert!(store.put_with_origin_at([2u8; 32], vec![2u8; 40], origin_b, t0));
+        assert!(store.put_with_origin_at([2u8; 32], vec![2u8; 40], origin_b, t1));
         assert_eq!(store.cold_len(), 1, "fixture: one entry demoted to cold");
 
-        // Snapshot taken two hours later. Ages come out at ~7200 s: the cold
-        // entry's clock starts at DEMOTION rather than at the original put, so
-        // it lags by the microseconds between the two — which is exactly the
-        // age the store itself uses to evict it, and therefore the age the
-        // snapshot must report.
-        let snap_at = t0 + Duration::from_secs(7200);
+        // Take a snapshot ten seconds after demotion. The first record
+        // already lived for thirty minutes before it moved tiers.
+        let snap_at = t1 + Duration::from_secs(10);
         let snap = store.iter_with_meta(snap_at);
         assert_eq!(snap.len(), 2, "both tiers must appear in the snapshot");
         for e in &snap {
@@ -3089,11 +3336,15 @@ mod tests {
                 origin_b
             };
             assert_eq!(e.origin, expected, "provenance lost for {:?}", e.key);
-            assert!(
-                (7199..=7200).contains(&e.age.as_secs()),
-                "age lost for {:?} ({:?}) — a restore would hand it a fresh TTL",
-                e.key,
-                e.age,
+            let expected_age = if e.key == [1u8; 32] {
+                Duration::from_secs(1810)
+            } else {
+                Duration::from_secs(10)
+            };
+            assert_eq!(
+                e.age, expected_age,
+                "snapshot reset original age for {:?}",
+                e.key
             );
         }
 
@@ -3113,15 +3364,13 @@ mod tests {
             "restored entries were laundered into the uncapped internal origin",
         );
 
-        // Lifetime: with a one-hour TTL both entries are already two hours old
-        // at `restore_at`, so the very next cleanup must drop them. Under the
-        // old behaviour they would have come back with a full hour left.
-        restored.retain_fresh_age_only(restore_at, Duration::from_secs(3600));
-        assert_eq!(
-            restored.len(),
-            0,
-            "restored entries kept a fresh TTL — restarting resets the clock",
-        );
+        // Lifetime: the old record has expired at a thirty-minute TTL.
+        // The second is still fresh. Neither gains a new lifetime when
+        // the restored store demotes one of its entries.
+        restored.retain_fresh_age_only(restore_at, Duration::from_secs(1800));
+        assert!(!restored.contains(&[1u8; 32]));
+        assert!(restored.contains(&[2u8; 32]));
+        assert_eq!(restored.len(), 1);
     }
 
     /// audit cycle-7 M4: `iter_keys` returns every key from both tiers without
@@ -4663,6 +4912,201 @@ mod tests {
         assert_eq!(cold.order_row_count(), 0);
         assert_eq!(cold.reverse_map_row_count(), 0);
         assert_eq!(cold.ts_index_row_count(), 0);
+    }
+
+    #[cfg(feature = "rocksdb-cold")]
+    #[test]
+    fn rocksdb_same_boot_first_seen_age_survives_all_calendar_offsets() {
+        use super::ColdBackend;
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("c");
+        const WALL: u64 = 1_800_000_000;
+        let key = [9; 32];
+        let boot = [7; 16];
+        {
+            let mut cold = super::rocks::RocksDbCold::open(&path, 0).unwrap();
+            cold.put_with_local_age_for_test(
+                key,
+                b"stored".to_vec(),
+                WALL,
+                boot,
+                Duration::from_secs(1000),
+                Duration::from_secs(90),
+            );
+            // Legacy first-seen readers still read exactly one wall record.
+            assert_eq!(cold.first_seen_all(), Some(vec![(key, WALL)]));
+            assert_eq!(cold.side_row_count().1, 1);
+            // Capacity order reconstruction must preserve independent
+            // local-age evidence when the original reverse row survives.
+            cold.forget_order_as_legacy_reader();
+        }
+        let mut cold = super::rocks::RocksDbCold::open(&path, 0).unwrap();
+        let later = Some((boot, Duration::from_secs(1010)));
+        for offset in [0, 120, 300, 1800, 3600, 86_400, 31_536_000, 315_360_000] {
+            for wall_now in [WALL + offset, WALL - offset] {
+                assert_eq!(
+                    cold.local_age_rows_for_test(wall_now, later),
+                    vec![(key, Duration::from_secs(100))]
+                );
+            }
+        }
+        // Missing boot evidence, another boot, or a regressed uptime all
+        // keep the wall fallback, but never discard the already observed
+        // 90 seconds. None creates a fake continuity across a reboot.
+        for reading in [
+            None,
+            Some(([8; 16], Duration::from_secs(1010))),
+            Some((boot, Duration::from_secs(999))),
+        ] {
+            assert_eq!(
+                cold.local_age_rows_for_test(WALL + 23, reading),
+                vec![(key, Duration::from_secs(90))]
+            );
+            assert_eq!(
+                cold.local_age_rows_for_test(WALL + 150, reading),
+                vec![(key, Duration::from_secs(150))]
+            );
+        }
+        assert_eq!(cold.order_row_count(), 1);
+        assert_eq!(cold.cold_total_bytes(), Some(6));
+        // The legacy setter changes the meaning of the row, even when its
+        // wall timestamp is unchanged. It cannot inherit old uptime.
+        cold.set_first_seen(&key, WALL);
+        assert_eq!(
+            cold.local_age_rows_for_test(WALL + 23, later),
+            vec![(key, Duration::from_secs(23))]
+        );
+        cold.remove(&key);
+        assert!(cold.local_age_rows_for_test(WALL, later).is_empty());
+        assert_eq!(cold.side_row_count().1, 0);
+    }
+
+    #[cfg(feature = "rocksdb-cold")]
+    #[test]
+    fn rocksdb_local_age_is_replaced_and_removal_is_atomic() {
+        use super::{ColdBackend, ColdPut};
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("c");
+        let key = [1; 32];
+        let boot = [7; 16];
+        let sample = Some((boot, Duration::from_secs(1000)));
+        let wall = 1_800_000_000;
+        {
+            let mut cold = super::rocks::RocksDbCold::open(&path, 1).unwrap();
+            assert!(matches!(
+                cold.put_with_local_age_for_test(
+                    key,
+                    b"held".to_vec(),
+                    wall,
+                    boot,
+                    Duration::from_secs(1000),
+                    Duration::from_secs(30)
+                ),
+                ColdPut::Stored(None)
+            ));
+        }
+        {
+            let mut read_only = super::rocks::RocksDbCold::open_read_only(&path, 1).unwrap();
+            assert!(matches!(
+                read_only.put_with_local_age_for_test(
+                    [2; 32], b"new".to_vec(), wall, boot, Duration::from_secs(1000),
+                    Duration::ZERO
+                ),
+                ColdPut::Failed(value) if value == b"new"
+            ));
+            assert_eq!(
+                read_only.local_age_rows_for_test(wall, sample),
+                vec![(key, Duration::from_secs(30))]
+            );
+        }
+        let mut cold = super::rocks::RocksDbCold::open(&path, 1).unwrap();
+        assert_eq!(
+            cold.local_age_rows_for_test(wall, sample),
+            vec![(key, Duration::from_secs(30))]
+        );
+        // An old-compatible ordinary write carries only its new calendar
+        // age, and must not reuse the earlier same-boot observation.
+        cold.put_with_side(key, b"updated".to_vec(), None, Some(wall));
+        assert_eq!(
+            cold.local_age_rows_for_test(wall + 5, sample),
+            vec![(key, Duration::from_secs(5))]
+        );
+        // Admission of another record clears all the old side metadata.
+        cold.put_with_local_age_for_test(
+            [2; 32],
+            b"new".to_vec(),
+            wall,
+            boot,
+            Duration::from_secs(1000),
+            Duration::from_secs(1),
+        );
+        assert_eq!(
+            cold.local_age_rows_for_test(wall, sample),
+            vec![([2; 32], Duration::from_secs(1))]
+        );
+        assert_eq!(cold.order_row_count(), 1);
+        assert_eq!(cold.side_row_count().1, 1);
+    }
+
+    #[cfg(feature = "rocksdb-cold")]
+    #[test]
+    fn rocksdb_native_same_boot_restore_seeds_actual_tiered_age_not_calendar() {
+        use super::{ColdBackend, ColdPut};
+        let boot = veil_util::boot_clock::sample();
+        #[cfg(target_os = "macos")]
+        assert!(boot.is_some(), "macOS native boot evidence");
+        if boot.is_none() {
+            return; // Restricted OS keeps the unchanged calendar fallback.
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("c");
+        let wall = veil_util::unix_secs_now_u64();
+        let earlier = [10; 32];
+        let later = [20; 32];
+        let expired_value = [30; 32];
+        {
+            let mut cold = super::rocks::RocksDbCold::open(&path, 0).unwrap();
+            for (key, value, unix, age) in [
+                (
+                    earlier,
+                    b"old".to_vec(),
+                    wall + 315_360_000,
+                    Duration::from_secs(120),
+                ),
+                (
+                    later,
+                    b"fresh".to_vec(),
+                    wall.saturating_sub(315_360_000),
+                    Duration::from_secs(5),
+                ),
+                (
+                    expired_value,
+                    b"predicate".to_vec(),
+                    wall,
+                    Duration::from_secs(5),
+                ),
+            ] {
+                assert!(matches!(
+                    cold.put_with_elapsed_age(key, value, None, unix, age),
+                    ColdPut::Stored(None)
+                ));
+            }
+        }
+        let cold = super::rocks::RocksDbCold::open(&path, 0).unwrap();
+        let mut store = super::TieredStore::with_cold(1, Box::new(cold));
+        let now = Instant::now();
+        let a = store.peek_with_meta(&earlier, now).unwrap().age;
+        let b = store.peek_with_meta(&later, now).unwrap().age;
+        assert!((Duration::from_secs(120)..Duration::from_secs(130)).contains(&a));
+        assert!((Duration::from_secs(5)..Duration::from_secs(15)).contains(&b));
+        store.retain_fresh(now, Duration::from_secs(60), |v| v == b"predicate");
+        assert!(!store.contains(&earlier));
+        assert!(!store.contains(&expired_value)); // value predicate still applies
+        assert!(store.contains(&later));
+        // A promotion must carry the restored age, not today's date.
+        let (_value, first) = store.get_with_meta(&later).unwrap();
+        assert!(now.saturating_duration_since(first) >= Duration::from_secs(5));
+        assert!(now.saturating_duration_since(first) < Duration::from_secs(15));
     }
 
     #[cfg(feature = "rocksdb-cold")]
