@@ -28,7 +28,7 @@ use crate::server::IpcClientState;
 use crate::streams::{IpcStreamTable, encode_stream_close, encode_stream_data};
 use crate::transport::IpcWriteHalf;
 
-/// How long `handle_stream_open_remote` waits for the remote node's
+/// How long `open_remote_stream` waits for the remote node's
 /// `AppReceipt` after sending `AppOpen` before giving up. Mirrors
 /// `VeilConnector`'s `OPEN_RECEIPT_TIMEOUT`.
 const OPEN_RECEIPT_TIMEOUT: Duration = Duration::from_secs(5);
@@ -173,17 +173,16 @@ pub(crate) async fn handle_stream_open(
                     });
                     Ok(())
                 } else {
-                    handle_stream_open_remote(
-                        wh,
-                        req_id,
+                    let result = open_remote_stream(
                         &p,
                         src_node_id,
-                        client_state,
+                        client_state.delivery_tx_clone(),
                         stream_table,
                         broadcaster,
                         bridge,
                     )
-                    .await
+                    .await;
+                    reply_remote_stream_open(wh, req_id, client_state, result).await
                 }
             }
             _ => reply_stream_open_err(wh, req_id, stream_open_err::REMOTE_NOT_IMPLEMENTED).await,
@@ -229,36 +228,14 @@ pub(crate) async fn handle_stream_open(
 
 // ── Cross-node (remote) STREAM_OPEN ───────────────────────────────────────────
 
-/// Open a stream to an endpoint on a **remote** node by bridging the IPC
-/// `STREAM_OPEN` onto the wire `AppOpen`/`AppData`/`AppClose` machinery — the
-/// same path `veil_proxy::VeilConnector` uses for the proxy surfaces.
-///
-/// Flow: allocate a wire stream-id from the shared counter → register the
-/// inbound-data channel + receipt waiter → send `AppOpen` → await `AppReceipt`
-/// (5 s) → on ACCEPTED, reserve the IPC stream-id, spawn the inbound bridge
-/// task, and reply `STREAM_OPEN_OK`. Every failure path deregisters the bridge
-/// tables and replies a distinct `STREAM_OPEN_ERR` code (never a silent hang).
-async fn handle_stream_open_remote(
+/// Claim a successful inline open before exposing the stream id to the client.
+async fn reply_remote_stream_open(
     wh: &mut IpcWriteHalf,
     req_id: u32,
-    p: &StreamOpenPayload,
-    local_node_id: &[u8; 32],
     client_state: &mut IpcClientState,
-    stream_table: &IpcStreamTable,
-    broadcaster: Arc<dyn FrameBroadcaster>,
-    bridge: &IpcStreamBridge,
+    result: Result<u32, u16>,
 ) -> std::io::Result<()> {
-    let delivery_tx = client_state.delivery_tx_clone();
-    match open_remote_stream(
-        p,
-        local_node_id,
-        delivery_tx,
-        stream_table,
-        broadcaster,
-        bridge,
-    )
-    .await
-    {
+    match result {
         Ok(ipc_stream_id) => {
             client_state.record_stream_opened();
             client_state.claim_stream_opener(ipc_stream_id);
@@ -967,7 +944,7 @@ mod tests {
         let wire_id = 77u32;
         let ipc_id = table.open_remote(dst, wire_id, [1u8; 32], 9).unwrap();
 
-        // Bridge tables, registered the way `handle_stream_open_remote` does.
+        // Bridge tables, registered the way `open_remote_stream` does.
         let osr: VeilStreamRxMap =
             Arc::new(std::sync::Mutex::new(std::collections::HashMap::new()));
         let (data_tx, data_rx) = mpsc::channel::<Vec<u8>>(8);

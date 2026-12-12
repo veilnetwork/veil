@@ -534,7 +534,18 @@ async fn forward_frames(
     };
     let mut first_epoch_done = false;
     let year = 365 * 86_400;
-    let offsets = [-120, 120, -3_600, 3_600, -86_400, 86_400, -year, year, -10 * year, 10 * year];
+    let offsets = [
+        -120,
+        120,
+        -3_600,
+        3_600,
+        -86_400,
+        86_400,
+        -year,
+        year,
+        -10 * year,
+        10 * year,
+    ];
     for seq in 1..=300u32 {
         let now = veil_util::unix_secs_now_u64();
         let created_at = if relative_lifetime {

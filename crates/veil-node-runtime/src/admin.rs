@@ -2734,7 +2734,7 @@ async fn execute_admin_command(
         AdminCommand::PublicationTimeWindow { horizon_ms } => {
             let source = runtime.lock().await.identity.publication_time.clone();
             let interval = (horizon_ms <= 30_000)
-                .then(|| source)
+                .then_some(source)
                 .flatten()
                 .and_then(|source| {
                     source.cached_window_or_request(std::time::Duration::from_millis(horizon_ms))

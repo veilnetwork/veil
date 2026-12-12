@@ -335,7 +335,8 @@ impl IdentityDocumentFloor {
         device: &[u8; 32],
         time: impl Into<PublicationTimeInterval>,
     ) -> bool {
-        self.device_proof_policy(peer, device, time).unwrap_or(false)
+        self.device_proof_policy(peer, device, time)
+            .unwrap_or(false)
     }
 
     /// Restrict a session binding without inventing authority for an unknown

@@ -1553,7 +1553,7 @@ fn generate_token_is_nonzero() {
 
 // ── STREAM_OPEN dst_node_id != local, NO stream bridge → REMOTE_NOT_IMPLEMENTED ──
 //
-// Inter-node IPC stream-forwarding has landed (`handle_stream_open_remote`,
+// Inter-node IPC stream-forwarding has landed (`open_remote_stream`,
 // `docs/en/PLAN_IPC_STREAM_FORWARDING.md` Phases 2-4) and works when the daemon
 // wired the stream bridge (the full `NodeRuntime` does so). This `make_server`
 // fixture builds a server WITHOUT the bridge / session-tx registry, which is the

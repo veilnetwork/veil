@@ -198,10 +198,17 @@ pub(crate) async fn current_certificate_time(
     let Some(source) = source else {
         return Some(unix_now().into());
     };
-    match source.current().await.and_then(|time| time.current_interval()) {
+    match source
+        .current()
+        .await
+        .and_then(|time| time.current_interval())
+    {
         Ok(time) => Some(time),
         Err(error) => {
-            logger.debug("mlkem_resolver.publication_time_unavailable", error.to_string());
+            logger.debug(
+                "mlkem_resolver.publication_time_unavailable",
+                error.to_string(),
+            );
             None
         }
     }
@@ -780,7 +787,9 @@ impl DhtMlKemEkResolver {
         };
         rlock!(self.peer_ratchet_keys)
             .get(peer)
-            .is_some_and(|keys| keys.names_instance_during(instance, &(now.earliest_unix..=now.latest_unix)))
+            .is_some_and(|keys| {
+                keys.names_instance_during(instance, &(now.earliest_unix..=now.latest_unix))
+            })
     }
 
     /// New resolver bound to a node's runtime components.  `step_timeout`

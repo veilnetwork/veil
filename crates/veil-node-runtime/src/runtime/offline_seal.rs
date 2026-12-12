@@ -849,7 +849,8 @@ impl RuntimeMailboxCrypto {
         let (sender_doc, time) = match embedded {
             Some(doc) => (doc, time),
             None => {
-                let doc = self.mlkem_resolver()
+                let doc = self
+                    .mlkem_resolver()
                     .fetch_verified_document(sender_node_id, None)
                     .await
                     .ok_or(OfflineSealError::SenderDocUnresolved)?;

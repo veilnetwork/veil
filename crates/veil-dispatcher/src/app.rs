@@ -354,29 +354,28 @@ impl FrameDispatcher {
                 if let Some(stream) = self.stream_table.get(node_id.as_bytes(), header.stream_id)
                     && stream.app_id == payload.app_id
                     && stream.endpoint_id == payload.endpoint_id
-                {
-                    if !self.app_registry.route_stream_data(
+                    && !self.app_registry.route_stream_data(
                         stream.app_id,
                         stream.endpoint_id,
                         header.stream_id,
                         *node_id.as_bytes(),
                         payload.data,
-                    ) {
-                        log::warn!("direct_stream_data_not_delivered cause=endpoint_unavailable");
-                        self.stream_table
-                            .close(node_id.as_bytes(), header.stream_id);
-                        let close = AppClosePayload {
-                            app_id: payload.app_id,
-                            endpoint_id: payload.endpoint_id,
-                            reason: veil_proto::app::close_reason::NORMAL,
-                        };
-                        return DispatchResult::Response(encode_response(
-                            header,
-                            FrameFamily::App as u8,
-                            AppMsg::AppClose as u16,
-                            &close.encode(),
-                        ));
-                    }
+                    )
+                {
+                    log::warn!("direct_stream_data_not_delivered cause=endpoint_unavailable");
+                    self.stream_table
+                        .close(node_id.as_bytes(), header.stream_id);
+                    let close = AppClosePayload {
+                        app_id: payload.app_id,
+                        endpoint_id: payload.endpoint_id,
+                        reason: veil_proto::app::close_reason::NORMAL,
+                    };
+                    return DispatchResult::Response(encode_response(
+                        header,
+                        FrameFamily::App as u8,
+                        AppMsg::AppClose as u16,
+                        &close.encode(),
+                    ));
                 }
                 DispatchResult::NoResponse
             }

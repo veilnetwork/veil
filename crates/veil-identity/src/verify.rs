@@ -968,11 +968,7 @@ fn verify_session_proof_frame(
     {
         return Err(FrameProofError::InvalidSessionBinding);
     }
-    Ok(verify_identity_proof_with_freshness(
-        &proof,
-        now,
-        false,
-    )?)
+    Ok(verify_identity_proof_with_freshness(&proof, now, false)?)
 }
 
 // ── Tests ────────────────────────────────────────────────────────────────────

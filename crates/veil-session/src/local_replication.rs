@@ -122,12 +122,12 @@ impl LocalReplication {
         &self,
         registry: Weak<RwLock<SessionTxRegistry>>,
         peer: NodeIdBytes,
-        registration: Option<u64>,
+        registration: Option<(u64, ReplicationCompletion)>,
         publication: Option<([u8; 32], u64)>,
         bytes: Vec<u8>,
         dropped: Arc<AtomicU64>,
-        completion: Option<ReplicationCompletion>,
     ) -> bool {
+        let (registration, completion) = registration.unzip();
         let Ok(cost) = u32::try_from(bytes.len().max(1)) else {
             return false;
         };

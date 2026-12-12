@@ -992,7 +992,7 @@ impl SessionTxRegistry {
         peer_id: NodeIdBytes,
         bytes: Vec<u8>,
     ) -> bool {
-        Self::enqueue_local_replication(registry, peer_id, None, None, bytes, None)
+        Self::enqueue_local_replication(registry, peer_id, None, None, bytes)
     }
 
     /// Publish the latest value of a locally owned DHT record. If the same
@@ -1004,14 +1004,7 @@ impl SessionTxRegistry {
         generation: u64,
         bytes: Vec<u8>,
     ) -> bool {
-        Self::enqueue_local_replication(
-            registry,
-            peer_id,
-            None,
-            Some((key, generation)),
-            bytes,
-            None,
-        )
+        Self::enqueue_local_replication(registry, peer_id, None, Some((key, generation)), bytes)
     }
 
     /// A placement offer belongs to the registration the tracker recorded.
@@ -1026,10 +1019,9 @@ impl SessionTxRegistry {
         Self::enqueue_local_replication(
             registry,
             peer_id,
-            Some(registration),
+            Some((registration, receipt.guard())),
             None,
             bytes,
-            Some(receipt.guard()),
         )
         .then_some(receipt)
     }
@@ -1037,16 +1029,18 @@ impl SessionTxRegistry {
     fn enqueue_local_replication(
         registry: &Arc<RwLock<Self>>,
         peer_id: NodeIdBytes,
-        registration: Option<u64>,
+        registration: Option<(u64, ReplicationCompletion)>,
         publication: Option<([u8; 32], u64)>,
         bytes: Vec<u8>,
-        completion: Option<ReplicationCompletion>,
     ) -> bool {
         let guard = registry.read().unwrap_or_else(|p| p.into_inner());
         let Some(live) = guard.live_registration(&peer_id) else {
             return false;
         };
-        if registration.is_some_and(|expected| expected != live) {
+        if registration
+            .as_ref()
+            .is_some_and(|(expected, _)| *expected != live)
+        {
             return false;
         }
         let accepted = guard.replication.enqueue(
@@ -1056,7 +1050,6 @@ impl SessionTxRegistry {
             publication,
             bytes,
             Arc::clone(&guard.drops_total),
-            completion,
         );
         if !accepted {
             guard.drops_total.fetch_add(1, Ordering::Relaxed);

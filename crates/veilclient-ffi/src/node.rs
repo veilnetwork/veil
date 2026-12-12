@@ -2207,14 +2207,18 @@ mod tests {
                 .unwrap()
                 .filter_map(|entry| entry.ok())
                 .filter(|entry| {
-                    entry.file_name().to_string_lossy().starts_with("veil-deferred-")
+                    entry
+                        .file_name()
+                        .to_string_lossy()
+                        .starts_with("veil-deferred-")
                 })
                 .map(|entry| entry.path())
                 .collect::<Vec<_>>();
             unsafe { veil_node_stop(node) };
             assert!(ready, "diagnostic logging must not block deferred boot");
             assert_eq!(
-                work_dirs.len(), 1,
+                work_dirs.len(),
+                1,
                 "deferred child must be inside the host runtime"
             );
             assert!(

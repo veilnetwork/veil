@@ -1,6 +1,6 @@
 [package]
 name = "veilclient-ffi"
-version = "0.11.63"
+version = "0.12.0"
 edition = "2024"
 license = "MIT OR Apache-2.0"
 description = "C-FFI surface around veilclient — driver for non-Rust hosts (Flutter, Swift, Kotlin)"
@@ -31,7 +31,7 @@ allow-empty-seeds = ["veilclient/allow-empty-seeds"]
 production-seeds  = ["veilclient/production-seeds"]
 testnet-seeds     = ["veilclient/testnet-seeds"]
 test-low-difficulty = ["veilclient/test-low-difficulty"]
-packet-tunnel = ["dep:tun2proxy", "dep:tun", "dep:serde", "dep:serde_json"]
+packet-tunnel = ["dep:tun2proxy", "dep:tun", "dep:serde"]
 
 # Embed a full veil node IN-PROCESS (no `veil-cli` subprocess) — for sandboxed
 # desktop + mobile (iOS) hosts that cannot spawn a child process. Pulls
@@ -39,7 +39,6 @@ packet-tunnel = ["dep:tun2proxy", "dep:tun", "dep:serde", "dep:serde_json"]
 # C++ RocksDB cold store off mobile. Add `node-embedded-rocksdb` for a
 # persistent DHT on desktop/server.
 node-embedded = [
-    "dep:serde_json",
     "dep:veil-node-runtime",
     "dep:veil-ipc",
     "dep:veil-cfg",
@@ -120,7 +119,8 @@ tun2proxy = { version = "=0.8.2", default-features = false, optional = true }
 # same packet-tunnel feature so non-VPN builds do not pull platform glue.
 tun = { version = "=0.8.13", features = ["async"], optional = true }
 serde = { version = "1", features = ["derive"], optional = true }
-serde_json = { version = "1", optional = true }
+# Publication-time configuration is accepted by the standalone identity API.
+serde_json = "1"
 tempfile = { version = "3", optional = true }
 
 # Windows: the descriptor-relative walk in `fs_beneath`. `NtCreateFile` with a

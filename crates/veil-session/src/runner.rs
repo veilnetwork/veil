@@ -5882,7 +5882,9 @@ impl SessionRunner {
                     ));
                 }
                 if crate::rt_trace::rt_trace_enabled() {
-                    for (slot, actor_bytes, free_slots, progress) in auxiliary_apps.trace_progress(now) {
+                    for (slot, actor_bytes, free_slots, progress) in
+                        auxiliary_apps.trace_progress(now)
+                    {
                         self.logger.info("session.rt_trace.auxiliary_app_state", format!(
                             "peer_id={} slot={slot} actor_buffered_bytes={actor_bytes} actor_free_slots={free_slots} record_buffered_bytes={} receive_buffered_bytes={} completed_records={} received_records={} completed_wire_bytes={} received_wire_bytes={} timed_writes={} write_time_us={} scope=local_transport",
                             hex_short(&self.peer_id), progress.outgoing_buffered_bytes,

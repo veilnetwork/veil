@@ -4504,14 +4504,17 @@ async fn reader_task(
                         break 7;
                     }
                     let fatal_delivery = p.kind == veilcore::proto::event_kind::IPC_DELIVERY_STATUS
-                        && p.payload.len() == 17 && p.payload[0] == 1
+                        && p.payload.len() == 17
+                        && p.payload[0] == 1
                         && p.payload[13..17] != [0; 4];
                     let event = VeilEvent {
                         kind: p.kind,
                         payload: p.payload,
                     };
                     dispatch.lock().await.dispatch_event(event);
-                    if fatal_delivery { break 8; }
+                    if fatal_delivery {
+                        break 8;
+                    }
                 }
             }
             LocalAppMsg::AppSendFailed => {

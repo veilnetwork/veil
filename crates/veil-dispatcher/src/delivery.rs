@@ -18,6 +18,13 @@ use veil_proto::{
 use veil_types::NodeIdBytes;
 use veil_util::{lock, rlock, wlock};
 
+/// All forward paths retain the incoming carrier and the same elapsed deadline.
+#[derive(Clone, Copy, Default)]
+struct ForwardIngress<'a> {
+    carrier: Option<&'a veil_anonymity::circuit_carrier::Carrier>,
+    deadline: Option<std::time::Instant>,
+}
+
 fn delivery_status_frame(status: &DeliveryStatusPayload) -> Vec<u8> {
     let mut header = FrameHeader::new(
         FrameFamily::Delivery as u8,
@@ -27,23 +34,10 @@ fn delivery_status_frame(status: &DeliveryStatusPayload) -> Vec<u8> {
     veil_proto::codec::encode_frame(&header, &status.encode())
 }
 
-/// produce a u64 randomness seed for `pick_weighted` from a
-/// `trace_id` (already random per-frame) folded with the current monotonic
-/// nanosecond tick. Concatenating an already-random per-frame id with a
-/// fast-changing local clock avoids two failure modes: (a) deterministic
-/// repetition when the same frame is re-dispatched (would always pick the
-/// same gateway) (b) adversarial trace_id selection biasing the choice.
+/// Sample each gateway choice independently, including retries of the
+/// same trace on a system with frozen or pre-epoch wall time.
 pub fn rand_seed_for_pick(trace_id: u64) -> u64 {
-    let nanos = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|d| d.as_nanos() as u64)
-        .unwrap_or(0);
-    // Mix with xorshift64 step so low-order bits propagate.
-    let mut x = trace_id ^ nanos.rotate_left(17);
-    x ^= x << 13;
-    x ^= x >> 7;
-    x ^= x << 17;
-    x
+    trace_id ^ rand::random::<u64>()
 }
 
 /// Decide what this node actually KNOWS about the `sender_node_id` a frame
@@ -211,10 +205,10 @@ impl FrameDispatcher {
         peer: &NodeIdBytes,
         priority: u8,
         mut frame: Vec<u8>,
-        carrier: Option<&veil_anonymity::circuit_carrier::Carrier>,
+        ingress: ForwardIngress<'_>,
         ack: Option<ForwardAck>,
-        deadline: Option<std::time::Instant>,
     ) -> Result<(), veil_session::SendToError> {
+        let ForwardIngress { carrier, deadline } = ingress;
         if let Some(deadline) = deadline {
             let remaining = deadline.saturating_duration_since(std::time::Instant::now());
             if remaining.as_millis() == 0
@@ -328,9 +322,8 @@ impl FrameDispatcher {
             sender_peer_id,
             traffic_class,
             relay_hops_out,
-            None,
+            ForwardIngress::default(),
             false,
-            None,
         )
     }
 
@@ -340,9 +333,8 @@ impl FrameDispatcher {
         sender_peer_id: NodeId,
         traffic_class: u8,
         relay_hops_out: u8,
-        carrier: Option<&veil_anonymity::circuit_carrier::Carrier>,
+        ingress: ForwardIngress<'_>,
         private_ordered: bool,
-        deadline: Option<std::time::Instant>,
     ) -> bool {
         let Some(targets) = self.resolve_sovereign_delivery_targets(&payload.envelope.recipient)
         else {
@@ -364,7 +356,7 @@ impl FrameDispatcher {
         let body_len = 32 + envelope_bytes.len() + suffix.len();
         let total_wire_len = veil_proto::header::HEADER_SIZE + body_len;
 
-        let ack = self.forward_ack(payload, sender_peer_id, carrier);
+        let ack = self.forward_ack(payload, sender_peer_id, ingress.carrier);
         let reg_guard = rlock!(reg);
         for target in targets {
             // Split-horizon + self-loop filtering (mirrors the same
@@ -384,15 +376,7 @@ impl FrameDispatcher {
             frame.extend_from_slice(&suffix);
 
             if self
-                .send_forward_on_ingress(
-                    &reg_guard,
-                    &target,
-                    traffic_class,
-                    frame,
-                    carrier,
-                    ack,
-                    deadline,
-                )
+                .send_forward_on_ingress(&reg_guard, &target, traffic_class, frame, ingress, ack)
                 .is_ok()
             {
                 if private_ordered && reg_guard.relay_pressured(&target, true, None) == Some(true) {
@@ -1071,8 +1055,7 @@ impl FrameDispatcher {
             fwd_dst,
             relay_hops_out,
             traffic_class,
-            None,
-            None,
+            ForwardIngress::default(),
         )
     }
 
@@ -1083,8 +1066,7 @@ impl FrameDispatcher {
         fwd_dst: NodeIdBytes,
         relay_hops_out: u8,
         traffic_class: u8,
-        carrier: Option<&veil_anonymity::circuit_carrier::Carrier>,
-        deadline: Option<std::time::Instant>,
+        ingress: ForwardIngress<'_>,
     ) -> bool {
         let (Some(gl), Some(reg)) = (&self.gateway_list, &self.session_tx_registry) else {
             return false;
@@ -1128,17 +1110,9 @@ impl FrameDispatcher {
         frame.extend_from_slice(&gw);
         frame.extend_from_slice(&envelope_bytes);
         frame.extend_from_slice(&gw_suffix);
-        let ack = self.forward_ack(payload, peer_id, carrier);
-        self.send_forward_on_ingress(
-            &rlock!(reg),
-            &gw,
-            traffic_class,
-            frame,
-            carrier,
-            ack,
-            deadline,
-        )
-        .is_ok()
+        let ack = self.forward_ack(payload, peer_id, ingress.carrier);
+        self.send_forward_on_ingress(&rlock!(reg), &gw, traffic_class, frame, ingress, ack)
+            .is_ok()
     }
 
     /// DHT recursive-relay fallback: when neither route_cache nor a gateway
@@ -1364,10 +1338,12 @@ impl FrameDispatcher {
             &payload,
             peer_id,
             traffic_class,
-            carrier.as_ref(),
+            ForwardIngress {
+                carrier: carrier.as_ref(),
+                deadline,
+            },
             relay_hops_out,
             !lossy_retry,
-            deadline,
         );
         self.app_registry.note_delivery_stage(
             if admitted {
@@ -1396,11 +1372,11 @@ impl FrameDispatcher {
         payload: &ForwardPayload,
         peer_id: NodeId,
         traffic_class: u8,
-        carrier: Option<&veil_anonymity::circuit_carrier::Carrier>,
+        ingress: ForwardIngress<'_>,
         relay_hops_out: u8,
         ordered: bool,
-        deadline: Option<std::time::Instant>,
     ) -> bool {
+        let ForwardIngress { carrier, deadline } = ingress;
         let private_ordered =
             ordered && carrier.is_none() && self.app_registry.peer_revocations_enabled();
         // sovereign fast-path. If a live, authenticated
@@ -1415,9 +1391,8 @@ impl FrameDispatcher {
             peer_id,
             traffic_class,
             relay_hops_out,
-            carrier,
+            ingress,
             private_ordered,
-            deadline,
         ) {
             return true;
         }
@@ -1499,9 +1474,8 @@ impl FrameDispatcher {
                 &dst,
                 traffic_class,
                 make_fwd_frame(dst),
-                carrier,
+                ingress,
                 ack,
-                deadline,
             );
             if direct.is_ok() {
                 if private_ordered && reg_guard.relay_pressured(&dst, true, None) == Some(true) {
@@ -1518,9 +1492,8 @@ impl FrameDispatcher {
                     &hop,
                     traffic_class,
                     frame,
-                    carrier,
+                    ingress,
                     ack,
-                    deadline,
                 ) {
                     Ok(()) => true,
                     Err(error) => {
@@ -1694,8 +1667,7 @@ impl FrameDispatcher {
             fwd_dst,
             relay_hops_out,
             traffic_class,
-            carrier,
-            deadline,
+            ingress,
         ) {
             return true;
         }
@@ -3549,10 +3521,9 @@ mod tests {
             &forward,
             upstream.into(),
             priority,
-            None,
+            super::ForwardIngress::default(),
             1,
             true,
-            None
         ));
         assert!(from_relay.try_recv().is_err());
         while unrelated.try_recv().is_ok() {}
@@ -3562,10 +3533,9 @@ mod tests {
             &forward,
             upstream.into(),
             priority,
-            None,
+            super::ForwardIngress::default(),
             1,
             true,
-            None
         ));
         let (_, frame) = from_relay.try_recv().expect("scoped route withdrawal");
         assert!(
@@ -5346,29 +5316,15 @@ mod tests {
 
     #[test]
     fn rand_seed_for_pick_changes_across_calls_with_same_trace_id() {
-        // Same trace_id called twice in quick succession should still produce
-        // distinct seeds — the wall-clock nanos component dominates. This
-        // matters because a re-dispatched frame with identical trace_id must
-        // not always pick the same gateway (would defeat diversification).
-        //
-        // Use sleep instead of a tight CPU loop: on modern fast CPUs (M2/M3)
-        // 1 000 black-box multiplies retire in well under a microsecond, which
-        // is shorter than the macOS `clock_gettime` resolution for some
-        // CLOCK_REALTIME backends.  100 µs sleep guarantees the OS wall clock
-        // advances past the SystemTime granularity bound on every supported
-        // platform.
+        // A retry can select a different gateway without waiting for a tick.
         let trace = 0xDEAD_BEEF_CAFE_BABEu64;
         let s1 = super::rand_seed_for_pick(trace);
-        std::thread::sleep(std::time::Duration::from_micros(100));
         let s2 = super::rand_seed_for_pick(trace);
         assert_ne!(s1, s2, "seed must change across calls (got {s1} == {s2})");
     }
 
     #[test]
     fn rand_seed_for_pick_differs_per_trace_id() {
-        // Two simultaneous calls with different trace_ids should differ —
-        // even if they happen in the same nanosecond, the trace_id XOR'd
-        // into the seed propagates through the xorshift mixing.
         let s1 = super::rand_seed_for_pick(0x1111_1111_1111_1111);
         let s2 = super::rand_seed_for_pick(0x2222_2222_2222_2222);
         assert_ne!(s1, s2);

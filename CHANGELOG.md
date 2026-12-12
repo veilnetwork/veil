@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+## v0.12.0 — 2026-12-12
+
 ### Added
 
 - Support named, optionally keyed permanent rendezvous points for discovery
@@ -19,6 +21,7 @@
   restarts where the platform supplies a boot identifier.
 - Bind short-lived publication evidence to the boot and configured
   witnesses. A look-ahead window cannot hide a regressing elapsed clock.
+- Choose a fresh gateway routing seed independently of the local calendar.
 - Report local delivery refusal and IPC termination and recover unanswered
   ratchet initialization.
 
