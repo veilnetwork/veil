@@ -601,12 +601,19 @@ pub fn verify_identity_proof(
     proof: &IdentityProof,
     now_unix_secs: u64,
 ) -> Result<ValidatedIdentity, ProofVerifyError> {
-    verify_identity_proof_with_freshness(proof, now_unix_secs, true)
+    verify_identity_proof_with_freshness(proof, calendar_instant(now_unix_secs), true)
+}
+
+fn calendar_instant(now_unix_secs: u64) -> PublicationTimeInterval {
+    PublicationTimeInterval {
+        earliest_unix: now_unix_secs,
+        latest_unix: now_unix_secs,
+    }
 }
 
 fn verify_identity_proof_with_freshness(
     proof: &IdentityProof,
-    now_unix_secs: u64,
+    now: PublicationTimeInterval,
     verify_proof_calendar: bool,
 ) -> Result<ValidatedIdentity, ProofVerifyError> {
     use veil_crypto::identity::compute_node_id;
@@ -621,9 +628,9 @@ fn verify_identity_proof_with_freshness(
     }
 
     // 2. Validity window upper bound (proof itself).
-    if verify_proof_calendar && now_unix_secs > proof.proof_valid_until_unix {
+    if verify_proof_calendar && now.latest_unix > proof.proof_valid_until_unix {
         return Err(ProofVerifyError::Expired {
-            now: now_unix_secs,
+            now: now.latest_unix,
             valid_until: proof.proof_valid_until_unix,
         });
     }
@@ -638,19 +645,19 @@ fn verify_identity_proof_with_freshness(
     }
 
     // 4. Per-delegation expiry.
-    if now_unix_secs > proof.key_valid_until_unix {
+    if now.latest_unix > proof.key_valid_until_unix {
         return Err(ProofVerifyError::KeyExpired {
-            now: now_unix_secs,
+            now: now.latest_unix,
             valid_until: proof.key_valid_until_unix,
         });
     }
     // 4'. Per-delegation lower bound.
     // Same legacy-zero handling as in `verify_identity_document`.
     if proof.key_valid_from_unix > 0
-        && now_unix_secs.saturating_add(TIME_VALIDITY_SKEW_SECS) < proof.key_valid_from_unix
+        && now.earliest_unix.saturating_add(TIME_VALIDITY_SKEW_SECS) < proof.key_valid_from_unix
     {
         return Err(ProofVerifyError::KeyNotYetValid {
-            now: now_unix_secs,
+            now: now.earliest_unix,
             valid_from: proof.key_valid_from_unix,
             skew: TIME_VALIDITY_SKEW_SECS,
         });
@@ -672,7 +679,7 @@ fn verify_identity_proof_with_freshness(
     // (legacy / uninitialized) and are accepted silently — same
     // "0-as-sentinel" rule as the other lower-bound fields.
     if verify_proof_calendar && proof.freshness_hour > 0 {
-        let actual_hour = now_unix_secs / 3600;
+        let actual_hour = now.latest_unix / 3600;
         let declared_hour = proof.freshness_hour as u64;
         let drift = actual_hour.abs_diff(declared_hour);
         if drift > FRESHNESS_HOUR_SKEW {
@@ -852,6 +859,8 @@ pub enum FrameProofError {
     EphemeralPkMismatch,
     #[error("identity_proof frame: invalid session binding or calendar fields")]
     InvalidSessionBinding,
+    #[error("identity_proof frame: {0}")]
+    PublicationTime(#[from] PublicationTimeError),
     #[error("identity_proof frame: verifier rejected the proof: {0}")]
     Verify(#[from] ProofVerifyError),
 }
@@ -877,13 +886,29 @@ pub fn verify_identity_proof_frame(
     ka_ephemeral_pubkey: &[u8; 32],
     now_unix_secs: u64,
 ) -> Result<ValidatedIdentity, FrameProofError> {
+    verify_legacy_proof_frame(body, ka_ephemeral_pubkey, calendar_instant(now_unix_secs))
+}
+
+pub fn verify_identity_proof_frame_at_publication_time(
+    body: &[u8],
+    ka_ephemeral_pubkey: &[u8; 32],
+    time: &VerifiedPublicationTime,
+) -> Result<ValidatedIdentity, FrameProofError> {
+    verify_legacy_proof_frame(body, ka_ephemeral_pubkey, time.current_interval()?)
+}
+
+fn verify_legacy_proof_frame(
+    body: &[u8],
+    ka_ephemeral_pubkey: &[u8; 32],
+    now: PublicationTimeInterval,
+) -> Result<ValidatedIdentity, FrameProofError> {
     let proof = IdentityProof::decode(body)?;
 
     if proof.ephemeral_x25519_pk != *ka_ephemeral_pubkey {
         return Err(FrameProofError::EphemeralPkMismatch);
     }
 
-    let validated = verify_identity_proof(&proof, now_unix_secs)?;
+    let validated = verify_identity_proof_with_freshness(&proof, now, true)?;
     Ok(validated)
 }
 
@@ -906,6 +931,34 @@ pub fn verify_session_identity_proof_frame(
     recipient_ephemeral_key: &[u8; 32],
     now_unix_secs: u64,
 ) -> Result<ValidatedIdentity, FrameProofError> {
+    verify_session_proof_frame(
+        body,
+        sender_ephemeral_key,
+        recipient_ephemeral_key,
+        calendar_instant(now_unix_secs),
+    )
+}
+
+pub fn verify_session_identity_proof_frame_at_publication_time(
+    body: &[u8],
+    sender_ephemeral_key: &[u8; 32],
+    recipient_ephemeral_key: &[u8; 32],
+    time: &VerifiedPublicationTime,
+) -> Result<ValidatedIdentity, FrameProofError> {
+    verify_session_proof_frame(
+        body,
+        sender_ephemeral_key,
+        recipient_ephemeral_key,
+        time.current_interval()?,
+    )
+}
+
+fn verify_session_proof_frame(
+    body: &[u8],
+    sender_ephemeral_key: &[u8; 32],
+    recipient_ephemeral_key: &[u8; 32],
+    now: PublicationTimeInterval,
+) -> Result<ValidatedIdentity, FrameProofError> {
     let proof = IdentityProof::decode(body)?;
     if proof.proof_valid_until_unix != 0
         || proof.freshness_hour != 0
@@ -916,7 +969,7 @@ pub fn verify_session_identity_proof_frame(
     }
     Ok(verify_identity_proof_with_freshness(
         &proof,
-        now_unix_secs,
+        now,
         false,
     )?)
 }

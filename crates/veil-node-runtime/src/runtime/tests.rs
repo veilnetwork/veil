@@ -2415,6 +2415,146 @@ async fn exchanged_peer_waits_for_a_fallback_slot_before_connecting() {
 }
 
 #[tokio::test(flavor = "current_thread")]
+async fn applied_publication_time_is_used_at_the_live_listener() {
+    use base64::{Engine as _, engine::general_purpose::STANDARD};
+    use veil_cfg::sovereign_flow::{CreateIdentityOptions, create_identity, load_identity_sk};
+    use veil_identity::publication_time_transport::{
+        PublicationTimeConfig, PublicationTimeWitnessConfig, answer_publication_time,
+    };
+    use veil_identity::sovereign::SovereignIdentity;
+    use veil_session::handshake::SovereignHandshakeCtx;
+
+    let remote_dir = tempfile::tempdir().unwrap();
+    let local_now = veil_util::unix_secs_now_u64();
+    let witnessed_now = local_now - 2 * 86_400;
+    create_identity(CreateIdentityOptions {
+        veil_dir: remote_dir.path().to_path_buf(),
+        save_encrypted_with_password: None,
+        argon2_params_override: None,
+        extra_entropy: None,
+        instance_label: "witnessed-admission".into(),
+        pow_difficulty: 0,
+        issued_at_unix: witnessed_now - 60,
+        valid_until_unix: witnessed_now + 3600,
+        algo: SignatureAlgorithm::Ed25519,
+    })
+    .unwrap();
+    let remote = SovereignIdentity::load_from_dir(remote_dir.path()).unwrap();
+    let remote_seed = load_identity_sk(remote_dir.path()).unwrap();
+    let remote_key = ed25519_dalek::SigningKey::from_bytes(remote_seed.as_array());
+    let peer = HandshakeIdentity {
+        algo: SignatureAlgorithm::Ed25519,
+        public_key: STANDARD.encode(remote_key.verifying_key().to_bytes()),
+        private_key: STANDARD.encode(remote_key.as_bytes()),
+        nonce: veil_cfg::default_nonce_base64(),
+        node_id: NodeId::from(*remote.node_id()),
+    };
+
+    let scope = [0x54; 32];
+    let mut witnesses = Vec::new();
+    let mut servers = tokio::task::JoinSet::new();
+    for (index, report) in [witnessed_now, witnessed_now, local_now]
+        .into_iter()
+        .enumerate()
+    {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let key = ed25519_dalek::SigningKey::from_bytes(&[index as u8 + 1; 32]);
+        witnesses.push(PublicationTimeWitnessConfig {
+            address: listener.local_addr().unwrap(),
+            public_key: veil_util::hex_str(&key.verifying_key().to_bytes()),
+        });
+        servers.spawn(async move {
+            let (stream, _) = listener.accept().await.unwrap();
+            answer_publication_time(stream, &scope, &key, || Some((report, 0)))
+                .await
+                .unwrap();
+        });
+    }
+
+    let mut config = runtime_config_with_listen();
+    config.peers.clear();
+    config.global.builtin_seed_policy = veil_cfg::BuiltinSeedPolicy::Never;
+    config.global.meeting_points = veil_cfg::MeetingPoints::Only(Vec::new());
+    let local_dir = tempfile::tempdir().unwrap();
+    let path = local_dir.path().join("config.toml");
+    veil_cfg::save_config(&path, &config).unwrap();
+    let runtime = Arc::new(tokio::sync::Mutex::new(
+        NodeRuntime::start(&path, true).await.unwrap(),
+    ));
+
+    for configured in [false, true] {
+        if configured {
+            config.publication_time = Some(PublicationTimeConfig {
+                scope: veil_util::hex_str(&scope),
+                witnesses: witnesses.clone().try_into().unwrap(),
+            });
+            let updated = local_dir.path().join("replacement.toml");
+            veil_cfg::save_config(&updated, &config).unwrap();
+            NodeRuntime::apply_config_bytes_via_arc(
+                Arc::clone(&runtime),
+                &fs::read_to_string(updated).unwrap(),
+                false,
+            )
+            .await
+            .unwrap();
+        }
+        let listen = runtime.lock().await.listens()[0].local_addr.clone().unwrap();
+        let mut stream = TcpStream::connect(listen).await.unwrap();
+        let result = timeout(
+            Duration::from_secs(8),
+            perform_ovl1_handshake(
+                &mut stream,
+                &peer,
+                veil_cfg::NodeRole::Core,
+                veil_cfg::DiscoveryMode::Public,
+                None,
+                None,
+                None,
+                Some([0; 32]),
+                None,
+                None,
+                Some(SovereignHandshakeCtx {
+                    sovereign: &remote,
+                    now_unix_secs: local_now,
+                    publication_time: None,
+                    local_mlkem_dk_seed: None,
+                }),
+                &[],
+                false,
+                true,
+                None,
+                None,
+                None,
+            ),
+        )
+        .await
+        .unwrap();
+        if configured {
+            assert!(result.unwrap().validated_sovereign_identity.is_some());
+            timeout(Duration::from_secs(2), async {
+                loop {
+                    if runtime.lock().await.sessions().iter().any(|session| {
+                        session.node_id == Some(peer.node_id)
+                            && session.state == crate::types::SessionState::Active
+                    }) {
+                        break;
+                    }
+                    sleep(Duration::from_millis(10)).await;
+                }
+            })
+            .await
+            .expect("witness-verified peer admitted");
+        } else {
+            assert!(result.is_err());
+        }
+    }
+    while let Some(joined) = servers.join_next().await {
+        joined.unwrap();
+    }
+    runtime.lock().await.stop().await.unwrap();
+}
+
+#[tokio::test(flavor = "current_thread")]
 async fn inbound_listen_creates_session() {
     let path =
         save_test_config("node-runtime-session-create", runtime_config_with_listen()).unwrap();

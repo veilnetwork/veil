@@ -715,7 +715,10 @@ pub async fn register_connection_session(
         // capabilities exchange whenever this transport exposes DATAGRAMs;
         // TCP/obfs4/TLS keep their existing 1-RTT fast path unchanged. A future
         // versioned ticket can carry capability flags and remove this gate.
-        let allow_fast_resumption = quic_datagrams.is_none();
+        // Tickets skip the device delegation proof. When using witnessed
+        // time, re-check that proof on every newly admitted connection.
+        let publication_time = runtime.identity.publication_time.as_deref();
+        let allow_fast_resumption = quic_datagrams.is_none() && publication_time.is_none();
         let (resume_ticket, ticket_verifier) = match source {
             SessionSource::Outbound(_) => {
                 let ticket = allow_fast_resumption
@@ -743,6 +746,7 @@ pub async fn register_connection_session(
                 .duration_since(std::time::UNIX_EPOCH)
                 .map(|d| d.as_secs())
                 .unwrap_or(0),
+            publication_time,
             local_mlkem_dk_seed: None,
         });
         let listener_advertisements: Vec<String> = {

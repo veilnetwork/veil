@@ -112,10 +112,12 @@ impl<T: LocalHandshakeIdentity + ?Sized> LocalHandshakeIdentity for std::sync::A
 
 use crate::manager::RemoteRole;
 use veil_identity::{
+    publication_time_transport::PublicationTimeSource,
     sovereign::SovereignIdentity,
     verify::{
         ValidatedIdentity, session_identity_proof_challenge, verify_identity_proof_frame,
-        verify_session_identity_proof_frame,
+        verify_identity_proof_frame_at_publication_time, verify_session_identity_proof_frame,
+        verify_session_identity_proof_frame_at_publication_time,
     },
 };
 
@@ -143,6 +145,8 @@ pub struct SovereignHandshakeCtx<'a> {
     /// Calendar used for signed delegation validity and legacy proof dates.
     /// Injected so tests can pin clock state.
     pub now_unix_secs: u64,
+    /// Configured calendar evidence for peer delegation checks.
+    pub publication_time: Option<&'a PublicationTimeSource>,
 
     /// local ML-KEM-768 decapsulation seed.
     /// When present AND `peer_mlkem_ek_override` (or peer's published
@@ -1501,7 +1505,19 @@ where
         })?;
         // 1. Sign + send the proof in the negotiated mode. Capability
         // negotiation is covered by the final transcript confirmation.
-        let now = ctx.now_unix_secs;
+        let time_error = |error| {
+            HandshakeError(format!(
+                "OVL1 IDENTITY_PROOF{label_suffix}: publication time: {error}"
+            ))
+        };
+        let time = match ctx.publication_time {
+            Some(source) => Some(source.current().await.map_err(time_error)?),
+            None => None,
+        };
+        let now = match &time {
+            Some(time) => time.current_interval().map_err(time_error)?.earliest_unix,
+            None => ctx.now_unix_secs,
+        };
         let session_proof = caps.session_identity_proof_negotiated(&remote_capabilities);
         let (challenge, valid_until, freshness_hour) = if session_proof {
             (
@@ -1562,10 +1578,20 @@ where
             );
         }
         remote_transcript.update(&body);
-        let checked = if session_proof {
-            verify_session_identity_proof_frame(&body, &remote_pubkey, &local_pubkey_bytes, now)
-        } else {
-            verify_identity_proof_frame(&body, &remote_pubkey, now)
+        let checked = match (session_proof, time.as_deref()) {
+            (true, Some(time)) => verify_session_identity_proof_frame_at_publication_time(
+                &body,
+                &remote_pubkey,
+                &local_pubkey_bytes,
+                time,
+            ),
+            (true, None) => {
+                verify_session_identity_proof_frame(&body, &remote_pubkey, &local_pubkey_bytes, now)
+            }
+            (false, Some(time)) => {
+                verify_identity_proof_frame_at_publication_time(&body, &remote_pubkey, time)
+            }
+            (false, None) => verify_identity_proof_frame(&body, &remote_pubkey, now),
         };
         let validated = checked.map_err(|e| {
             HandshakeError(format!(
@@ -2573,6 +2599,9 @@ mod tests {
     #[tokio::test]
     async fn a_device_may_answer_for_its_identity_when_it_proves_delegation() {
         use veil_cfg::sovereign_flow::{CreateIdentityOptions, create_identity};
+        use veil_identity::publication_time_transport::{
+            PublicationTimeWitness, answer_publication_time,
+        };
         use veil_identity::sovereign::SovereignIdentity;
         // PoW difficulty no longer used by IdentityDocument; field retained for API stability
         const DEFAULT_IDENTITY_POW_DIFFICULTY: u32 = 0;
@@ -2638,6 +2667,7 @@ mod tests {
             sovereign: &SovereignIdentity,
             now: u64,
             outbound: bool,
+            publication_time: Option<&PublicationTimeSource>,
         ) -> Result<OvlHandshakeResult> {
             perform_ovl1_handshake(
                 &mut stream,
@@ -2653,6 +2683,7 @@ mod tests {
                 Some(SovereignHandshakeCtx {
                     sovereign,
                     now_unix_secs: now,
+                    publication_time,
                     local_mlkem_dk_seed: None,
                 }),
                 &[],
@@ -2663,6 +2694,34 @@ mod tests {
                 None,
             )
             .await
+        }
+
+        async fn time_source(
+            now: u64,
+            offsets: [i64; 3],
+        ) -> (PublicationTimeSource, tokio::task::JoinSet<()>) {
+            let scope = [0x43; 32];
+            let mut witnesses = Vec::new();
+            let mut servers = tokio::task::JoinSet::new();
+            for (index, offset) in offsets.into_iter().enumerate() {
+                let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+                let key = ed25519_dalek::SigningKey::from_bytes(&[index as u8 + 1; 32]);
+                witnesses.push(PublicationTimeWitness {
+                    address: listener.local_addr().unwrap(),
+                    public_key: key.verifying_key().to_bytes(),
+                });
+                let reported = now.checked_add_signed(offset).unwrap();
+                servers.spawn(async move {
+                    let (stream, _) = listener.accept().await.unwrap();
+                    answer_publication_time(stream, &scope, &key, || Some((reported, 0)))
+                        .await
+                        .unwrap();
+                });
+            }
+            (
+                PublicationTimeSource::new(scope, witnesses.try_into().ok().unwrap()).unwrap(),
+                servers,
+            )
         }
 
         // The sender's transport key is distinct from its claimed identity.
@@ -2676,8 +2735,8 @@ mod tests {
                 let (alice_res, bob_res) =
                     tokio::time::timeout(std::time::Duration::from_secs(5), async {
                         tokio::join!(
-                            run(a, &alice, &alice_sov, now, true),
-                            run(b, &bob, &bob_sov, bob_now, false),
+                            run(a, &alice, &alice_sov, now, true, None),
+                            run(b, &bob, &bob_sov, bob_now, false, None),
                         )
                     })
                     .await
@@ -2716,6 +2775,55 @@ mod tests {
                     bob_res.session_keys.session_id
                 );
                 assert_eq!(alice_res.session_keys.tx_key, bob_res.session_keys.rx_key);
+            }
+        }
+
+        const TEN_YEARS: i64 = 3650 * 86_400;
+        let (source, mut witnesses) = time_source(now, [0, 0, TEN_YEARS]).await;
+        for magnitude in [120, 300, 1800, 3600, 86_400, 365 * 86_400, TEN_YEARS] {
+            for offset in [-magnitude, magnitude] {
+                let (a, b) = duplex(64 * 1024);
+                let bob_now = now.checked_add_signed(offset).unwrap();
+                let (alice_res, bob_res) = tokio::join!(
+                    run(a, &alice, &alice_sov, now, true, Some(&source)),
+                    run(b, &bob, &bob_sov, bob_now, false, Some(&source)),
+                );
+                let alice_res =
+                    alice_res.unwrap_or_else(|err| panic!("alice offset {offset}: {err}"));
+                let bob_res = bob_res.unwrap_or_else(|err| panic!("bob offset {offset}: {err}"));
+                assert_eq!(
+                    bob_res.validated_sovereign_identity.unwrap().node_id,
+                    alice_id
+                );
+                assert_eq!(alice_res.session_keys.tx_key, bob_res.session_keys.rx_key);
+            }
+        }
+        while let Some(joined) = witnesses.join_next().await {
+            joined.unwrap();
+        }
+
+        // A plausible local date cannot override the verified expiry or an
+        // unavailable quorum. Use the signed expiry itself to cover the
+        // interval crossing the last possible second of validity.
+        for (reported, offsets, reason) in [
+            (
+                1_700_000_000 + 7 * 86_400,
+                [0, 0, TEN_YEARS],
+                "delegation expired",
+            ),
+            (now, [-3600, 0, 3600], "no fresh publication time quorum"),
+        ] {
+            let (source, mut witnesses) = time_source(reported, offsets).await;
+            let (a, b) = duplex(64 * 1024);
+            let (alice_res, bob_res) = tokio::join!(
+                run(a, &alice, &alice_sov, now, true, None),
+                run(b, &bob, &bob_sov, now, false, Some(&source)),
+            );
+            assert!(alice_res.is_err());
+            let error = bob_res.unwrap_err();
+            assert!(error.0.contains(reason), "{error}");
+            while let Some(joined) = witnesses.join_next().await {
+                joined.unwrap();
             }
         }
         std::fs::remove_dir_all(&base_dir).unwrap();
@@ -2789,6 +2897,7 @@ mod tests {
             let ctx = SovereignHandshakeCtx {
                 sovereign: &alice_sov,
                 now_unix_secs: now,
+                publication_time: None,
                 local_mlkem_dk_seed: None,
             };
             // alice = outbound (writes HELLO first).
@@ -2821,6 +2930,7 @@ mod tests {
             let ctx = SovereignHandshakeCtx {
                 sovereign: &bob_sov,
                 now_unix_secs: now,
+                publication_time: None,
                 local_mlkem_dk_seed: None,
             };
             // bob = inbound (reads HELLO first).
@@ -2915,6 +3025,7 @@ mod tests {
             let ctx = SovereignHandshakeCtx {
                 sovereign: &alice_sov,
                 now_unix_secs: now,
+                publication_time: None,
                 local_mlkem_dk_seed: None,
             };
             // alice = outbound.
@@ -3456,6 +3567,7 @@ mod tests {
             let ctx = SovereignHandshakeCtx {
                 sovereign: &alice_sov,
                 now_unix_secs: now,
+                publication_time: None,
                 local_mlkem_dk_seed: None,
             };
             // alice = outbound.
@@ -3488,6 +3600,7 @@ mod tests {
             let ctx = SovereignHandshakeCtx {
                 sovereign: &bob_sov,
                 now_unix_secs: now,
+                publication_time: None,
                 local_mlkem_dk_seed: None,
             };
             // bob = inbound.

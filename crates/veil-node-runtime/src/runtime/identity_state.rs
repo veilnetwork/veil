@@ -108,6 +108,8 @@ impl SovereignIdentityCell {
 
 /// Identity-domain state owned by [`crate::node::NodeRuntime`].
 pub struct IdentityState {
+    pub publication_time:
+        Option<Arc<veil_identity::publication_time_transport::PublicationTimeSource>>,
     /// The daemon's own handshake identity (algo + raw / base64 key
     /// material). Read at every outbound handshake to assemble the
     /// `IdentityPayload`; `Arc<...>` so cloning into per-handshake
@@ -218,6 +220,9 @@ impl IdentityState {
     pub fn new(
         local_identity: Arc<HandshakeIdentity>,
         sovereign_identity: SovereignIdentityCell,
+        publication_time: Option<
+            Arc<veil_identity::publication_time_transport::PublicationTimeSource>,
+        >,
         peer_pubkeys: veil_types::PeerPubkeysCache,
         peer_sovereign_identities: PeerSovereignBindings,
         peer_roles: Arc<Mutex<PeerLruCache<u8>>>,
@@ -238,6 +243,7 @@ impl IdentityState {
         Self {
             local_identity,
             sovereign_identity,
+            publication_time,
             peer_pubkeys,
             peer_sovereign_identities,
             peer_roles,

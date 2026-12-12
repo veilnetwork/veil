@@ -146,6 +146,7 @@ impl NodeRuntime {
 
         let transport_ctx = Arc::new(veil_cfg::transport_glue::context_from_config(&config)?);
         let local_identity = Arc::new(HandshakeIdentity::from_config(&config)?);
+        let publication_time = config.publication_time_source()?.map(Arc::new);
 
         // veil_dir is home to the identity files (`device_identity_sk.bin`,
         // `mlkem.key`) read by the sovereign load and the ML-KEM key resolution.
@@ -1451,6 +1452,7 @@ impl NodeRuntime {
             identity: Arc::new(identity_state::IdentityState::new(
                 Arc::clone(&local_identity),
                 sovereign_cell,
+                publication_time,
                 Arc::clone(&peer_pubkeys),
                 Arc::clone(&peer_sovereign_identities),
                 Arc::clone(&peer_roles),

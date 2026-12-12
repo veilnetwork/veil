@@ -67,6 +67,10 @@ enum WitnessResponse {
 }
 
 impl PublicationTimeQuery {
+    pub(crate) fn validate_keys(keys: [[u8; 32]; 3]) -> Result<(), PublicationTimeError> {
+        Self::parse_keys(keys).map(|_| ())
+    }
+
     /// Begin a fresh query scoped to the publication network. The three
     /// independently configured public keys are the complete trust set.
     pub fn begin(network: [u8; 32], keys: [[u8; 32]; 3]) -> Result<Self, PublicationTimeError> {
@@ -83,6 +87,18 @@ impl PublicationTimeQuery {
         nonce: [u8; 32],
         started: Duration,
     ) -> Result<Self, PublicationTimeError> {
+        let mut wire = [0; TIME_QUERY_BYTES];
+        wire[..32].copy_from_slice(&network);
+        wire[32..].copy_from_slice(&nonce);
+        Ok(Self {
+            keys: Self::parse_keys(keys)?,
+            wire,
+            started,
+            responses: [WitnessResponse::Missing; 3],
+        })
+    }
+
+    fn parse_keys(keys: [[u8; 32]; 3]) -> Result<[VerifyingKey; 3], PublicationTimeError> {
         fn parse(bytes: &[u8; 32]) -> Result<VerifyingKey, PublicationTimeError> {
             let key = VerifyingKey::from_bytes(bytes)
                 .map_err(|_| PublicationTimeError::InvalidWitnesses)?;
@@ -96,15 +112,7 @@ impl PublicationTimeQuery {
         if a == b || a == c || b == c {
             return Err(PublicationTimeError::InvalidWitnesses);
         }
-        let mut wire = [0; TIME_QUERY_BYTES];
-        wire[..32].copy_from_slice(&network);
-        wire[32..].copy_from_slice(&nonce);
-        Ok(Self {
-            keys: [parse(&a)?, parse(&b)?, parse(&c)?],
-            wire,
-            started,
-            responses: [WitnessResponse::Missing; 3],
-        })
+        Ok([parse(&a)?, parse(&b)?, parse(&c)?])
     }
 
     pub fn request(&self) -> &[u8; TIME_QUERY_BYTES] {

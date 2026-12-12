@@ -5,6 +5,7 @@ use base64::{Engine as _, engine::general_purpose::STANDARD};
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 
 use veil_crypto::Base64PublicKey;
+use veil_identity::publication_time_transport::{PublicationTimeConfig, PublicationTimeSource};
 
 use super::{ConfigError, Result};
 
@@ -24,6 +25,9 @@ pub struct Config {
     /// Public discovery namespace, not the transport's authentication policy.
     #[serde(default, skip_serializing_if = "RendezvousConfig::is_default")]
     pub rendezvous: RendezvousConfig,
+    /// Pinned calendar authorities for OVL1 device delegation checks.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub publication_time: Option<PublicationTimeConfig>,
     /// `transport` — transport.  Always emitted (no
     /// `skip_serializing_if`) because the `[transport.rotation]`
     /// anti-DPI knob is meant to be discoverable by reading the file.
@@ -172,6 +176,23 @@ pub struct Config {
 }
 
 impl Config {
+    pub fn publication_time_source(&self) -> Result<Option<PublicationTimeSource>> {
+        self.publication_time
+            .as_ref()
+            .map(|config| {
+                if self.anonymity.onion_service {
+                    return Err(ConfigError::ValidationFailed(
+                        "direct publication time queries cannot be used with an onion service"
+                            .into(),
+                    ));
+                }
+                config.source().map_err(|error| {
+                    ConfigError::ValidationFailed(format!("publication_time: {error}"))
+                })
+            })
+            .transpose()
+    }
+
     /// The explicitly provisioned private network, when configured.
     pub fn configured_private_network(&self) -> Option<&NetworkConfig> {
         self.network
@@ -212,6 +233,7 @@ impl Default for Config {
         Self {
             global: GlobalConfig::default(),
             rendezvous: RendezvousConfig::default(),
+            publication_time: None,
             transport: TransportConfig::default(),
             peers: Vec::new(),
             listen: Vec::new(),

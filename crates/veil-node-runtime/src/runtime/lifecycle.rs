@@ -348,6 +348,7 @@ impl NodeRuntime {
         veil_cfg::require_identity(config)?; // identity section present
         let base_ctx = veil_cfg::transport_glue::context_from_config(config)?;
         let _ = HandshakeIdentity::from_config(config)?;
+        config.publication_time_source()?;
         // Dry-run the FULL state build so EVERY fallible step in `build_state`
         // is exercised here, BEFORE do_stop_tasks tears the node down — most
         // importantly the per-peer `NodeId::from_public_key` on each
@@ -422,6 +423,13 @@ impl NodeRuntime {
     /// the old ones. Called by both `reload` and `reload_via_arc`.
     pub async fn apply_reload_after_stop(&mut self, config: veil_cfg::Config) -> Result<()> {
         self.validate_configured_private_reload(&config)?;
+        // The live onion service is pinned at boot. A reload cannot authorize
+        // a direct time query by changing the requested anonymity settings.
+        let publication_time = if self.anonymity.onion_service_hops.is_none() {
+            config.publication_time_source()?.map(Arc::new)
+        } else {
+            None
+        };
         self.transport_ctx = Arc::new(veil_cfg::transport_glue::context_from_config(&config)?);
         // Δ2-a: the `[anonymity]` section is NOT re-applied on reload — the live
         // AnonymityState (relay_capable, advertised_bps, onion_service, x25519
@@ -620,6 +628,7 @@ impl NodeRuntime {
         self.identity = Arc::new(super::identity_state::IdentityState::new(
             new_local_identity,
             sovereign_cell,
+            publication_time,
             Arc::clone(&self.identity.peer_pubkeys),
             Arc::clone(&self.identity.peer_sovereign_identities),
             Arc::clone(&self.identity.peer_roles),

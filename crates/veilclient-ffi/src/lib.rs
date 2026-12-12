@@ -7161,23 +7161,7 @@ pub unsafe extern "C" fn veil_reissue_device_delegation_at_publication_time_zero
     configuration_len: usize,
     err_out: *mut *mut c_char,
 ) -> c_int {
-    use veil_identity::publication_time_transport::{
-        PublicationTimeWitness, query_publication_time,
-    };
-
-    #[derive(serde::Deserialize)]
-    #[serde(deny_unknown_fields)]
-    struct WitnessConfig {
-        address: std::net::SocketAddr,
-        public_key: String,
-    }
-
-    #[derive(serde::Deserialize)]
-    #[serde(deny_unknown_fields)]
-    struct TimeConfig {
-        scope: String,
-        witnesses: [WitnessConfig; 3],
-    }
+    use veil_identity::publication_time_transport::PublicationTimeConfig;
 
     unsafe { clear_err(err_out) };
     let Some(_secret_guard) = (unsafe { ZeroOnDrop::arm(secret, secret_len) }) else {
@@ -7197,22 +7181,12 @@ pub unsafe extern "C" fn veil_reissue_device_delegation_at_publication_time_zero
         unsafe { write_err(err_out, "veil_dir is NULL or invalid UTF-8") };
         return VEIL_ERR_INVALID_ARG;
     };
-    let config = (configuration_len <= 4096)
+    let source = (configuration_len <= 4096)
         .then(|| unsafe { slice_to_str(configuration, configuration_len) })
         .flatten()
-        .and_then(|value| serde_json::from_str::<TimeConfig>(value).ok())
-        .and_then(|config| {
-            let scope = veil_util::hex_to_array::<32>(&config.scope).ok()?;
-            let witness = |entry: WitnessConfig| {
-                Some(PublicationTimeWitness {
-                    address: entry.address,
-                    public_key: veil_util::hex_to_array::<32>(&entry.public_key).ok()?,
-                })
-            };
-            let [a, b, c] = config.witnesses;
-            Some((scope, [witness(a)?, witness(b)?, witness(c)?]))
-        });
-    let Some((scope, witnesses)) = config else {
+        .and_then(|value| serde_json::from_str::<PublicationTimeConfig>(value).ok())
+        .and_then(|config| config.source().ok());
+    let Some(source) = source else {
         unsafe { write_err(err_out, "invalid publication time configuration") };
         return VEIL_ERR_INVALID_ARG;
     };
@@ -7226,7 +7200,7 @@ pub unsafe extern "C" fn veil_reissue_device_delegation_at_publication_time_zero
             return VEIL_ERR;
         }
     };
-    let time = match runtime.block_on(query_publication_time(scope, witnesses)) {
+    let time = match runtime.block_on(source.current()) {
         Ok(time) => time,
         Err(e) => {
             unsafe { write_err(err_out, format!("publication time: {e}")) };
