@@ -59,7 +59,7 @@ impl PublicationTimeConfig {
     }
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, PartialEq, Eq)]
 pub struct PublicationTimeWitness {
     pub address: SocketAddr,
     pub public_key: [u8; 32],
@@ -89,7 +89,12 @@ impl PublicationTimeSource {
         })
     }
 
-    /// Synchronous lookups may use already verified, still-fresh evidence.
+    /// Keep a verified sample across a reload of unrelated node settings.
+    pub fn same_configuration(&self, other: &Self) -> bool {
+        self.network == other.network && self.witnesses == other.witnesses
+    }
+
+    /// Synchronous lookups may use a still-valid projection of verified time.
     pub fn cached_interval(&self) -> Option<PublicationTimeInterval> {
         self.cached_evidence()?.current_interval().ok()
     }
@@ -101,7 +106,7 @@ impl PublicationTimeSource {
         let time = evidence
             .as_ref()
             .and_then(|time| time.current_interval().ok());
-        if time.is_none() || evidence.is_some_and(|time| !time.valid_for(RECEIVE_REFRESH_MARGIN)) {
+        if time.is_none() || evidence.is_some_and(|time| !time.fresh_for(RECEIVE_REFRESH_MARGIN)) {
             self.request_receive_refresh();
         }
         time
@@ -135,12 +140,18 @@ impl PublicationTimeSource {
     pub async fn current(&self) -> Result<Arc<VerifiedPublicationTime>, PublicationTimeError> {
         if let Some(time) = self
             .cached_evidence()
-            .filter(|time| time.current_interval().is_ok())
+            .filter(|time| time.fresh_for(Duration::ZERO))
         {
             return Ok(time);
         }
         let mut retry_after = self.retry_after.lock().await;
-        self.refresh(&mut retry_after, Duration::ZERO).await
+        match self.refresh(&mut retry_after, Duration::ZERO).await {
+            Err(PublicationTimeError::NoQuorum) => self
+                .cached_evidence()
+                .filter(|time| time.current_interval().is_ok())
+                .ok_or(PublicationTimeError::NoQuorum),
+            result => result,
+        }
     }
 
     async fn refresh(
@@ -150,7 +161,7 @@ impl PublicationTimeSource {
     ) -> Result<Arc<VerifiedPublicationTime>, PublicationTimeError> {
         if let Some(time) = self
             .cached_evidence()
-            .filter(|time| time.valid_for(needed_for))
+            .filter(|time| time.fresh_for(needed_for))
         {
             return Ok(time);
         }
@@ -239,4 +250,62 @@ pub async fn answer_publication_time(
     })
     .await
     .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "publication time exchange expired"))?
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn witness_outage_keeps_the_last_quorum_but_cannot_bootstrap_time() {
+        const NETWORK: [u8; 32] = [8; 32];
+        const UTC: u64 = 1_800_000_000;
+        let mut endpoints = Vec::new();
+        let mut servers = JoinSet::new();
+        for id in 1..=3 {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let key = SigningKey::from_bytes(&[id; 32]);
+            endpoints.push(PublicationTimeWitness {
+                address: listener.local_addr().unwrap(),
+                public_key: key.verifying_key().to_bytes(),
+            });
+            servers.spawn(async move {
+                let (stream, _) = listener.accept().await.unwrap();
+                let time = if id == 3 {
+                    UTC + 10 * 365 * 86_400
+                } else {
+                    UTC
+                };
+                answer_publication_time(stream, &NETWORK, &key, || Some((time, 0)))
+                    .await
+                    .unwrap();
+            });
+        }
+        let endpoints: [_; 3] = endpoints.try_into().ok().unwrap();
+        let source = Arc::new(PublicationTimeSource::new(NETWORK, endpoints).unwrap());
+        let initial = source.current().await.unwrap();
+        assert!(initial.fresh_for(Duration::ZERO));
+        while let Some(joined) = servers.join_next().await {
+            joined.unwrap();
+        }
+
+        let cold = PublicationTimeSource::new(NETWORK, endpoints).unwrap();
+        assert!(source.same_configuration(&cold));
+        assert!(
+            !source.same_configuration(&PublicationTimeSource::new([9; 32], endpoints).unwrap())
+        );
+        assert!(matches!(
+            cold.current().await,
+            Err(PublicationTimeError::NoQuorum)
+        ));
+
+        // The production sample uses the OS sleep-inclusive clock. Tokio's
+        // simulated timer cannot advance that clock.
+        tokio::time::sleep(Duration::from_secs(31)).await;
+        assert!(!initial.fresh_for(Duration::ZERO));
+        let received = source.cached_or_request().unwrap();
+        assert!(received.earliest_unix >= UTC + 29);
+        assert!(!received.is_covered_by(UTC, UTC + 30));
+        assert!(Arc::ptr_eq(&source.current().await.unwrap(), &initial));
+    }
 }

@@ -2496,8 +2496,21 @@ async fn applied_publication_time_is_used_at_the_live_listener() {
         NodeRuntime::start(&path, true).await.unwrap(),
     ));
 
-    for configured in [false, true] {
+    for (configured, witnesses_offline) in [(false, false), (true, false), (true, true)] {
         if configured {
+            if witnesses_offline {
+                while let Some(joined) = servers.join_next().await {
+                    joined.unwrap();
+                }
+                let source = runtime
+                    .lock()
+                    .await
+                    .identity
+                    .publication_time
+                    .clone()
+                    .unwrap();
+                assert!(source.cached_interval().is_some());
+            }
             config.publication_time = Some(time_config.clone());
             let updated = local_dir.path().join("replacement.toml");
             veil_cfg::save_config(&updated, &config).unwrap();
@@ -2558,9 +2571,6 @@ async fn applied_publication_time_is_used_at_the_live_listener() {
         } else {
             assert!(result.is_err());
         }
-    }
-    while let Some(joined) = servers.join_next().await {
-        joined.unwrap();
     }
     runtime.lock().await.stop().await.unwrap();
 }

@@ -10,7 +10,11 @@ use veil_util::suspend_clock;
 pub const TIME_QUERY_BYTES: usize = 64;
 pub const TIME_REPLY_BYTES: usize = 106;
 const RESPONSE_DEADLINE: Duration = Duration::from_secs(8);
-const MAX_EVIDENCE_AGE: Duration = Duration::from_secs(30);
+const FRESH_EVIDENCE_AGE: Duration = Duration::from_secs(30);
+const MAX_EVIDENCE_AGE: Duration = Duration::from_secs(10 * 60);
+// Allow 1 ms of elapsed-clock error per second (1,000 ppm), rounded
+// outwards to whole UTC seconds, for the short witness-outage window.
+const ELAPSED_SECS_PER_DRIFT_SEC: u64 = 1_000;
 const MAX_WITNESS_ERROR_SECS: u16 = 3;
 const MAX_INTERVAL_SECS: u64 = 20;
 
@@ -239,11 +243,17 @@ impl VerifiedPublicationTime {
         self.interval_at(elapsed_now()?)
     }
 
-    /// Whether this sample can still be projected for another receive window.
-    pub(crate) fn valid_for(&self, horizon: Duration) -> bool {
-        elapsed_now()
-            .and_then(|now| self.interval_at(now.saturating_add(horizon)))
-            .is_ok()
+    /// Refresh with the original cadence even though the same sample can
+    /// cover a short outage. A refresh attempt cannot extend that deadline.
+    pub(crate) fn fresh_for(&self, horizon: Duration) -> bool {
+        let Ok(now) = elapsed_now() else {
+            return false;
+        };
+        let projected = now.saturating_add(horizon);
+        projected
+            .checked_sub(self.observed)
+            .is_some_and(|age| age <= FRESH_EVIDENCE_AGE)
+            && self.interval_at(projected).is_ok()
     }
 
     fn interval_at(&self, now: Duration) -> Result<PublicationTimeInterval, PublicationTimeError> {
@@ -253,16 +263,24 @@ impl VerifiedPublicationTime {
         if age > MAX_EVIDENCE_AGE {
             return Err(PublicationTimeError::Expired);
         }
+        // The fresh interval already rounds both the witness's reading and
+        // the elapsed projection. Widen it additionally during holdover.
+        let drift = if age > FRESH_EVIDENCE_AGE {
+            ceil_seconds(age).div_ceil(ELAPSED_SECS_PER_DRIFT_SEC)
+        } else {
+            0
+        };
         Ok(PublicationTimeInterval {
             earliest_unix: self
                 .interval
                 .earliest_unix
                 .checked_add(age.as_secs())
-                .ok_or(PublicationTimeError::CalendarRange)?,
+                .ok_or(PublicationTimeError::CalendarRange)?
+                .saturating_sub(drift),
             latest_unix: self
                 .interval
                 .latest_unix
-                .checked_add(ceil_seconds(age))
+                .checked_add(ceil_seconds(age) + drift)
                 .ok_or(PublicationTimeError::CalendarRange)?,
         })
     }
@@ -353,9 +371,27 @@ mod tests {
             Err(PublicationTimeError::ElapsedClock)
         );
         assert_eq!(
-            time.interval_at(observed + Duration::from_secs(31)),
+            time.interval_at(observed + MAX_EVIDENCE_AGE + Duration::from_millis(1)),
             Err(PublicationTimeError::Expired)
         );
+    }
+
+    #[test]
+    fn holdover_widens_both_sides_of_the_certificate_check() {
+        let time = VerifiedPublicationTime {
+            interval: PublicationTimeInterval {
+                earliest_unix: UNIX,
+                latest_unix: UNIX + 2,
+            },
+            observed: START,
+        };
+        let just_after_refresh = time.interval_at(START + Duration::from_secs(31)).unwrap();
+        assert_eq!(just_after_refresh.earliest_unix, UNIX + 30);
+        assert_eq!(just_after_refresh.latest_unix, UNIX + 34);
+        assert!(just_after_refresh.is_covered_by(UNIX + 30, UNIX + 34));
+        assert!(!just_after_refresh.is_covered_by(UNIX + 31, UNIX + 34));
+        assert!(!just_after_refresh.is_covered_by(UNIX + 30, UNIX + 33));
+        assert!(time.interval_at(START + MAX_EVIDENCE_AGE).is_ok());
     }
 
     #[test]

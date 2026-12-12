@@ -431,7 +431,14 @@ impl NodeRuntime {
         if self.anonymity.onion_service_hops.is_some() {
             return Ok(None);
         }
-        let source = config.publication_time_source()?.map(Arc::new);
+        let source = config.publication_time_source()?.map(|configured| {
+            self.identity
+                .publication_time
+                .as_ref()
+                .filter(|running| running.same_configuration(&configured))
+                .cloned()
+                .unwrap_or_else(|| Arc::new(configured))
+        });
         if let Some(source) = &source {
             let local = HandshakeIdentity::from_config(config)?;
             let identity_dir = config.identity_dir_for(&self.config_path);
