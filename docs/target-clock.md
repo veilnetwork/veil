@@ -26,18 +26,38 @@ offset, system clock adjustment or certificate authority is involved.
 The target can misreport its clock or jump during the operation, causing
 failure at that target. A signature authenticates the statement only.
 
-## Boundary for future publication work
+## Identity document storage
 
-A portable device delegation remains subject to its issuer's validity
-policy. Never pass a storage peer's time to the delegation verifier.
-For a storage lease, bind a separate signed receipt to the network, storage
-key, record digest, version, fresh challenge and maximum duration. Track
-elapsed time locally. Replication must preserve the remaining lifetime and
-must never restart a full lease on read. Reject rollback of previously
-observed versions even when a replica reports an earlier date.
+Each connected replica holder handles its own grant. One live holder
+is sufficient. The publisher runs exchanges concurrently with a four
+second deadline per holder. Ordinary STORE remains available for older
+nodes. The holder does not require the publisher to adopt its clock.
 
-A cold verifier with no trustworthy elapsed history cannot establish an
-absolute expiry from an arbitrary peer. Requiring a fresh authorization
-from the issuer in that case changes offline availability. This is a
-separate protocol decision. The rendezvous probe does not implement leases
-or alter publication or identity verification.
+1. The publisher sends a direct probe with the canonical key and document
+   digest. The holder signs the query ID and its reply including a missing
+   flag, both transport IDs, digest, random nonce and its own one-hour
+   interval. Only one challenge fingerprint per connection is retained.
+2. The publisher authenticates the exact holder, checks the document again
+   and signs the challenge with the active device key under a separate
+   domain. If missing, include the document when it fits the query limit.
+   Larger documents require ordinary STORE first.
+3. The holder consumes the challenge within five seconds including suspend.
+   It verifies the signature, document and device authority independently.
+   First placement observes normal admission, identity and origin quotas,
+   canonical key and revocation rules. If configured witnesses are offline,
+   a holder may use its own date for storage in an empty slot only. This
+   cannot displace another version or trigger an authorization update.
+   Renewal compares the exact bytes
+   and preserves the original byte charge. The signed acknowledgement
+   names the fingerprint. Reconnect invalidates outstanding challenges.
+4. Retention uses elapsed age, charging the challenge round trip. Forwarded
+   copies carry their age. Re-reading or forwarding an identical document
+   cannot restart the lease. Legacy replicas can lose the age on forwarding.
+
+## Authority boundary
+
+A storage signature cannot issue or extend a portable device delegation.
+The verifier still applies its own certificate policy, including configured
+witness requirements. A cold verifier without trustworthy elapsed history
+cannot establish absolute expiry from an arbitrary peer. Storage success
+alone does not establish that peers will accept a device or its ML-KEM key.

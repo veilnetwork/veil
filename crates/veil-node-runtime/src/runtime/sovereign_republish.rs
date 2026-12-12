@@ -128,6 +128,7 @@ impl NodeRuntime {
         // the delegation re-issue all read the cell.
         let sovereign_cell = self.identity.sovereign_identity.clone();
         let mut shutdown_rx = shutdown_tx.subscribe();
+        let lease_wake = self.spawn_holder_leases();
         let dht = Arc::clone(&self.dht);
         let dht_for_density = Arc::clone(&self.dht);
         // republish ticks fan publishes out to K-closest
@@ -623,6 +624,7 @@ impl NodeRuntime {
                             ).await {
                                 Ok(()) => {
                                     local_written |= 1;
+                                    lease_wake.notify_one();
                                     logger.debug(
                                     "node.sovereign_identity.republished",
                                     format!(

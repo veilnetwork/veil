@@ -106,3 +106,84 @@ impl FrameDispatcher {
         false
     }
 }
+
+impl FrameDispatcher {
+    /// A storage receipt is useful only on this connection, for the exact
+    /// signed bytes. A missing replica must also pass ordinary admission.
+    pub(crate) fn holder_lease_reply(&self, peer: [u8; 32], request: &[u8]) -> Option<Vec<u8>> {
+        use veil_identity::replica_lease::{ACK, CHALLENGE_LEN, Challenge, GRANT, PROBE};
+        use veil_util::wlock;
+        let registry = self.session_tx_registry.as_ref()?;
+        if let Some(query) = request.strip_prefix(PROBE) {
+            let key = query.get(..32)?.try_into().ok()?;
+            let digest: [u8; 32] = query.get(32..)?.try_into().ok()?;
+            let missing = !self
+                .dht
+                .peek_value(&key)
+                .is_some_and(|v| blake3::hash(&v).as_bytes() == &digest);
+            let clock = Challenge::issue(
+                self.local_node_id,
+                peer,
+                digest,
+                veil_util::unix_secs_now_u64(),
+            )?;
+            wlock!(registry).issue_lease_challenge(&peer, clock.fingerprint())?;
+            return Some([PROBE, &[u8::from(missing)], clock.bytes()].concat());
+        }
+        let grant = request.strip_prefix(GRANT)?;
+        let key: [u8; 32] = grant.get(..32)?.try_into().ok()?;
+        let challenge = grant.get(32..32 + CHALLENGE_LEN)?;
+        let rest = grant.get(32 + CHALLENGE_LEN..)?;
+        let n = usize::from(u16::from_be_bytes(rest.get(..2)?.try_into().ok()?));
+        let proof = rest.get(2 + n..)?;
+        let bytes = if n == 0 {
+            self.dht.peek_value(&key)?
+        } else {
+            rest.get(2..2 + n)?.to_vec()
+        };
+        let clock = Challenge::parse(
+            challenge,
+            &self.local_node_id,
+            &peer,
+            blake3::hash(&bytes).as_bytes(),
+        )?;
+        let age_ms = wlock!(registry).consume_lease_challenge(&peer, clock.fingerprint())?;
+        let doc = IdentityDocument::decode(&bytes).ok()?;
+        let local = veil_util::unix_secs_now_u64();
+        // An offline witness set cannot promote a replica to live authority.
+        // A holder can still serve the bytes on its own clock in an empty slot.
+        let evidence = match &self.crypto.publication_time {
+            Some(source) => source.cached_interval(),
+            None => Some(local.into()),
+        };
+        let time = evidence.unwrap_or_else(|| local.into());
+        if key != IdentityDocument::dht_key(&doc.node_id) || !clock.verify(&doc, time, proof) {
+            return None;
+        }
+        if n != 0 && self.dht.peek_value(&key).as_ref() != Some(&bytes) {
+            let mut canonical = None;
+            let origin = self
+                .validate_store_value_capturing_key(&bytes, false, &mut canonical)
+                .ok()?;
+            if !self.canonical_key_binds(canonical, &bytes, &key) {
+                return None;
+            }
+            let admitted = if evidence.is_some() {
+                self.store_discovery_value_with_age(key, bytes.clone(), origin, Some(age_ms))
+            } else {
+                // No displacement, floor update, or live revalidation.
+                self.dht
+                    .store_with_age_if(key, bytes.clone(), origin, Some(age_ms), |prev| {
+                        prev.is_none()
+                    })
+            };
+            if !admitted {
+                return None;
+            }
+        }
+        if !self.dht.renew_replica(&key, &bytes, age_ms) {
+            return None;
+        }
+        Some([ACK, &clock.fingerprint()].concat())
+    }
+}

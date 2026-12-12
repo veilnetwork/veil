@@ -247,7 +247,7 @@ fn queue_dht_value(
     admitted
 }
 
-fn replication_targets(
+pub(crate) fn replication_targets(
     dht: &Arc<KademliaService>,
     tx_reg: &Arc<RwLock<SessionTxRegistry>>,
     local_node_id: [u8; 32],

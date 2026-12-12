@@ -1242,6 +1242,29 @@ impl KademliaService {
         self.store_with_age_if(key, value, origin, None, still_wins)
     }
 
+    /// Called only after verifying the owner's one-use storage grant.
+    /// Preserve quota attribution and never resurrect an evicted version.
+    pub fn renew_replica(&self, key: &[u8; 32], bytes: &[u8], age_ms: u32) -> bool {
+        let now = Instant::now();
+        let age = Duration::from_millis(age_ms.into());
+        let Some(start) = now.checked_sub(age) else {
+            return false;
+        };
+        let mut inner = lock!(self.inner);
+        let Some(entry) = inner.store.peek_with_meta(key, now) else {
+            return false;
+        };
+        if entry.value != bytes || age >= DEFAULT_TTL || entry.age >= DEFAULT_TTL {
+            return false;
+        }
+        if age >= entry.age {
+            return true;
+        }
+        inner
+            .store
+            .put_with_origin_at(*key, entry.value, entry.origin, start)
+    }
+
     /// The sender's age can shorten retention only on a new copy. A
     /// forwarding peer cannot modify an existing identical copy's age.
     pub fn store_with_age_if(

@@ -8710,12 +8710,21 @@ async fn topology_repair_keeps_the_signed_bundle_after_the_old_republish_deadlin
         while let Ok(Some((_, bytes))) =
             tokio::time::timeout(Duration::from_secs(1), rx.recv()).await
         {
-            records.push(
-                veil_proto::routing::RecursiveQueryPayload::decode(
-                    &bytes[veil_proto::HEADER_SIZE..],
-                )
-                .unwrap(),
-            );
+            let query = veil_proto::routing::RecursiveQueryPayload::decode(
+                &bytes[veil_proto::HEADER_SIZE..],
+            )
+            .unwrap();
+            // The delayed direct clock probe is separate from the signed
+            // bundle. All other frames still count towards replay detection.
+            if query.query_type == veil_proto::routing::recursive_query_type::RENDEZVOUS_REQUEST
+                && let Some(data) = query
+                    .payload
+                    .strip_prefix(veil_identity::replica_lease::PROBE)
+            {
+                assert_eq!(data.len(), 64);
+                continue;
+            }
+            records.push(query);
         }
         records.sort_unstable_by_key(|record| record.target_key);
         records

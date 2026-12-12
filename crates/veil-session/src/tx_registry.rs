@@ -192,6 +192,7 @@ struct NeighborOfferStamp {
 
 #[derive(Debug)]
 struct SessionTxEntry {
+    lease_challenge: Option<([u8; 32], std::time::Duration)>,
     // Explicit retirement is independent of a producer retaining its sender.
     retire: mpsc::Sender<()>,
     tx: FrameSender,
@@ -263,6 +264,26 @@ pub fn now_ms() -> u64 {
 }
 
 impl SessionTxRegistry {
+    /// At most one outstanding document lease per authenticated connection.
+    /// Replacing the session also retires any unused challenge.
+    pub fn issue_lease_challenge(&mut self, peer: &NodeIdBytes, digest: [u8; 32]) -> Option<()> {
+        let start = veil_util::suspend_clock::sample()?.including_suspend;
+        self.senders.get_mut(peer)?.lease_challenge = Some((digest, start));
+        Some(())
+    }
+
+    pub fn consume_lease_challenge(&mut self, peer: &NodeIdBytes, digest: [u8; 32]) -> Option<u32> {
+        let slot = &mut self.senders.get_mut(peer)?.lease_challenge;
+        if slot.as_ref()?.0 != digest {
+            return None;
+        }
+        let (_, start) = slot.take()?;
+        let age = veil_util::suspend_clock::sample()?
+            .including_suspend
+            .checked_sub(start)?;
+        (age < std::time::Duration::from_secs(5)).then(|| age.as_nanos().div_ceil(1_000_000) as u32)
+    }
+
     pub fn new() -> Self {
         Self::default()
     }
@@ -413,6 +434,7 @@ impl SessionTxRegistry {
         self.senders.insert(
             peer_id,
             SessionTxEntry {
+                lease_challenge: None,
                 retire: rx.bind_registration_retirement(peer_id, self.latest_registration),
                 tx,
                 owner: None,
@@ -448,6 +470,7 @@ impl SessionTxRegistry {
         self.senders.insert(
             peer_id,
             SessionTxEntry {
+                lease_challenge: None,
                 retire: rx.bind_registration_retirement(peer_id, self.latest_registration),
                 tx,
                 owner: Some(owner),
@@ -490,6 +513,7 @@ impl SessionTxRegistry {
         self.senders.insert(
             peer_id,
             SessionTxEntry {
+                lease_challenge: None,
                 retire: rx.bind_registration_retirement(peer_id, self.latest_registration),
                 tx,
                 owner: None,
@@ -603,6 +627,7 @@ impl SessionTxRegistry {
         self.senders.insert(
             peer_id,
             SessionTxEntry {
+                lease_challenge: None,
                 retire: rx.bind_registration_retirement(peer_id, self.latest_registration),
                 tx,
                 owner: Some(owner),

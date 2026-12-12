@@ -492,6 +492,23 @@ impl SovereignIdentity {
         self.document.identity_keys[self.sig_key_idx as usize].device_id
     }
 
+    /// One storage holder, one document and one challenge. The remote
+    /// clock never enters the portable document or a device delegation.
+    pub fn sign_replica_lease(
+        &self,
+        challenge: &crate::replica_lease::Challenge,
+    ) -> Option<Vec<u8>> {
+        if !challenge.matches(&self.document) {
+            return None;
+        }
+        let mut proof = self.sig_key_idx.to_be_bytes().to_vec();
+        proof.extend(
+            self.identity_sk
+                .sign(&challenge.signing_bytes(self.sig_key_idx)),
+        );
+        Some(proof)
+    }
+
     /// Produce an [`IdentityProof`] binding this identity to the
     /// handshake's freshly-generated X25519 ephemeral pk. This is
     /// the one-call emitter the runtime handshake invokes at frame

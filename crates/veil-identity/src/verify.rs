@@ -203,7 +203,9 @@ pub fn authorize_device_key_at(
     }
     // Legacy sentinel: a zero lower bound is "no lower bound", exactly as the
     // document level treats it.
-    if key.valid_from_unix > 0 && now_unix_secs + TIME_VALIDITY_SKEW_SECS < key.valid_from_unix {
+    if key.valid_from_unix > 0
+        && now_unix_secs.saturating_add(TIME_VALIDITY_SKEW_SECS) < key.valid_from_unix
+    {
         return Err(VerifyError::KeyNotYetValid {
             idx,
             now: now_unix_secs,
@@ -453,7 +455,7 @@ fn verify_identity_key_cert(doc: &IdentityDocument, key: &IdentityKey) -> Result
     verify_sig_raw(doc.master_algo, &doc.master_pubkey, &msg, &key.master_sig)
 }
 
-fn verify_sig_raw(
+pub(crate) fn verify_sig_raw(
     algo: u8,
     public_key: &[u8],
     message: &[u8],
@@ -1148,7 +1150,7 @@ mod tests {
     #[test]
     fn a_future_dated_sibling_is_not_authorized_to_act() {
         let mut f = build_fixture();
-        let starts = f.now_unix_secs + TIME_VALIDITY_SKEW_SECS + 3600;
+        let starts = f.now_unix_secs.saturating_add(TIME_VALIDITY_SKEW_SECS) + 3600;
         let idx = add_sibling_key(&mut f, starts, starts + 86_400);
         resign_document(&f._sub_sk, &mut f.doc);
 
@@ -1413,7 +1415,7 @@ mod tests {
         let mut f = build_fixture();
         // Set issued_at exactly at `now + skew` — the verifier uses a strict
         // `<` on the lower-bound comparison, so equality should pass.
-        f.doc.issued_at_unix = f.now_unix_secs + TIME_VALIDITY_SKEW_SECS;
+        f.doc.issued_at_unix = f.now_unix_secs.saturating_add(TIME_VALIDITY_SKEW_SECS);
         let ss = f._sub_sk.clone();
         resign_document(&ss, &mut f.doc);
         verify_identity_document(&f.doc, f.now_unix_secs)

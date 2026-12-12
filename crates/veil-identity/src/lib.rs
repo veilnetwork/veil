@@ -55,6 +55,7 @@ pub mod publication_time;
 mod publication_time_checkpoint;
 pub mod publication_time_transport;
 pub mod publish;
+pub mod replica_lease;
 pub mod resolver;
 pub mod signing_key;
 pub mod sovereign;

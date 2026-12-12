@@ -306,3 +306,135 @@ fn forwarded_document_ages_across_hops_without_clock_comparison() {
         .cleanup_expired(Instant::now() + Duration::from_secs(101));
     assert!(d.dht.get_local(&key).is_none());
 }
+
+#[test]
+fn holder_lease_is_single_use_and_bound_to_one_document_peer_and_registration() {
+    use veil_identity::replica_lease::{ACK, Challenge, GRANT, PROBE};
+    use veil_identity::sovereign::SovereignIdentity;
+    use veil_util::sensitive_bytes::SensitiveBytesN;
+    let now = veil_util::unix_secs_now_u64();
+    let doc = document(now - 60, false);
+    let identity =
+        SovereignIdentity::from_parts(doc.clone(), &SensitiveBytesN::from_bytes([4; 32]), 0)
+            .unwrap();
+    let key = IdentityDocument::dht_key(&doc.node_id);
+    let digest = *blake3::hash(&doc.encode()).as_bytes();
+    let peer = [8; 32];
+    let mut dispatcher = make_test_dispatcher(NodeRole::Core);
+    dispatcher.local_node_id = [7; 32];
+    let reg = Arc::new(std::sync::RwLock::new(
+        veil_session::SessionTxRegistry::new(),
+    ));
+    let _rx = reg.write().unwrap().register(peer);
+    dispatcher.session_tx_registry = Some(reg.clone());
+    store(&dispatcher, &doc, false, 1);
+    let issue = || {
+        let reply = dispatcher
+            .holder_lease_reply(peer, &[PROBE, &key, &digest].concat())
+            .unwrap();
+        let raw = reply
+            .strip_prefix(PROBE)
+            .unwrap()
+            .strip_prefix(&[0])
+            .unwrap();
+        let c = Challenge::parse(raw, &dispatcher.local_node_id, &peer, &digest).unwrap();
+        let proof = identity.sign_replica_lease(&c).unwrap();
+        [GRANT, &key, raw, &[0, 0], &proof].concat()
+    };
+    let grant = issue();
+    assert!(dispatcher.holder_lease_reply([1; 32], &grant).is_none());
+    assert!(
+        dispatcher
+            .holder_lease_reply(peer, &grant)
+            .unwrap()
+            .starts_with(ACK)
+    );
+    assert!(dispatcher.holder_lease_reply(peer, &grant).is_none());
+    let mut bad = issue();
+    *bad.last_mut().unwrap() ^= 1;
+    assert!(dispatcher.holder_lease_reply(peer, &bad).is_none());
+    let stale = issue();
+    let _next = reg.write().unwrap().register(peer);
+    assert!(dispatcher.holder_lease_reply(peer, &stale).is_none());
+    let old = issue();
+    let fresh = document(now - 30, true);
+    store(&dispatcher, &fresh, false, 2);
+    assert!(dispatcher.holder_lease_reply(peer, &old).is_none());
+    assert_eq!(dispatcher.dht.peek_value(&key), Some(fresh.encode()));
+}
+
+#[test]
+fn each_holder_gets_an_independent_signature_even_with_a_single_clock() {
+    use veil_identity::replica_lease::Challenge;
+    use veil_identity::sovereign::SovereignIdentity;
+    use veil_util::sensitive_bytes::SensitiveBytesN;
+    let now = veil_util::unix_secs_now_u64();
+    let doc = document(now - 60, false);
+    let identity =
+        SovereignIdentity::from_parts(doc.clone(), &SensitiveBytesN::from_bytes([4; 32]), 0)
+            .unwrap();
+    let digest = *blake3::hash(&doc.encode()).as_bytes();
+    for count in [1, 3, 6] {
+        for delta in [120, 3600, 86400, 31536000, 315360000] {
+            for i in 1..=count {
+                let reported = if i % 2 == 1 { now + delta } else { now - delta };
+                let c = Challenge::issue([i; 32], [9; 32], digest, reported).unwrap();
+                let proof = identity.sign_replica_lease(&c).unwrap();
+                assert!(c.verify(&doc, now.into(), &proof));
+                assert!(!c.verify(&doc, (now + 7200).into(), &proof));
+                assert!(Challenge::parse(c.bytes(), &[i + 1; 32], &[9; 32], &digest).is_none());
+                let other = Challenge::issue([i + 1; 32], [9; 32], digest, reported).unwrap();
+                assert!(!other.verify(&doc, now.into(), &proof));
+            }
+        }
+    }
+}
+
+#[test]
+fn isolated_holder_stores_once_without_authorizing_replacement() {
+    use veil_identity::publication_time_transport::{
+        PublicationTimeSource, PublicationTimeWitness,
+    };
+    use veil_identity::replica_lease::{ACK, Challenge, GRANT, PROBE};
+    use veil_identity::sovereign::SovereignIdentity;
+    use veil_util::sensitive_bytes::SensitiveBytesN;
+    let now = veil_util::unix_secs_now_u64();
+    let mut holder = make_test_dispatcher(NodeRole::Core);
+    let witnesses = [1u8, 2, 3].map(|i| PublicationTimeWitness {
+        address: std::net::SocketAddr::from(([127, 0, 0, i], 1)),
+        public_key: SigningKey::from_bytes(&[i; 32]).verifying_key().to_bytes(),
+    });
+    let source = Arc::new(PublicationTimeSource::new([1; 32], witnesses).unwrap());
+    Arc::make_mut(&mut holder.crypto).publication_time = Some(source.clone());
+    let peer = [8; 32];
+    let reg = Arc::new(std::sync::RwLock::new(
+        veil_session::SessionTxRegistry::new(),
+    ));
+    let _rx = reg.write().unwrap().register(peer);
+    holder.session_tx_registry = Some(reg);
+    let place = |doc: IdentityDocument| {
+        let key = IdentityDocument::dht_key(&doc.node_id);
+        let bytes = doc.encode();
+        let digest = *blake3::hash(&bytes).as_bytes();
+        let id =
+            SovereignIdentity::from_parts(doc, &SensitiveBytesN::from_bytes([4; 32]), 0).unwrap();
+        let reply = holder
+            .holder_lease_reply(peer, &[PROBE, &key, &digest].concat())
+            .unwrap();
+        let raw = reply
+            .strip_prefix(PROBE)
+            .unwrap()
+            .strip_prefix(&[1])
+            .unwrap();
+        let clock = Challenge::parse(raw, &holder.local_node_id, &peer, &digest).unwrap();
+        let proof = id.sign_replica_lease(&clock).unwrap();
+        let size = u16::try_from(bytes.len()).unwrap().to_be_bytes();
+        holder.holder_lease_reply(peer, &[GRANT, &key, raw, &size, &bytes, &proof].concat())
+    };
+    let initial = document_at(now - 60, false, now);
+    let key = IdentityDocument::dht_key(&initial.node_id);
+    assert!(place(initial.clone()).unwrap().starts_with(ACK));
+    assert!(place(document_at(now - 10, true, now)).is_none());
+    assert_eq!(holder.dht.peek_value(&key), Some(initial.encode()));
+    assert!(source.cached_interval().is_none());
+}

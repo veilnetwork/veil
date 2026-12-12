@@ -2937,6 +2937,19 @@ impl FrameDispatcher {
                 // otherwise fall through to greedy forwarding so the request
                 // reaches the actual target (we're a relay hop).
                 if q.target_key == self.local_node_id {
+                    if q.payload.starts_with(veil_identity::replica_lease::PROBE)
+                        || q.payload.starts_with(veil_identity::replica_lease::GRANT)
+                    {
+                        if self.serves_route_discovery()
+                            && q.reply_to == *peer_id.as_bytes()
+                            && lock!(self.abuse.dht_quota).allow(*peer_id.as_bytes())
+                            && let Some(reply) = self.holder_lease_reply(q.reply_to, &q.payload)
+                            && let Some(resp) = build_signed(reply)
+                        {
+                            send_response(resp);
+                        }
+                        return DispatchResult::NoResponse;
+                    }
                     // Upgrade the dispatcher's Weak ref to the controller.
                     // None ⇒ no stealth listener configured locally —
                     // request was misrouted; drop silently (don't sign a

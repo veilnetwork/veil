@@ -18,6 +18,7 @@ mod discovery;
 pub(crate) use discovery::mobile_fallback_target_met;
 mod ephemeral_rotator;
 mod handoff_runtime;
+mod holder_leases;
 mod identity_loaders;
 mod identity_publish;
 mod identity_state;
@@ -1806,8 +1807,27 @@ impl NodeRuntime {
         inner_bytes: Vec<u8>,
         deadline: tokio::time::Instant,
     ) -> std::result::Result<Vec<u8>, RendezvousClientError> {
+        Self::target_exchange(
+            &self.dispatcher,
+            &self.session_tx_registry,
+            target_node_id,
+            peers,
+            inner_bytes,
+            deadline,
+        )
+        .await
+    }
+
+    async fn target_exchange(
+        dispatcher: &FrameDispatcher,
+        registry: &RwLock<veil_session::SessionTxRegistry>,
+        target_node_id: [u8; 32],
+        peers: &[[u8; 32]],
+        inner_bytes: Vec<u8>,
+        deadline: tokio::time::Instant,
+    ) -> std::result::Result<Vec<u8>, RendezvousClientError> {
         // Stage 2: wrap in RecursiveQuery + register pending.
-        let local_node_id = *self.identity.local_identity.node_id.as_bytes();
+        let local_node_id = dispatcher.local_node_id;
         let query_id: [u8; 16] = {
             use rand_core::RngCore;
             let mut id = [0u8; 16];
@@ -1835,7 +1855,7 @@ impl NodeRuntime {
         let (tx, rx) = tokio::sync::oneshot::channel::<Vec<u8>>();
         {
             use veil_proto::budget::MAX_PENDING_RECURSIVE;
-            let mut m = lock!(self.dispatcher.pending_recursive);
+            let mut m = lock!(dispatcher.pending_recursive);
             m.retain(|_, p| !p.tx.is_closed());
             if m.len() >= MAX_PENDING_RECURSIVE {
                 return Err(RendezvousClientError::PendingTableFull);
@@ -1853,7 +1873,7 @@ impl NodeRuntime {
         // Stage 3: send to top-2 closest peers (matches dht_recursive_get
         // fan-out — gives redundancy without noisy duplication).
         {
-            let guard = rlock!(self.session_tx_registry);
+            let guard = rlock!(registry);
             let mut sent = 0;
             for pid in peers.iter().take(2) {
                 if guard.send_to(
