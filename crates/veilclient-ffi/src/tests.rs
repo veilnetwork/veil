@@ -1402,6 +1402,36 @@ fn a_hybrid_identity_admits_and_revokes_a_second_device_through_the_ffi() {
         "a refused delegation must leave the document alone"
     );
 
+    // Exercise the flat C ABI used by Flutter. An explicitly configured
+    // but invalid witness set must never fall back to the device calendar.
+    {
+        let config = b"{}";
+        let mut secret = phrase_str.as_bytes().to_vec();
+        let mut err = ptr::null_mut();
+        let rc = unsafe {
+            veil_delegate_device_at_publication_time_zeroize(
+                credential.as_ptr(),
+                credential.len(),
+                secret.as_mut_ptr(),
+                secret.len(),
+                dir_s.as_ptr(),
+                dir_s.len(),
+                second_pk.as_ptr(),
+                second_pk.len(),
+                config.as_ptr(),
+                config.len(),
+                &mut err,
+            )
+        };
+        assert_eq!(rc, VEIL_ERR_INVALID_ARG);
+        assert!(!err.is_null());
+        let message = unsafe { std::ffi::CStr::from_ptr(err) }.to_bytes().to_vec();
+        unsafe { veil_free_string(err) };
+        assert_eq!(message, b"invalid publication time configuration");
+        assert!(secret.iter().all(|&b| b == 0));
+        assert_eq!(std::fs::read(&doc_path).unwrap(), before.encode());
+    }
+
     // And now the same admission with the credential, which is the whole fix.
     let mut secret: Vec<u8> = phrase_str.as_bytes().to_vec();
     let sn = secret.len();

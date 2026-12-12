@@ -7500,10 +7500,14 @@ pub unsafe extern "C" fn veil_delegate_device_zeroize(
 #[cfg(feature = "node-embedded")]
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn veil_delegate_device_at_publication_time_zeroize(
-    (credential, credential_len): (*const u8, usize),
-    (secret, secret_len): (*mut u8, usize),
-    (veil_dir, veil_dir_len): (*const u8, usize),
-    (device_pubkey, device_pubkey_len): (*const u8, usize),
+    credential: *const u8,
+    credential_len: usize,
+    secret: *mut u8,
+    secret_len: usize,
+    veil_dir: *const u8,
+    veil_dir_len: usize,
+    device_pubkey: *const u8,
+    device_pubkey_len: usize,
     configuration: *const u8,
     configuration_len: usize,
     err_out: *mut *mut c_char,
