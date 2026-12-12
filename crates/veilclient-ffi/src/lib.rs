@@ -7355,7 +7355,7 @@ unsafe fn query_publication_time(
         .then(|| unsafe { slice_to_str(configuration, configuration_len) })
         .flatten()
         .and_then(|value| serde_json::from_str::<PublicationTimeConfig>(value).ok())
-        .and_then(|config| config.source().ok());
+        .and_then(|config| config.device_operation_source().ok());
     let Some(source) = source else {
         unsafe { write_err(err_out, "invalid publication time configuration") };
         return Err(VEIL_ERR_INVALID_ARG);

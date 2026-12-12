@@ -57,7 +57,26 @@ impl PublicationTimeConfig {
         };
         let [a, b, c] = &self.witnesses;
         let witnesses = [witness(a)?, witness(b)?, witness(c)?];
-        PublicationTimeSource::new(network, witnesses)
+        let mut source = PublicationTimeSource::new(network, witnesses)?;
+        source.share_live_sample = true;
+        Ok(source)
+    }
+
+    /// The host runs device operations on independent short-lived workers.
+    /// Only a live, pinned exchange can populate this slot. A sealed device
+    /// checkpoint never crosses a profile boundary. Nodes retain independent
+    /// admission caches and never bootstrap from this slot.
+    pub fn device_operation_source(&self) -> Result<PublicationTimeSource, PublicationTimeError> {
+        let mut source = self.source()?;
+        let slot = LAST_EXCHANGE.read().unwrap_or_else(|p| p.into_inner());
+        if let Some(sample) = slot.as_ref()
+            && sample.network == source.network
+            && sample.witnesses == source.witnesses
+            && sample.time.current_interval().is_ok()
+        {
+            source.evidence = RwLock::new(Some(Arc::clone(&sample.time)));
+        }
+        Ok(source)
     }
 }
 
@@ -67,6 +86,16 @@ pub struct PublicationTimeWitness {
     pub public_key: [u8; 32],
 }
 
+// One process-wide slot, regardless of profile count. Retain the original
+// observation point so that repeated worker calls cannot renew the sample.
+struct LiveExchange {
+    network: [u8; 32],
+    witnesses: [PublicationTimeWitness; 3],
+    time: Arc<VerifiedPublicationTime>,
+}
+
+static LAST_EXCHANGE: RwLock<Option<LiveExchange>> = RwLock::new(None);
+
 /// One bounded cache per node. A burst of handshakes shares both a refresh
 /// and its result, including a short retry interval when the quorum is down.
 pub struct PublicationTimeSource {
@@ -75,6 +104,7 @@ pub struct PublicationTimeSource {
     evidence: RwLock<Option<Arc<VerifiedPublicationTime>>>,
     retry_after: Arc<Mutex<Option<Instant>>>,
     checkpoint: Option<Arc<PublicationTimeCheckpoint>>,
+    share_live_sample: bool,
 }
 
 impl PublicationTimeSource {
@@ -90,6 +120,7 @@ impl PublicationTimeSource {
             evidence: RwLock::default(),
             retry_after: Arc::default(),
             checkpoint: None,
+            share_live_sample: false,
         })
     }
 
@@ -222,6 +253,19 @@ impl PublicationTimeSource {
                 let time = Arc::new(time);
                 *self.evidence.write().unwrap_or_else(|p| p.into_inner()) = Some(Arc::clone(&time));
                 *retry_after = None;
+                if self.share_live_sample {
+                    let mut slot = LAST_EXCHANGE.write().unwrap_or_else(|p| p.into_inner());
+                    if slot
+                        .as_ref()
+                        .is_none_or(|prior| prior.time.observed <= time.observed)
+                    {
+                        *slot = Some(LiveExchange {
+                            network: self.network,
+                            witnesses: self.witnesses,
+                            time: Arc::clone(&time),
+                        });
+                    }
+                }
                 if let Some(checkpoint) = &self.checkpoint {
                     let checkpoint = Arc::clone(checkpoint);
                     let sample = Arc::clone(&time);

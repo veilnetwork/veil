@@ -2872,3 +2872,112 @@ fn provider_slot_registration_rejects_range_after_seed_scrub() {
     assert!(!error.is_null());
     unsafe { veil_free_string(error) };
 }
+
+#[cfg(feature = "node-embedded")]
+#[test]
+fn publication_time_renewal_survives_witness_loss_but_never_crosses_networks() {
+    use std::io::{Read, Write};
+    use veil_identity::publication_time::{TIME_QUERY_BYTES, sign_publication_time};
+    use veil_proto::identity_document::IdentityDocument;
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().to_str().unwrap();
+    let phrase = fresh_phrase();
+    let mut secret = phrase.as_bytes().to_vec();
+    let mut error = ptr::null_mut();
+    let rc = unsafe {
+        veil_restore_identity_from_phrase_zeroize(
+            secret.as_mut_ptr(),
+            secret.len(),
+            path.as_ptr(),
+            path.len(),
+            b"device".as_ptr(),
+            6,
+            &mut error,
+        )
+    };
+    assert_eq!(rc, VEIL_OK);
+    let doc_path = dir.path().join("identity_document.bin");
+    let before = std::fs::read(&doc_path).unwrap();
+    let doc = IdentityDocument::decode(&before).unwrap();
+    let reported = doc.issued_at_unix + 3650 * 86400;
+    let scope = [0x48; 32];
+    let mut pins = Vec::new();
+    let mut workers = Vec::new();
+    for i in 1..=3 {
+        let socket = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let key = ed25519_dalek::SigningKey::from_bytes(&[i; 32]);
+        pins.push(serde_json::json!({
+            "address": socket.local_addr().unwrap(),
+            "public_key": veil_util::hex_str(&key.verifying_key().to_bytes()),
+        }));
+        // Exactly two reachable endpoints, each serving one challenge.
+        if i == 3 {
+            continue;
+        }
+        workers.push(std::thread::spawn(move || {
+            let (mut client, _) = socket.accept().unwrap();
+            let mut query = [0; TIME_QUERY_BYTES];
+            client.read_exact(&mut query).unwrap();
+            let reply = sign_publication_time(&query, &scope, &key, reported, 0).unwrap();
+            client.write_all(&reply).unwrap();
+        }));
+    }
+    let mut config = serde_json::json!({"scope":veil_util::hex_str(&scope),"witnesses":pins});
+    let original = config.to_string();
+    let sample =
+        unsafe { query_publication_time(original.as_ptr(), original.len(), &mut error) }.unwrap();
+    for worker in workers {
+        worker.join().unwrap();
+    }
+    let renew = |config: &str| {
+        let mut secret = phrase.as_bytes().to_vec();
+        let mut error = ptr::null_mut();
+        let status = unsafe {
+            veil_reissue_device_delegation_at_publication_time_zeroize(
+                ptr::null(),
+                0,
+                secret.as_mut_ptr(),
+                secret.len(),
+                path.as_ptr(),
+                path.len(),
+                config.as_ptr(),
+                config.len(),
+                &mut error,
+            )
+        };
+        unsafe { veil_free_string(error) };
+        assert!(secret.iter().all(|b| *b == 0));
+        status
+    };
+    assert_eq!(renew(&original), VEIL_OK);
+    let after = std::fs::read(&doc_path).unwrap();
+    let updated = IdentityDocument::decode(&after).unwrap();
+    assert_eq!(updated.node_id, doc.node_id);
+    assert_eq!(
+        updated.identity_keys[0].valid_from_unix,
+        doc.identity_keys[0].valid_from_unix
+    );
+    assert!(updated.issued_at_unix >= reported);
+    assert_eq!(
+        updated.identity_keys[0].valid_until_unix,
+        updated.issued_at_unix + VEIL_DEFAULT_RESTORE_VALIDITY_SECS
+    );
+    let reused =
+        unsafe { query_publication_time(original.as_ptr(), original.len(), &mut error) }.unwrap();
+    assert!(std::sync::Arc::ptr_eq(&sample, &reused));
+    veil_identity::verify::verify_identity_document_at_publication_time(&updated, &sample).unwrap();
+    config["scope"] = serde_json::json!(veil_util::hex_str(&[0x49; 32]));
+    assert_eq!(
+        renew(&config.to_string()),
+        VEIL_ERR_PUBLICATION_TIME_UNAVAILABLE
+    );
+    config["scope"] = serde_json::json!(veil_util::hex_str(&scope));
+    let other = ed25519_dalek::SigningKey::from_bytes(&[8; 32]);
+    config["witnesses"][0]["public_key"] =
+        serde_json::json!(veil_util::hex_str(&other.verifying_key().to_bytes()));
+    assert_eq!(
+        renew(&config.to_string()),
+        VEIL_ERR_PUBLICATION_TIME_UNAVAILABLE
+    );
+    assert_eq!(std::fs::read(doc_path).unwrap(), after);
+}

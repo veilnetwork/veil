@@ -97,3 +97,18 @@ New child signatures are capped at 30 days and at the parent expiry. If
 the publisher lacks a date and has no reusable record, that window starts
 at the later of the parent and device issuance dates. A holder cannot
 select a future validity window for another verifier.
+
+## Short interruptions during device operations
+
+A configured node or host worker can leave one live authenticated time
+sample for the next device operation in the same process. Provisioning,
+renewal, linking, adoption and revocation require the exact same network
+scope and ordered set of key and address pairs. Independent node admission
+still starts with its own evidence. The shared slot holds no profile
+material. A restored on-disk checkpoint cannot populate it.
+
+Workers use the original elapsed observation. After 30 seconds the worker
+tries to refresh. During an outage, the uncertainty grows and the sample
+expires ten minutes after the exchange, including time spent suspended.
+Repeated reads cannot move that deadline. Without usable evidence the
+worker returns the publication time error before changing the document.
