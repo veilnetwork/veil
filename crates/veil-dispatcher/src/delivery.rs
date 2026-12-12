@@ -5,6 +5,7 @@ use super::{
 use crate::chunk_receipt::ChunkReceiptBinding;
 use veil_app::registry::SenderProvenance;
 use veil_cfg::NodeId;
+use veil_identity::publication_time::PublicationTimeInterval;
 use veil_proto::{
     codec::encode_header,
     delivery::{
@@ -1861,6 +1862,18 @@ impl FrameDispatcher {
         // into one); just deliver.
         let content_id = envelope.content_id;
         let first_byte = envelope.payload.first().copied();
+        let authorization_time = if first_byte == Some(veil_proto::RATCHET_E2E_MARKER) {
+            let Some(time) = self.receive_certificate_time(veil_util::unix_secs_now_u64()) else {
+                // Leave both the content ID and the receive chain eligible for
+                // retransmission once the configured time quorum is available.
+                self.app_registry
+                    .note_delivery_stage(Stage::TerminalAdmissionDeferred, 1);
+                return TerminalAdmission::RetryWhenReady;
+            };
+            Some(time)
+        } else {
+            None
+        };
         let require_admission = reverse_peer.is_some()
             && envelope.require_ack
             && matches!(
@@ -1966,6 +1979,7 @@ impl FrameDispatcher {
             &mut deliver_app_id,
             &mut deliver_endpoint_id,
             peer_id,
+            authorization_time,
         ) else {
             self.app_registry
                 .note_delivery_stage(Stage::TerminalOpenRefused, 1);
@@ -2240,6 +2254,7 @@ impl FrameDispatcher {
         // The session this envelope came in on — the relay that brought it,
         // and so the way back to its sender when it will not open.
         arrived_from: NodeId,
+        authorization_time: Option<PublicationTimeInterval>,
     ) -> Option<DecryptedForward> {
         // RATCHET_E2E_MARKER (0xE5): the hybrid ratchet — the only inbound
         // payload that carries its own proof of who wrote it. Tested first
@@ -2247,6 +2262,8 @@ impl FrameDispatcher {
         // others cannot: the two below establish confidentiality and stop.
         if first_byte == Some(veil_proto::RATCHET_E2E_MARKER) {
             use veil_proto::ipc::RatchetDiagnosticStage as Stage;
+            let time = authorization_time?;
+            let time = time.earliest_unix..=time.latest_unix;
             let Some(ratchet) = &self.crypto.ratchet else {
                 self.app_registry
                     .note_ratchet_stage(Stage::NoLocalInstance, 1);
@@ -2277,7 +2294,7 @@ impl FrameDispatcher {
                 known_peer
             } else {
                 ratchet
-                    .peer_identity_for_payload(&envelope.payload, veil_util::unix_secs_now_u64())
+                    .peer_identity_for_payload_during(&envelope.payload, &time)
                     .unwrap_or(known_peer)
             };
             let proven = ratchet
@@ -2311,7 +2328,7 @@ impl FrameDispatcher {
                 &ratchet_peer,
                 veil_e2e::payload_instances(&envelope.payload).map(|(instance, _)| instance),
             );
-            match ratchet.open_payload(&ratchet_peer, &envelope.payload, now_unix) {
+            match ratchet.open_payload_during(&ratchet_peer, &envelope.payload, now_unix, &time) {
                 Ok(opened) => {
                     // A newly linked sending device is not necessarily in our
                     // verified-key cache. Previously only an outbound send to
@@ -6385,32 +6402,132 @@ mod ratchet_terminal_tests {
         );
     }
 
-    #[test]
-    fn a_refused_unproven_prologue_requests_certificate_without_resetting_the_chain() {
-        fn deliver(disp: &FrameDispatcher, direct: bool, id: u8, payload: Vec<u8>) {
-            if direct {
-                let body = veil_proto::app::AppSendPayload {
-                    src_app_id: [0xA1; 32],
-                    app_id: APP,
-                    endpoint_id: ENDPOINT,
-                    data: veil_bufpool::pooled_shared_from_vec(payload),
+    fn deliver_sealed(disp: &FrameDispatcher, direct: bool, id: u8, payload: Vec<u8>) {
+        if direct {
+            let body = veil_proto::app::AppSendPayload {
+                src_app_id: [0xA1; 32],
+                app_id: APP,
+                endpoint_id: ENDPOINT,
+                data: veil_bufpool::pooled_shared_from_vec(payload),
+            }
+            .encode();
+            let mut hdr = veil_proto::header::FrameHeader::new(
+                veil_proto::family::FrameFamily::App as u8,
+                veil_proto::family::AppMsg::AppSendSealed as u16,
+            );
+            hdr.body_len = body.len() as u32;
+            disp.dispatch(&hdr, &body, NodeId::from(ALICE));
+        } else {
+            let (hdr, body) = forward_frame([id; 32], payload);
+            disp.dispatch(&hdr, &body, NodeId::from(RELAY));
+        }
+    }
+
+    #[tokio::test]
+    async fn incoming_ratchets_retry_after_witness_refresh_and_use_the_verified_calendar() {
+        use veil_identity::publication_time_transport::{
+            PublicationTimeSource, PublicationTimeWitness, answer_publication_time,
+        };
+
+        let local = veil_util::unix_secs_now_u64();
+        let year = 365 * 24 * 60 * 60;
+        let offsets = [120, 3600, 86_400, year, 10 * year];
+        for direct in [true, false] {
+            for trusted in offsets
+                .into_iter()
+                .flat_map(|offset| [local - offset, local + offset])
+            {
+                let (alice, bob) = (party(ALICE, 0xA3), party(BOB, 0xB3));
+                wlock!(bob.runtime.peer_ratchet_keys)
+                    .entry(ALICE)
+                    .or_default()
+                    .remember_verified_device(
+                        alice.instance_id,
+                        alice.ring.current_ratchet_pk(),
+                        trusted - 60..=trusted + 60,
+                        Some(ALICE),
+                    );
+                let scope = [0xC4; 32];
+                let mut witnesses = Vec::new();
+                let mut servers = tokio::task::JoinSet::new();
+                for index in 1..=3 {
+                    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+                    let key = ed25519_dalek::SigningKey::from_bytes(&[index; 32]);
+                    witnesses.push(PublicationTimeWitness {
+                        address: listener.local_addr().unwrap(),
+                        public_key: key.verifying_key().to_bytes(),
+                    });
+                    servers.spawn(async move {
+                        let (stream, _) = listener.accept().await.unwrap();
+                        answer_publication_time(stream, &scope, &key, || Some((trusted, 0)))
+                            .await
+                            .unwrap();
+                    });
                 }
-                .encode();
-                let mut hdr = veil_proto::header::FrameHeader::new(
-                    veil_proto::family::FrameFamily::App as u8,
-                    veil_proto::family::AppMsg::AppSendSealed as u16,
-                );
-                hdr.body_len = body.len() as u32;
-                disp.dispatch(&hdr, &body, NodeId::from(ALICE));
-            } else {
-                let (hdr, body) = forward_frame([id; 32], payload);
-                disp.dispatch(&hdr, &body, NodeId::from(RELAY));
+                let Ok(witnesses) = witnesses.try_into() else {
+                    panic!("expected exactly three witnesses");
+                };
+                let source = Arc::new(PublicationTimeSource::new(scope, witnesses).unwrap());
+                let (mut disp, _endpoint, mut rx) = dispatcher_for(&bob);
+                Arc::make_mut(&mut disp.crypto).publication_time = Some(Arc::clone(&source));
+                let payload = seal(&alice, &bob, b"cold receive");
+                for _ in 0..4 {
+                    deliver_sealed(&disp, direct, 0xE2, payload.clone());
+                }
+                assert!(take(&mut rx).is_none());
+                assert!(bob.runtime.store.is_empty());
+                tokio::time::timeout(std::time::Duration::from_secs(5), async {
+                    while let Some(served) = servers.join_next().await {
+                        served.unwrap();
+                    }
+                    while source.cached_interval().is_none() {
+                        tokio::task::yield_now().await;
+                    }
+                })
+                .await
+                .expect("receiving the frame starts the required witness refresh");
+
+                // Retry the exact same ciphertext and content ID. A lost
+                // witness sample must not spend any ratchet or dedup state.
+                deliver_sealed(&disp, direct, 0xE2, payload);
+                let (_, provenance, data) = take(&mut rx).expect("cold frame became deliverable");
+                assert_eq!(provenance, SenderProvenance::Signed);
+                assert_eq!(data, b"cold receive");
+
+                deliver_sealed(&disp, direct, 0xE3, seal(&alice, &bob, b"held receive"));
+                let (_, provenance, data) = take(&mut rx).expect("held conversation still works");
+                assert_eq!(provenance, SenderProvenance::Signed);
+                assert_eq!(data, b"held receive");
+
+                // Neither a future activation nor a past expiry can restore
+                // provenance solely from the already established chain.
+                for (id, validity) in [
+                    (0xE4, trusted + 30..=trusted + 60),
+                    (0xE5, trusted - 60..=trusted - 30),
+                ] {
+                    wlock!(bob.runtime.peer_ratchet_keys)
+                        .get_mut(&ALICE)
+                        .unwrap()
+                        .remember_verified_device(
+                            alice.instance_id,
+                            alice.ring.current_ratchet_pk(),
+                            validity,
+                            Some(ALICE),
+                        );
+                    deliver_sealed(&disp, direct, id, seal(&alice, &bob, b"outside window"));
+                    let (_, provenance, _) = take(&mut rx).expect("only transport provenance");
+                    assert_ne!(provenance, SenderProvenance::Signed);
+                }
             }
         }
+    }
+
+    #[test]
+    fn a_refused_unproven_prologue_requests_certificate_without_resetting_the_chain() {
         for direct in [false, true] {
             let (alice, bob) = (party(ALICE, 0xA3), party(BOB, 0xB3));
             let (disp, _handle, mut rx) = dispatcher_for(&bob);
-            deliver(&disp, direct, 0x31, seal(&alice, &bob, b"old context"));
+            deliver_sealed(&disp, direct, 0x31, seal(&alice, &bob, b"old context"));
             assert_eq!(take(&mut rx).unwrap().2, b"old context");
             let restarted = party(ALICE, 0xA3);
             let payload = seal(&restarted, &bob, b"after restart");
@@ -6419,7 +6536,7 @@ mod ratchet_terminal_tests {
             *disp.peer_cert_warm.lock().unwrap() = Some(Arc::new(move |peer, instance| {
                 captured.lock().unwrap().push((peer, instance));
             }));
-            deliver(&disp, direct, 0x32, payload.clone());
+            deliver_sealed(&disp, direct, 0x32, payload.clone());
             assert!(
                 take(&mut rx).is_none(),
                 "unknown authorship cannot replace a held chain"
@@ -6430,7 +6547,7 @@ mod ratchet_terminal_tests {
             );
             assert_eq!(bob.runtime.peer_entry_authenticated(&ALICE), Some(false));
             learn(&bob, &restarted);
-            deliver(&disp, direct, 0x33, payload);
+            deliver_sealed(&disp, direct, 0x33, payload);
             let (_, provenance, body) = take(&mut rx).expect("verified retry can recover");
             assert_eq!(provenance, SenderProvenance::Signed);
             assert_eq!(body, b"after restart");
@@ -6534,6 +6651,7 @@ mod ratchet_terminal_tests {
                 &mut a,
                 &mut e,
                 NodeId::from([0u8; 32]),
+                Some(veil_util::unix_secs_now_u64().into()),
             )
         };
 

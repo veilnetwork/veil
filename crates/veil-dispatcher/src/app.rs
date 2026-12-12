@@ -139,6 +139,16 @@ impl FrameDispatcher {
         self.revalidate_peer_instance(sender, None);
     }
 
+    pub(crate) fn receive_certificate_time(
+        &self,
+        local_unix: u64,
+    ) -> Option<veil_identity::publication_time::PublicationTimeInterval> {
+        match &self.crypto.publication_time {
+            Some(source) => source.cached_or_request(),
+            None => Some(local_unix.into()),
+        }
+    }
+
     pub(crate) fn revalidate_peer_instance(&self, sender: &[u8; 32], instance: Option<[u8; 16]>) {
         let check = self
             .peer_cert_revalidate
@@ -210,6 +220,9 @@ impl FrameDispatcher {
                 AppMsg::AppSend | AppMsg::AppSendChunk | AppMsg::AppRtData | AppMsg::AppOpen
             )
         {
+            let Some(time) = self.receive_certificate_time(veil_util::unix_secs_now_u64()) else {
+                return DispatchResult::NoResponse;
+            };
             let instance = self.session_registry.as_deref().and_then(|reg| {
                 lock!(reg)
                     .get_by_peer_id(&node_id)
@@ -223,10 +236,10 @@ impl FrameDispatcher {
                     .as_ref()
                     .and_then(|ratchet| ratchet.peer_devices(&sender))
                     .is_some_and(|keys| {
-                        keys.proves_instance_device(
+                        keys.proves_instance_device_during(
                             &instance,
                             node_id.as_bytes(),
-                            veil_util::unix_secs_now_u64(),
+                            &(time.earliest_unix..=time.latest_unix),
                         )
                     })
             });
@@ -474,11 +487,19 @@ impl FrameDispatcher {
                     return DispatchResult::NoResponse;
                 };
                 let now_unix = veil_util::unix_secs_now_u64();
+                let Some(time) = self.receive_certificate_time(now_unix) else {
+                    return DispatchResult::NoResponse;
+                };
                 self.revalidate_peer_instance(
                     &sender,
                     veil_e2e::payload_instances(&payload.data).map(|(instance, _)| instance),
                 );
-                match ratchet.open_payload(&sender, &payload.data, now_unix) {
+                match ratchet.open_payload_during(
+                    &sender,
+                    &payload.data,
+                    now_unix,
+                    &(time.earliest_unix..=time.latest_unix),
+                ) {
                     Ok(opened) => {
                         // The session identifies its physical peer. A cached
                         // delegation from its handshake cannot authorize an

@@ -2671,6 +2671,10 @@ async fn standalone_issuance_and_maintenance_use_witnessed_time() {
             .unwrap();
         assert_eq!(cached.ratchet_x25519_pk, local_ratchet);
 
+        let services = runtime.access();
+        let device = issued.document.identity_keys[issued.document.sig_key_idx as usize].device_id;
+        assert!(services.peer_device_proof_allowed(issued.node_id(), &device, local_now));
+
         let mailbox = runtime.mailbox_crypto();
         let blob = mailbox
             .seal(*issued.node_id(), [0x53; 32], 1, b"mail under witness time")
@@ -2754,6 +2758,8 @@ async fn delegated_key_publication_requires_a_configured_witness_quorum() {
             .is_none()
     );
     assert!(resolver.resolve_cert(*sov.node_id()).await.is_none());
+    let device = sov.document.identity_keys[sov.document.sig_key_idx as usize].device_id;
+    assert!(!runtime.access().peer_device_proof_allowed(sov.node_id(), &device, now));
     while let Some(joined) = servers.join_next().await {
         joined.unwrap();
     }

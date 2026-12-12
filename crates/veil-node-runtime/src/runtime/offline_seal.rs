@@ -32,6 +32,7 @@ use veil_dispatcher::PendingRecursive;
 use veil_e2e::PeerMlKemCache;
 use veil_identity::mailbox_seal::{self, MailboxSealError};
 use veil_identity::mlkem_fanout::VerifiedMlkemCert;
+use veil_identity::publication_time_transport::PublicationTimeSource;
 use veil_identity::verify::verify_identity_document_in_interval;
 use veil_observability::NodeLogger;
 use veil_proto::ipc::AuthAppDeliver;
@@ -229,29 +230,35 @@ pub(crate) struct OwnDeviceAwareLookup {
     pub(crate) sessions: veil_session::glue::SessionInstanceDirectory,
     pub(crate) sovereign: super::identity_state::SovereignIdentityCell,
     pub(crate) peer_authorization: Arc<MlKemCertStore>,
+    pub(crate) publication_time: Option<Arc<PublicationTimeSource>>,
 }
 
 impl veil_types::SessionInstanceLookup for OwnDeviceAwareLookup {
     fn application_device_allowed(&self, identity: &[u8; 32], device: &[u8; 32]) -> bool {
-        let now = veil_util::unix_secs_now_u64();
+        let time = match &self.publication_time {
+            Some(source) => match source.cached_or_request() {
+                Some(time) => time,
+                None => return false,
+            },
+            None => veil_util::unix_secs_now_u64().into(),
+        };
         if let Some(sovereign) = self.sovereign.get()
             && &sovereign.document.node_id == identity
         {
             let doc = &sovereign.document;
-            return doc.valid_until_unix >= now
+            return doc.valid_until_unix >= time.latest_unix
                 && !doc
                     .revoked_devices
                     .iter()
                     .any(|revoked| &revoked.device_id == device)
                 && doc.identity_keys.iter().any(|key| {
                     &key.device_id == device
-                        && key.valid_from_unix <= now
-                        && now <= key.valid_until_unix
+                        && time.is_covered_by(key.valid_from_unix, key.valid_until_unix)
                 });
         }
         self.peer_authorization
             .document_floor
-            .device_proof_policy(identity, device, now)
+            .device_proof_policy(identity, device, time)
             .unwrap_or(true)
     }
 

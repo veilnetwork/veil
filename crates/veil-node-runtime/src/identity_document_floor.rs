@@ -329,8 +329,13 @@ impl IdentityDocumentFloor {
     /// Revalidate an ALREADY authenticated device/owner binding retained by a
     /// host application. This does not authenticate an anonymous stream claim.
     /// Unknown, expired or not-yet-checkpointed documents cannot preserve it.
-    pub(crate) fn allows_device_proof(&self, peer: &[u8; 32], device: &[u8; 32], now: u64) -> bool {
-        self.device_proof_policy(peer, device, now).unwrap_or(false)
+    pub(crate) fn allows_device_proof(
+        &self,
+        peer: &[u8; 32],
+        device: &[u8; 32],
+        time: impl Into<PublicationTimeInterval>,
+    ) -> bool {
+        self.device_proof_policy(peer, device, time).unwrap_or(false)
     }
 
     /// Restrict a session binding without inventing authority for an unknown
@@ -340,8 +345,9 @@ impl IdentityDocumentFloor {
         &self,
         peer: &[u8; 32],
         device: &[u8; 32],
-        now: u64,
+        time: impl Into<PublicationTimeInterval>,
     ) -> Option<bool> {
+        let time = time.into();
         let state = lock!(self.state);
         if state.unreadable || (self.path.is_some() && state.dirty) {
             return Some(false);
@@ -352,12 +358,11 @@ impl IdentityDocumentFloor {
         let doc = &floor.document;
         Some(
             (!state.host_restored || floor.changed_revision <= state.durable_revision)
-                && doc.valid_until_unix >= now
+                && document_window_covers(doc, time)
                 && !doc.revoked_devices.iter().any(|r| &r.device_id == device)
                 && doc.identity_keys.iter().any(|key| {
                     &key.device_id == device
-                        && key.valid_from_unix <= now
-                        && now <= key.valid_until_unix
+                        && time.is_covered_by(key.valid_from_unix, key.valid_until_unix)
                 }),
         )
     }

@@ -28,6 +28,13 @@ impl NodeServices {
     /// network lookup or trust in a new stream's claimed sender is involved.
     pub fn peer_device_proof_allowed(&self, peer: &[u8; 32], device: &[u8; 32], now: u64) -> bool {
         use veil_proto::identity_document::IdentityDocument;
+        let time = match &self.identity.publication_time {
+            Some(source) => match source.cached_or_request() {
+                Some(time) => time,
+                None => return false,
+            },
+            None => now.into(),
+        };
         if let Some(doc) = self
             .dht
             .get_local(&IdentityDocument::dht_key(peer))
@@ -39,22 +46,26 @@ impl NodeServices {
             self.identity
                 .peer_mlkem_cert_store
                 .document_floor
-                .observe(&doc, now);
+                .observe(&doc, time);
         }
         self.identity
             .peer_mlkem_cert_store
             .document_floor
-            .allows_device_proof(peer, device, now)
+            .allows_device_proof(peer, device, time)
     }
 
     /// Route an incoming onion device address to a known peer identity. This
     /// is only a receive-key selection hint: the call AEAD remains mandatory.
     /// Unknown, revoked, expired or uncheckpointed delegations return no hint.
     pub fn peer_identity_for_device(&self, device: &[u8; 32], now: u64) -> Option<[u8; 32]> {
+        let time = match &self.identity.publication_time {
+            Some(source) => source.cached_or_request()?,
+            None => now.into(),
+        };
         self.identity
             .peer_mlkem_cert_store
             .document_floor
-            .identity_hint_for_device(device, now)
+            .identity_hint_for_device(device, time)
     }
 
     /// Does this node still hold a peer row for `node_id`?

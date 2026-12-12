@@ -888,6 +888,7 @@ impl NodeRuntime {
                 peer_cap_flags: Arc::clone(&peer_cap_flags),
                 per_session_mlkem_dk: Arc::clone(&shared_per_session_mlkem_dk),
                 ratchet: Some(ratchet_runtime.clone()),
+                publication_time: publication_time.clone(),
             }),
             abuse: Arc::new(veil_dispatcher::AbuseContext {
                 // Role-aware on purpose: a seed is Core and serving others IS

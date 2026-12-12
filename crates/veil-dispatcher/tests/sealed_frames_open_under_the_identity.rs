@@ -16,9 +16,11 @@ const APP_RS: &str = include_str!("../src/app.rs");
 /// The sealed-frame path must open the conversation under the resolved sender.
 #[test]
 fn the_sealed_path_opens_under_the_resolved_sender() {
-    let needle = "ratchet.open_payload(&sender,";
+    let source = APP_RS.split_whitespace().collect::<String>();
     assert_eq!(
-        APP_RS.matches(needle).count(),
+        source
+            .matches("ratchet.open_payload_during(&sender,")
+            .count(),
         1,
         "expected exactly one sealed-frame open, under the resolved sender",
     );
@@ -29,7 +31,10 @@ fn the_sealed_path_opens_under_the_resolved_sender() {
 #[test]
 fn the_sealed_path_does_not_open_under_the_session_peer() {
     assert!(
-        !APP_RS.contains("ratchet.open_payload(node_id"),
+        !APP_RS
+            .split_whitespace()
+            .collect::<String>()
+            .contains("ratchet.open_payload_during(node_id"),
         "opening under the session peer drops every sealed frame that arrives \
          over a direct session — see app.ratchet.open_failed",
     );

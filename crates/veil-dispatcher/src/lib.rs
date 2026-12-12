@@ -249,6 +249,9 @@ pub struct CryptoContext {
     /// have keyed a conversation to it, and there is nothing for it to open.
     /// The two ML-KEM paths above keep working exactly as before.
     pub ratchet: Option<veil_e2e::RatchetRuntime>,
+    /// Shared verifier calendar, when this node has configured witnesses.
+    pub publication_time:
+        Option<Arc<veil_identity::publication_time_transport::PublicationTimeSource>>,
     /// Maps `peer_id → (algo_byte, raw_pubkey_bytes)`. Populated when a
     /// session is established, cleared when it closes.
     pub peer_pubkeys: veil_types::PeerPubkeysCache,
@@ -2066,6 +2069,7 @@ pub fn make_test_dispatcher(role: NodeRole) -> FrameDispatcher {
             peer_cap_flags: Arc::new(RwLock::new(HashMap::new())),
             per_session_mlkem_dk: Arc::new(Mutex::new(HashMap::new())),
             ratchet: None,
+            publication_time: None,
         }),
         abuse: Arc::new(AbuseContext {
             // From the ROLE, never a bare default: `Default` is the leaf
@@ -2946,6 +2950,7 @@ mod tests {
                 peer_cap_flags: Arc::new(RwLock::new(HashMap::new())),
                 per_session_mlkem_dk: Arc::new(Mutex::new(HashMap::new())),
                 ratchet: None,
+                publication_time: None,
             }),
             abuse: Arc::new(AbuseContext {
                 // From the ROLE, never a bare default: `Default` is the leaf
@@ -4545,6 +4550,7 @@ mod tests {
             &mut app,
             &mut eid,
             veil_cfg::NodeId::from([0u8; 32]),
+            None,
         );
         assert_eq!(
             opened.map(|d| d.payload).as_deref(),
@@ -4565,6 +4571,7 @@ mod tests {
                 &mut app,
                 &mut eid,
                 veil_cfg::NodeId::from([0u8; 32]),
+                None,
             )
             .is_none(),
             "test premise: the message is not addressed to the current key"

@@ -780,7 +780,7 @@ impl DhtMlKemEkResolver {
         };
         rlock!(self.peer_ratchet_keys)
             .get(peer)
-            .is_some_and(|keys| keys.names_instance(instance, now.latest_unix))
+            .is_some_and(|keys| keys.names_instance_during(instance, &(now.earliest_unix..=now.latest_unix)))
     }
 
     /// New resolver bound to a node's runtime components.  `step_timeout`
@@ -891,10 +891,10 @@ impl DhtMlKemEkResolver {
         // (report14 V14-M6).
         keys.entry(target_node_id)
             .or_default()
-            .remember_with_device(
+            .remember_verified_device(
                 cert.instance_id,
                 cert.ratchet_x25519_pubkey,
-                cert.valid_until_unix,
+                cert.valid_from_unix..=cert.valid_until_unix,
                 cert.device_id,
             );
     }

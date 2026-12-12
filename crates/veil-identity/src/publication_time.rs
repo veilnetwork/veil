@@ -239,6 +239,13 @@ impl VerifiedPublicationTime {
         self.interval_at(elapsed_now()?)
     }
 
+    /// Whether this sample can still be projected for another receive window.
+    pub(crate) fn valid_for(&self, horizon: Duration) -> bool {
+        elapsed_now()
+            .and_then(|now| self.interval_at(now.saturating_add(horizon)))
+            .is_ok()
+    }
+
     fn interval_at(&self, now: Duration) -> Result<PublicationTimeInterval, PublicationTimeError> {
         let age = now
             .checked_sub(self.observed)

@@ -1252,6 +1252,7 @@ impl NodeRuntime {
                 // dispatcher, and dropping the store here would lose every
                 // live session's keys without a single error anywhere.
                 ratchet: self.dispatcher.crypto.ratchet.clone(),
+                publication_time: self.identity.publication_time.clone(),
             }),
             abuse: Arc::new(veil_dispatcher::AbuseContext {
                 // A reload must not hand out a free hour. The bucket's LEVEL is

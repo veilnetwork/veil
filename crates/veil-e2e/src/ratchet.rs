@@ -421,6 +421,7 @@ struct HeldOpenContext<'a> {
     peer_devices: Option<&'a PeerDeviceKeys>,
     sender_instance: &'a [u8; 16],
     now_unix: u64,
+    authorization_unix: u64,
 }
 
 struct HeldOpened {
@@ -584,12 +585,7 @@ impl Entry {
     ) -> Result<HeldOpened, RatchetError> {
         let error = match self.session.decrypt(frame, context.ad, rng) {
             Ok(plaintext) => {
-                let (authenticated, device) = self.note_opened(
-                    &plaintext,
-                    context.peer_devices,
-                    context.sender_instance,
-                    context.now_unix,
-                );
+                let (authenticated, device) = self.note_opened(&plaintext, context);
                 return Ok(HeldOpened {
                     plaintext,
                     authenticated,
@@ -601,12 +597,7 @@ impl Entry {
         if let Some(other) = self.crossed_receive.as_mut() {
             match other.session.decrypt(frame, context.ad, rng) {
                 Ok(plaintext) => {
-                    let (authenticated, device) = other.note_opened(
-                        &plaintext,
-                        context.peer_devices,
-                        context.sender_instance,
-                        context.now_unix,
-                    );
+                    let (authenticated, device) = other.note_opened(&plaintext, context);
                     self.peer_sent_at = self.peer_sent_at.max(other.peer_sent_at);
                     self.last_used_at = context.now_unix;
                     self.frame_failures = 0;
@@ -639,10 +630,15 @@ impl Entry {
     fn note_opened(
         &mut self,
         plaintext: &[u8],
-        peer_devices: Option<&PeerDeviceKeys>,
-        sender_instance: &[u8; 16],
-        now_unix: u64,
+        context: &HeldOpenContext<'_>,
     ) -> (bool, Option<[u8; 32]>) {
+        let HeldOpenContext {
+            peer_devices,
+            sender_instance,
+            now_unix,
+            authorization_unix,
+            ..
+        } = *context;
         self.pending_prologue = None;
         self.frame_failures = 0;
         if let Some(t) = sent_at(plaintext, now_unix) {
@@ -661,10 +657,12 @@ impl Entry {
         // may have been revoked while this receiver was offline. Require the
         // current verified certificate cache as well; missing/evicted evidence
         // decrypts as unproven until the bounded runtime verifier replenishes it.
-        let authenticated = self.is_authenticated(now_unix)
-            && peer_devices.is_some_and(|d| d.contains(sender_instance, &self.peer_ik, now_unix));
+        let authenticated = self.is_authenticated(authorization_unix)
+            && peer_devices
+                .is_some_and(|d| d.contains(sender_instance, &self.peer_ik, authorization_unix));
         let device = if authenticated {
-            peer_devices.and_then(|d| d.device_for_key(sender_instance, &self.peer_ik, now_unix))
+            peer_devices
+                .and_then(|d| d.device_for_key(sender_instance, &self.peer_ik, authorization_unix))
         } else {
             None
         };
@@ -1955,7 +1953,35 @@ pub fn open(
     peer_devices: Option<&PeerDeviceKeys>,
     now_unix: u64,
 ) -> Result<Opened, RatchetSpliceError> {
-    let mut opened = open_inner(store, me, sender_node_id, payload, peer_devices, now_unix)?;
+    open_with_authorization_time(
+        store,
+        me,
+        sender_node_id,
+        payload,
+        peer_devices,
+        now_unix,
+        now_unix,
+    )
+}
+
+fn open_with_authorization_time(
+    store: &RatchetStore,
+    me: &RatchetIdentity,
+    sender_node_id: &[u8; 32],
+    payload: &[u8],
+    peer_devices: Option<&PeerDeviceKeys>,
+    now_unix: u64,
+    authorization_unix: u64,
+) -> Result<Opened, RatchetSpliceError> {
+    let mut opened = open_inner(
+        store,
+        me,
+        sender_node_id,
+        payload,
+        peer_devices,
+        now_unix,
+        authorization_unix,
+    )?;
     if opened.plaintext.len() < ACK_KEY_LEN {
         // Authenticated, so it came from the peer — but the peer built a
         // payload this version does not understand. Refuse rather than hand a
@@ -1996,6 +2022,7 @@ fn open_inner(
     payload: &[u8],
     peer_devices: Option<&PeerDeviceKeys>,
     now_unix: u64,
+    authorization_unix: u64,
 ) -> Result<Opened, RatchetSpliceError> {
     if payload.len() <= HEADER_LEN {
         return Err(RatchetSpliceError::Malformed("shorter than a header"));
@@ -2033,6 +2060,7 @@ fn open_inner(
         peer_devices,
         sender_instance: &sender_instance_id,
         now_unix,
+        authorization_unix,
     };
     let mut rng = OsRatchetRng;
 
@@ -2064,7 +2092,8 @@ fn open_inner(
     // instance publishes a certificate saying so, and re-resolving it restores
     // the pair — so this heals rather than latches.
     let proves_authorship = message.as_ref().is_some_and(|m| {
-        peer_devices.is_some_and(|d| d.contains(&sender_instance_id, m.initiator_ik(), now_unix))
+        peer_devices
+            .is_some_and(|d| d.contains(&sender_instance_id, m.initiator_ik(), authorization_unix))
     });
 
     // Whether an entry may be replaced by this prologue. Cheap, and read at
@@ -2122,10 +2151,18 @@ fn open_inner(
             if !proves_authorship
                 && entry.ever_proven()
                 && peer_devices.is_some_and(|devices| {
-                    devices.names_instance(&sender_instance_id, now_unix)
-                        && !devices.contains(&sender_instance_id, &entry.peer_ik, now_unix)
+                    devices.names_instance(&sender_instance_id, authorization_unix)
+                        && !devices.contains(
+                            &sender_instance_id,
+                            &entry.peer_ik,
+                            authorization_unix,
+                        )
                         && !entry.crossed_receive.as_ref().is_some_and(|other| {
-                            devices.contains(&sender_instance_id, &other.peer_ik, now_unix)
+                            devices.contains(
+                                &sender_instance_id,
+                                &other.peer_ik,
+                                authorization_unix,
+                            )
                         })
                 })
             {
@@ -2267,7 +2304,8 @@ fn open_inner(
                 let authenticated_until = peer_devices
                     .and_then(|d| d.authorized_until(&sender_instance_id, &peer_ik))
                     .unwrap_or(0);
-                let authenticated = authenticated_until != 0 && now_unix <= authenticated_until;
+                let authenticated =
+                    authenticated_until != 0 && authorization_unix <= authenticated_until;
                 let mut g = store.lock();
                 // Ask the store again. Another thread may have opened this
                 // conversation while the agreement above ran unlocked, and the
@@ -2390,7 +2428,11 @@ fn open_inner(
                     authenticated,
                     sender_device_id: if authenticated {
                         peer_devices.and_then(|devices| {
-                            devices.device_for_key(&sender_instance_id, &peer_ik, now_unix)
+                            devices.device_for_key(
+                                &sender_instance_id,
+                                &peer_ik,
+                                authorization_unix,
+                            )
                         })
                     } else {
                         None
@@ -2457,8 +2499,15 @@ pub struct PeerDeviceKeys {
 struct PublishedDeviceKey {
     instance: [u8; 16],
     key: [u8; 32],
+    valid_from: u64,
     valid_until: u64,
     device: Option<[u8; 32]>,
+}
+
+impl PublishedDeviceKey {
+    fn covers(&self, time: &std::ops::RangeInclusive<u64>) -> bool {
+        !time.is_empty() && self.valid_from <= *time.start() && *time.end() <= self.valid_until
+    }
 }
 
 impl PeerDeviceKeys {
@@ -2484,23 +2533,37 @@ impl PeerDeviceKeys {
         valid_until: u64,
         device: Option<[u8; 32]>,
     ) {
+        self.remember_verified_device(instance_id, key, 0..=valid_until, device);
+    }
+
+    /// Retain the effective signed window for a subsequently verified open.
+    pub fn remember_verified_device(
+        &mut self,
+        instance_id: [u8; 16],
+        key: [u8; 32],
+        validity: std::ops::RangeInclusive<u64>,
+        device: Option<[u8; 32]>,
+    ) {
         if let Some(at) = self
             .keys
             .iter()
             .position(|entry| entry.instance == instance_id && entry.key == key)
         {
             self.keys.remove(at);
+        } else if self.keys.len() == Self::MAX {
+            // Evict before inserting so a full directory does not double its allocation.
+            self.keys.pop();
         }
         self.keys.insert(
             0,
             PublishedDeviceKey {
                 instance: instance_id,
                 key,
-                valid_until,
+                valid_from: *validity.start(),
+                valid_until: *validity.end(),
                 device,
             },
         );
-        self.keys.truncate(Self::MAX);
     }
 
     /// Whether `key` came from a certificate this peer published FOR THIS
@@ -2554,19 +2617,36 @@ impl PeerDeviceKeys {
         device: &[u8; 32],
         now_unix: u64,
     ) -> bool {
+        self.proves_instance_device_during(instance, device, &(now_unix..=now_unix))
+    }
+
+    pub fn proves_instance_device_during(
+        &self,
+        instance: &[u8; 16],
+        device: &[u8; 32],
+        time: &std::ops::RangeInclusive<u64>,
+    ) -> bool {
         self.keys.iter().any(|entry| {
             &entry.instance == instance
                 && entry.device.as_ref() == Some(device)
-                && now_unix <= entry.valid_until
+                && entry.covers(time)
         })
     }
 
     /// Whether an unexpired verified certificate names this instance.
     #[must_use]
     pub fn names_instance(&self, instance: &[u8; 16], now_unix: u64) -> bool {
+        self.names_instance_during(instance, &(now_unix..=now_unix))
+    }
+
+    pub fn names_instance_during(
+        &self,
+        instance: &[u8; 16],
+        time: &std::ops::RangeInclusive<u64>,
+    ) -> bool {
         self.keys
             .iter()
-            .any(|entry| &entry.instance == instance && now_unix <= entry.valid_until)
+            .any(|entry| &entry.instance == instance && entry.covers(time))
     }
 
     /// The most recently published key, for callers that need ONE — a
@@ -2858,6 +2938,14 @@ impl RatchetRuntime {
     /// `open_payload` must still authenticate the ciphertext and device key.
     /// Ambiguous instance IDs fail closed rather than depend on map order.
     pub fn peer_identity_for_payload(&self, payload: &[u8], now_unix: u64) -> Option<[u8; 32]> {
+        self.peer_identity_for_payload_during(payload, &(now_unix..=now_unix))
+    }
+
+    pub fn peer_identity_for_payload_during(
+        &self,
+        payload: &[u8],
+        time: &std::ops::RangeInclusive<u64>,
+    ) -> Option<[u8; 32]> {
         let (instance, recipient_instance) = payload_instances(payload)?;
         let keys = self
             .peer_ratchet_keys
@@ -2865,7 +2953,7 @@ impl RatchetRuntime {
             .unwrap_or_else(|p| p.into_inner());
         let mut identities = keys
             .iter()
-            .filter(|(_, devices)| devices.names_instance(&instance, now_unix))
+            .filter(|(_, devices)| devices.names_instance_during(&instance, time))
             .map(|(identity, _)| *identity);
         if let Some(identity) = identities.next() {
             return identities.next().is_none().then_some(identity);
@@ -2917,15 +3005,34 @@ impl RatchetRuntime {
         payload: &[u8],
         now_unix: u64,
     ) -> Result<Opened, RatchetSpliceError> {
+        self.open_payload_during(sender_node_id, payload, now_unix, &(now_unix..=now_unix))
+    }
+
+    /// Check the entire calendar interval for sender authority. Keep local
+    /// bookkeeping and local seed-retirement timestamps on their own clock.
+    pub fn open_payload_during(
+        &self,
+        sender_node_id: &[u8; 32],
+        payload: &[u8],
+        now_unix: u64,
+        time: &std::ops::RangeInclusive<u64>,
+    ) -> Result<Opened, RatchetSpliceError> {
+        if time.is_empty() {
+            return Err(RatchetSpliceError::CertificateTimeUnavailable);
+        }
         let me = self.identity().ok_or(RatchetSpliceError::NoLocalInstance)?;
-        let devices = self.peer_devices(sender_node_id);
-        open(
+        let devices = self.peer_devices(sender_node_id).map(|mut devices| {
+            devices.keys.retain(|entry| entry.covers(time));
+            devices
+        });
+        open_with_authorization_time(
             &self.store,
             &me,
             sender_node_id,
             payload,
             devices.as_ref(),
             now_unix,
+            *time.end(),
         )
     }
 }
@@ -3476,7 +3583,12 @@ mod tests {
     #[test]
     fn the_device_directory_is_bounded_and_newest_first() {
         let mut d = PeerDeviceKeys::default();
-        for i in 0..(PeerDeviceKeys::MAX as u8 + 3) {
+        let limit = PeerDeviceKeys::MAX as u8;
+        for i in 0..limit {
+            d.remember([i; 16], [i; 32], u64::MAX);
+        }
+        let capacity = d.keys.capacity();
+        for i in limit..limit + 3 {
             d.remember([i; 16], [i; 32], u64::MAX);
         }
         assert_eq!(
@@ -3484,6 +3596,7 @@ mod tests {
             PeerDeviceKeys::MAX,
             "one peer may not grow forever"
         );
+        assert_eq!(d.keys.capacity(), capacity);
         assert_eq!(
             d.newest(),
             Some([PeerDeviceKeys::MAX as u8 + 2; 32]),

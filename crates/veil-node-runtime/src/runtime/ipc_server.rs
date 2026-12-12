@@ -378,6 +378,7 @@ impl NodeRuntime {
                 // by the device id.
                 sovereign: self.identity.sovereign_identity.clone(),
                 peer_authorization: Arc::clone(&self.identity.peer_mlkem_cert_store),
+                publication_time: self.identity.publication_time.clone(),
             });
         *self
             .dispatcher

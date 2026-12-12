@@ -25,6 +25,7 @@ use crate::publication_time::{
 };
 
 const EXCHANGE_TIMEOUT: Duration = Duration::from_secs(3);
+const RECEIVE_REFRESH_MARGIN: Duration = Duration::from_secs(5);
 const FAILURE_RETRY_INTERVAL: Duration = Duration::from_secs(3);
 
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
@@ -70,7 +71,7 @@ pub struct PublicationTimeSource {
     network: [u8; 32],
     witnesses: [PublicationTimeWitness; 3],
     evidence: RwLock<Option<Arc<VerifiedPublicationTime>>>,
-    retry_after: Mutex<Option<Instant>>,
+    retry_after: Arc<Mutex<Option<Instant>>>,
 }
 
 impl PublicationTimeSource {
@@ -84,13 +85,44 @@ impl PublicationTimeSource {
             network,
             witnesses,
             evidence: RwLock::default(),
-            retry_after: Mutex::default(),
+            retry_after: Arc::default(),
         })
     }
 
     /// Synchronous lookups may use already verified, still-fresh evidence.
     pub fn cached_interval(&self) -> Option<PublicationTimeInterval> {
         self.cached_evidence()?.current_interval().ok()
+    }
+
+    /// Receive lanes never wait for I/O. Refresh near the boundary only
+    /// while there is traffic, sharing the same in-flight query and cooldown.
+    pub fn cached_or_request(self: &Arc<Self>) -> Option<PublicationTimeInterval> {
+        let evidence = self.cached_evidence();
+        let time = evidence
+            .as_ref()
+            .and_then(|time| time.current_interval().ok());
+        if time.is_none() || evidence.is_some_and(|time| !time.valid_for(RECEIVE_REFRESH_MARGIN)) {
+            self.request_receive_refresh();
+        }
+        time
+    }
+
+    fn request_receive_refresh(self: &Arc<Self>) {
+        let Ok(runtime) = tokio::runtime::Handle::try_current() else {
+            return;
+        };
+        let Ok(mut retry_after) = Arc::clone(&self.retry_after).try_lock_owned() else {
+            return;
+        };
+        if retry_after.is_some_and(|deadline| Instant::now() < deadline) {
+            return;
+        }
+        let source = Arc::clone(self);
+        runtime.spawn(async move {
+            let _ = source
+                .refresh(&mut retry_after, RECEIVE_REFRESH_MARGIN)
+                .await;
+        });
     }
 
     fn cached_evidence(&self) -> Option<Arc<VerifiedPublicationTime>> {
@@ -108,9 +140,17 @@ impl PublicationTimeSource {
             return Ok(time);
         }
         let mut retry_after = self.retry_after.lock().await;
+        self.refresh(&mut retry_after, Duration::ZERO).await
+    }
+
+    async fn refresh(
+        &self,
+        retry_after: &mut Option<Instant>,
+        needed_for: Duration,
+    ) -> Result<Arc<VerifiedPublicationTime>, PublicationTimeError> {
         if let Some(time) = self
             .cached_evidence()
-            .filter(|time| time.current_interval().is_ok())
+            .filter(|time| time.valid_for(needed_for))
         {
             return Ok(time);
         }
