@@ -355,6 +355,8 @@ type LocalAnnouncementSource = Arc<Mutex<Option<(Arc<ed25519_dalek::SigningKey>,
 /// Default TTL for stored DHT values (1 hour).
 pub const DEFAULT_TTL: Duration = Duration::from_secs(3600);
 
+type ReplicaCheck<'a> = dyn Fn(&[u8]) -> bool + Sync + 'a;
+
 #[derive(Debug)]
 struct KademliaInner {
     routing: RoutingTable,
@@ -1972,6 +1974,42 @@ impl KademliaService {
         value: Vec<u8>,
         outbox: Arc<dyn FrameRouter>,
     ) -> Result<usize, KademliaError> {
+        self.replicate_inner(key, value, outbox, None).await
+    }
+
+    /// Periodic forwarding must never rewrite the source record. A walk
+    /// can race eviction or a newer publication, so check both sides of it.
+    pub async fn republish_existing(
+        &self,
+        key: [u8; 32],
+        value: Vec<u8>,
+        outbox: Arc<dyn FrameRouter>,
+        valid: &ReplicaCheck<'_>,
+    ) -> Result<usize, KademliaError> {
+        self.replicate_inner(key, value, outbox, Some(valid)).await
+    }
+
+    async fn replicate_inner(
+        &self,
+        key: [u8; 32],
+        value: Vec<u8>,
+        outbox: Arc<dyn FrameRouter>,
+        periodic: Option<&ReplicaCheck<'_>>,
+    ) -> Result<usize, KademliaError> {
+        let snapshot = periodic.map(|_| value.clone());
+        let current = || match (periodic, snapshot.as_deref()) {
+            (Some(valid), Some(bytes)) => {
+                let matches = lock!(self.inner)
+                    .store
+                    .peek_with_meta(&key, Instant::now())
+                    .is_some_and(|entry| entry.age < DEFAULT_TTL && entry.value == bytes);
+                matches && valid(bytes)
+            }
+            _ => true,
+        };
+        if !current() {
+            return Ok(0);
+        }
         let is_p_net_ban = value.starts_with(b"PBAN");
         let verify_ban = |value: &[u8]| {
             self.network_auth_gate
@@ -1996,21 +2034,23 @@ impl KademliaService {
         } else {
             vec![value]
         };
-        for value in &values {
-            if is_p_net_ban {
-                let (accepted, is_new) = self.store_verified_network_ban(key, value.clone());
-                if accepted && is_new {
-                    self.queue_new_network_ban(key);
+        if periodic.is_none() {
+            for value in &values {
+                if is_p_net_ban {
+                    let (accepted, is_new) = self.store_verified_network_ban(key, value.clone());
+                    if accepted && is_new {
+                        self.queue_new_network_ban(key);
+                    }
+                    if let Some(m) = &self.metrics {
+                        m.inc_dht_store();
+                    }
+                } else if value.get(..2)
+                    == Some(&veil_crypto::space_discovery::SPACE_DISCOVERY_DHT_MAGIC[..])
+                {
+                    self.store_space_discovery_sample(key, value, super::store::ORIGIN_INTERNAL);
+                } else {
+                    self.store_local(key, value.clone());
                 }
-                if let Some(m) = &self.metrics {
-                    m.inc_dht_store();
-                }
-            } else if value.get(..2)
-                == Some(&veil_crypto::space_discovery::SPACE_DISCOVERY_DHT_MAGIC[..])
-            {
-                self.store_space_discovery_sample(key, value, super::store::ORIGIN_INTERNAL);
-            } else {
-                self.store_local(key, value.clone());
             }
         }
         if values.is_empty() {
@@ -2026,6 +2066,9 @@ impl KademliaService {
             self.find_node_iterative_network(key, Arc::clone(&outbox))
                 .await
         };
+        if !current() {
+            return Ok(0);
+        }
         // A certificate can expire during the asynchronous walk. Validate
         // again before handing the ban to any session outbox.
         if is_p_net_ban && !closest.is_empty() && !verify_ban(&values[0]) {
@@ -2773,6 +2816,48 @@ mod tests {
         fn peer_ids(&self) -> Vec<[u8; 32]> {
             self.peers.clone()
         }
+    }
+
+    #[tokio::test]
+    async fn republish_preserves_age_and_suppresses_replaced_or_expired_records() {
+        let svc = make_test_kademlia_service([10; 32]);
+        let key = [42; 32];
+        let router = Arc::new(RecordingRouter {
+            peers: vec![[77; 32]],
+            seen: std::sync::Mutex::new(Vec::new()),
+        });
+        svc.store_local(key, vec![1]);
+        let original = svc.get_local_with_meta(&key).unwrap();
+        assert_eq!(
+            svc.republish_existing(key, vec![1], router.clone(), &|_| true)
+                .await
+                .unwrap(),
+            1
+        );
+        assert_eq!(svc.get_local_with_meta(&key).unwrap(), original);
+        assert_eq!(
+            svc.republish_existing(key, vec![2], router.clone(), &|_| true)
+                .await
+                .unwrap(),
+            0
+        );
+        let once = std::sync::atomic::AtomicBool::new(true);
+        assert_eq!(
+            svc.republish_existing(key, vec![1], router.clone(), &|_| once
+                .swap(false, std::sync::atomic::Ordering::Relaxed))
+                .await
+                .unwrap(),
+            0
+        );
+        assert_eq!(svc.get_local_with_meta(&key).unwrap(), original);
+        svc.cleanup_expired(original.1 + DEFAULT_TTL);
+        assert_eq!(
+            svc.republish_existing(key, vec![1], router, &|_| true)
+                .await
+                .unwrap(),
+            0
+        );
+        assert!(svc.peek_value(&key).is_none());
     }
 
     #[test]

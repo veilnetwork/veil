@@ -491,6 +491,7 @@ pub(super) async fn resolve_fresh_rendezvous_ads(
         }
         Some(
             lookup_receiver_documents(
+                authorization,
                 dht,
                 session_tx_registry,
                 pending_recursive,
@@ -526,6 +527,7 @@ pub(super) async fn resolve_fresh_rendezvous_ads(
             Some(documents) => documents,
             None => {
                 lookup_receiver_documents(
+                    authorization,
                     dht,
                     session_tx_registry,
                     pending_recursive,
@@ -544,13 +546,34 @@ pub(super) async fn resolve_fresh_rendezvous_ads(
             .collect();
         documents.sort_by_key(|doc| std::cmp::Reverse(doc.issued_at_unix));
         for doc in documents {
-            authorization.observe(&doc, veil_util::unix_secs_now_u64());
+            if let Some(time) = authorization.certificate_interval(veil_util::unix_secs_now_u64()) {
+                authorization.observe(&doc, time);
+            }
         }
         // The floor may already know a newer signed document than every
         // replica. Repair the local mirror from that evidence, never roll it
         // back to a merely valid but older response.
+        let snapshot = dht.peek_value(&key);
+        if let Some(doc) = snapshot
+            .as_deref()
+            .and_then(|b| IdentityDocument::decode(b).ok())
+            && doc.node_id == receiver_id
+            && let Some(time) = authorization.certificate_interval(veil_util::unix_secs_now_u64())
+        {
+            authorization.observe(&doc, time);
+        }
         if let Some(current) = authorization.current(&receiver_id) {
-            dht.store_local(key, current.encode());
+            let bytes = current.encode();
+            if snapshot.as_ref() != Some(&bytes)
+                && authorization
+                    .certificate_interval(veil_util::unix_secs_now_u64())
+                    .is_some_and(|time| {
+                        veil_identity::verify::verify_identity_document_in_interval(&current, time)
+                            .is_ok()
+                    })
+            {
+                dht.store_local_if(key, bytes, |live| live == snapshot.as_deref());
+            }
             authorization
                 .wait_durable(&receiver_id, timeout.min(std::time::Duration::from_secs(1)))
                 .await;
@@ -561,7 +584,14 @@ pub(super) async fn resolve_fresh_rendezvous_ads(
         }
     }
 
-    for (_idx, key, candidates) in slots {
+    for (_idx, key, mut candidates) in slots {
+        let snapshot = dht.peek_value(&key);
+        if let Some(bytes) = &snapshot
+            && !candidates.contains(bytes)
+            && decode_rendezvous_ad(bytes).is_ok_and(|ad| matches_receiver(&ad))
+        {
+            candidates.push(bytes.clone());
+        }
         let mut decoded: Vec<_> = candidates
             .into_iter()
             .filter_map(|bytes| decode_rendezvous_ad(&bytes).ok().map(|ad| (ad, bytes)))
@@ -575,8 +605,10 @@ pub(super) async fn resolve_fresh_rendezvous_ads(
         // network comparison happens; the local write merely keeps other DHT
         // consumers from seeing a known-older value meanwhile.
         decoded.sort_by_key(|(ad, _)| std::cmp::Reverse(ad.valid_from_unix));
-        if let Some((_, bytes)) = decoded.first() {
-            dht.store_local(key, bytes.clone());
+        if let Some((_, bytes)) = decoded.first()
+            && snapshot.as_ref() != Some(bytes)
+        {
+            dht.store_local_if(key, bytes.clone(), |live| live == snapshot.as_deref());
         }
         ads.extend(decoded.into_iter().map(|(ad, _)| ad));
     }
@@ -622,7 +654,9 @@ pub(super) async fn resolve_fresh_rendezvous_ads(
     ads
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn lookup_receiver_documents(
+    authorization: &crate::identity_document_floor::IdentityDocumentFloor,
     dht: &Arc<veil_dht::KademliaService>,
     registry: &Arc<std::sync::RwLock<veil_session::SessionTxRegistry>>,
     pending: &Arc<
@@ -647,11 +681,12 @@ async fn lookup_receiver_documents(
         |bytes| {
             IdentityDocument::decode(bytes).is_ok_and(|doc| {
                 doc.node_id == receiver_id
-                    && veil_identity::verify::verify_identity_document(
-                        &doc,
-                        veil_util::unix_secs_now_u64(),
-                    )
-                    .is_ok()
+                    && authorization
+                        .certificate_interval(veil_util::unix_secs_now_u64())
+                        .is_some_and(|time| {
+                            veil_identity::verify::verify_identity_document_in_interval(&doc, time)
+                                .is_ok()
+                        })
             })
         },
     )

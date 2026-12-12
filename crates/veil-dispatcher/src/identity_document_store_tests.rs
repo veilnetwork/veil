@@ -6,13 +6,17 @@ use veil_proto::identity_document::{
 };
 
 fn document(issued: u64, revoked: bool) -> IdentityDocument {
+    document_at(issued, revoked, veil_util::unix_secs_now_u64())
+}
+
+fn document_at(issued: u64, revoked: bool, now: u64) -> IdentityDocument {
     let master = SigningKey::from_bytes(&[3; 32]);
     let device = SigningKey::from_bytes(&[4; 32]);
     let master_pk = master.verifying_key().to_bytes();
     let pk = device.verifying_key().to_bytes();
     let node_id = *blake3::hash(&master_pk).as_bytes();
     let device_id = *blake3::hash(&pk).as_bytes();
-    let expires = veil_util::unix_secs_now_u64() + 3600;
+    let expires = now + 3600;
     let mut doc = IdentityDocument {
         node_id,
         master_algo: ALGO_ED25519,
@@ -54,7 +58,7 @@ fn document(issued: u64, revoked: bool) -> IdentityDocument {
     let mut signed = DOC_SIG_CONTEXT.to_vec();
     signed.extend(doc.canonical_signing_bytes());
     doc.document_sig = device.sign(&signed).to_bytes().to_vec();
-    veil_identity::verify::verify_identity_document(&doc, veil_util::unix_secs_now_u64()).unwrap();
+    veil_identity::verify::verify_identity_document(&doc, now).unwrap();
     doc
 }
 
@@ -207,4 +211,68 @@ fn forged_identity_document_cannot_pin_or_replace_a_valid_replica() {
     // The same forgery cannot displace the repaired document.
     dispatcher.mirror_discovery_value(key, forged.encode());
     assert_eq!(dispatcher.dht.get_local(&key), Some(valid.encode()));
+}
+
+#[test]
+fn mirror_read_preserves_identity_storage_age() {
+    let dispatcher = make_test_dispatcher(NodeRole::Core);
+    let doc = document(veil_util::unix_secs_now_u64() - 1, false);
+    let key = IdentityDocument::dht_key(&doc.node_id);
+    store(&dispatcher, &doc, false, 1);
+    let first = dispatcher.dht.get_local_with_meta(&key).unwrap();
+    std::thread::sleep(std::time::Duration::from_millis(2));
+    dispatcher.mirror_discovery_value(key, doc.encode());
+    assert_eq!(dispatcher.dht.get_local_with_meta(&key).unwrap(), first);
+}
+
+#[tokio::test]
+async fn replica_checks_authority_in_configured_interval_without_resetting_to_local_time() {
+    use veil_identity::publication_time_transport::{
+        PublicationTimeSource, PublicationTimeWitness, answer_publication_time,
+    };
+    let local = veil_util::unix_secs_now_u64();
+    for offset in [120, 3600, 86400, 31536000, 315360000] {
+        for trusted in [local - offset, local + offset] {
+            let scope = [7; 32];
+            let mut witnesses = Vec::new();
+            let mut servers = tokio::task::JoinSet::new();
+            for index in 1..=3 {
+                let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+                let key = SigningKey::from_bytes(&[index; 32]);
+                witnesses.push(PublicationTimeWitness {
+                    address: listener.local_addr().unwrap(),
+                    public_key: key.verifying_key().to_bytes(),
+                });
+                servers.spawn(async move {
+                    let (stream, _) = listener.accept().await.unwrap();
+                    let _ =
+                        answer_publication_time(stream, &scope, &key, || Some((trusted, 0))).await;
+                });
+            }
+            let source = Arc::new(
+                PublicationTimeSource::new(scope, witnesses.try_into().ok().unwrap()).unwrap(),
+            );
+            source.current().await.unwrap();
+            for recursive in [false, true] {
+                let mut dispatcher = make_test_dispatcher(NodeRole::Core);
+                Arc::make_mut(&mut dispatcher.crypto).publication_time = Some(source.clone());
+                let doc = document_at(trusted - 10, true, trusted);
+                let key = IdentityDocument::dht_key(&doc.node_id);
+                store(&dispatcher, &doc, recursive, 1);
+                assert_eq!(dispatcher.dht.get_local(&key), Some(doc.encode()));
+                store(
+                    &dispatcher,
+                    &document_at(trusted - 5, false, trusted),
+                    recursive,
+                    2,
+                );
+                assert_eq!(dispatcher.dht.get_local(&key), Some(doc.encode()));
+                let mut expired = document_at(trusted - 9, true, trusted);
+                expired.valid_until_unix = trusted - 1;
+                resign(&mut expired);
+                store(&dispatcher, &expired, recursive, 3);
+                assert_eq!(dispatcher.dht.get_local(&key), Some(doc.encode()));
+            }
+        }
+    }
 }

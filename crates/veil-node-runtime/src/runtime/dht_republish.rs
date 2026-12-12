@@ -302,12 +302,8 @@ fn republishable_record_at(
     NodeRuntime::is_republishable_dht_value_at(value, now_unix_ms)
 }
 
-fn is_cached_peer_record(
-    value: &[u8],
-    local_device: &[u8; 32],
-    local_identity: Option<&[u8; 32]>,
-) -> bool {
-    let owner = match value.get(..2) {
+fn cached_record_owner(value: &[u8]) -> Option<[u8; 32]> {
+    match value.get(..2) {
         Some(magic) if magic == IDENTITY_DOCUMENT_MAGIC => {
             IdentityDocument::decode(value).ok().map(|doc| doc.node_id)
         }
@@ -324,8 +320,41 @@ fn is_cached_peer_record(
             .ok()
             .map(|record| record.node_id),
         _ => None,
-    };
+    }
+}
+
+fn is_cached_peer_record(
+    owner: Option<[u8; 32]>,
+    local_device: &[u8; 32],
+    local_identity: Option<&[u8; 32]>,
+) -> bool {
     owner.is_some_and(|owner| &owner != local_device && Some(&owner) != local_identity)
+}
+
+fn certificate_republish_allowed(
+    key: &[u8; 32],
+    bytes: &[u8],
+    time: veil_identity::publication_time::PublicationTimeInterval,
+) -> bool {
+    match bytes.get(..2) {
+        Some(magic) if magic == IDENTITY_DOCUMENT_MAGIC => IdentityDocument::decode(bytes)
+            .is_ok_and(|doc| {
+                IdentityDocument::dht_key(&doc.node_id) == *key
+                    && veil_identity::verify::verify_identity_document_in_interval(&doc, time)
+                        .is_ok()
+            }),
+        Some(magic) if magic == MLKEM_CERT_MAGIC => MlKemKeyCert::decode(bytes).is_ok_and(|cert| {
+            MlKemKeyCert::dht_key(&cert.node_id, &cert.instance_id) == *key
+                && time.is_covered_by(cert.valid_from_unix, cert.valid_until_unix)
+        }),
+        Some(magic) if magic == RELAY_KEY_MAGIC => {
+            RelayKeyRecord::decode(bytes).is_ok_and(|record| {
+                RelayKeyRecord::dht_key(&record.node_id) == *key
+                    && time.is_covered_by(record.valid_from_unix, record.valid_until_unix)
+            })
+        }
+        _ => true,
+    }
 }
 
 impl NodeRuntime {
@@ -546,6 +575,7 @@ impl NodeRuntime {
         };
         let mut shutdown_rx = shutdown_tx.subscribe();
         let dht = Arc::clone(&self.dht);
+        let certificate_source = self.identity.publication_time.clone();
         let network_gate = self.network_gate.clone();
         let session_outbox = Arc::clone(&self.session_outbox);
         let metrics = self.metrics.clone();
@@ -554,7 +584,7 @@ impl NodeRuntime {
         let mobile_leaf = cfg!(any(target_os = "android", target_os = "ios"))
             && self.dispatcher.role == veil_cfg::NodeRole::Leaf
             && !self.dispatcher.dht_service;
-        let sovereign = mobile_leaf.then(|| self.identity.sovereign_identity.clone());
+        let sovereign = self.identity.sovereign_identity.clone();
         // Poked by the suspension detector — see the select arm below.
         let republish_now = Arc::clone(&self.dht_republish_now);
         let handle = supervised_spawn(Arc::clone(&self.logger), "dht_republish", async move {
@@ -611,15 +641,13 @@ impl NodeRuntime {
                             // A non-participating mobile leaf caches identity and relay records
                             // for lookup and authentication. Republishing them starts an
                             // iterative lookup and a STORE fan-out for every cached peer.
-                            if let Some(sovereign) = &sovereign {
-                                let own = sovereign.get();
-                                if is_cached_peer_record(
-                                    &value,
-                                    &local_device,
-                                    own.as_ref().map(|doc| doc.node_id()),
-                                ) {
-                                    continue;
-                                }
+                            let own = sovereign.get();
+                            let owner = cached_record_owner(&value);
+                            let peer_copy = is_cached_peer_record(
+                                owner, &local_device, own.as_ref().map(|doc| doc.node_id()),
+                            );
+                            if mobile_leaf && peer_copy {
+                                continue;
                             }
                             // skip records without a recognized
                             // self-authenticating magic prefix. Unsigned
@@ -645,11 +673,35 @@ impl NodeRuntime {
                             // wait for STORE acknowledgements (would serialise
                             // re-publish at RTT × K) — but we DO know how many
                             // peers the outbox accepted a frame for.
-                            match dht.store_replicated(
-                                key,
-                                value,
-                                Arc::clone(&session_outbox) as Arc<dyn veil_dht::FrameRouter>,
-                            ).await {
+                            let still_valid = |bytes: &[u8]| {
+                                if !bytes.starts_with(&IDENTITY_DOCUMENT_MAGIC)
+                                    && !bytes.starts_with(&MLKEM_CERT_MAGIC)
+                                    && !bytes.starts_with(&RELAY_KEY_MAGIC)
+                                {
+                                    return true;
+                                }
+                                let time = match &certificate_source {
+                                    Some(source) => match source.cached_or_request() {
+                                        Some(time) => time,
+                                        None => return false,
+                                    },
+                                    None => veil_util::unix_secs_now_u64().into(),
+                                };
+                                certificate_republish_allowed(&key, bytes, time)
+                            };
+                            let outbox = Arc::clone(&session_outbox) as Arc<dyn veil_dht::FrameRouter>;
+                            let result = if owner.is_some() {
+                                // Only an owner's publication renews its local copy.
+                                // A concurrent replacement wins over this tick.
+                                if !peer_copy && (!still_valid(&value) ||
+                                    !dht.store_local_if(key, value.clone(), |current| current == Some(value.as_slice()))) {
+                                    continue;
+                                }
+                                dht.republish_existing(key, value, outbox, &still_valid).await
+                            } else {
+                                dht.store_replicated(key, value, outbox).await
+                            };
+                            match result {
                                 Ok(replicas_sent) => {
                                     if let Some(m) = &metrics {
                                         if replicas_sent > 0 {
@@ -1035,6 +1087,25 @@ mod tests {
             signing_identity_key_idx: 0,
             sig: vec![14; 64],
         };
+        for (key, bytes) in [
+            (
+                MlKemKeyCert::dht_key(&owner, &certificate.instance_id),
+                certificate.encode(),
+            ),
+            (RelayKeyRecord::dht_key(&owner), relay_key.encode()),
+        ] {
+            assert!(super::certificate_republish_allowed(&key, &bytes, 1.into()));
+            assert!(!super::certificate_republish_allowed(
+                &key,
+                &bytes,
+                3.into()
+            ));
+            assert!(!super::certificate_republish_allowed(
+                &other,
+                &bytes,
+                1.into()
+            ));
+        }
         let keypair = generate_keypair(SignatureAlgorithm::Ed25519);
         let directory_entry = veil_anonymity::directory::sign_entry(
             owner,
@@ -1053,11 +1124,27 @@ mod tests {
             relay_key.encode(),
             directory_entry,
         ] {
-            assert!(super::is_cached_peer_record(&value, &other, None));
-            assert!(!super::is_cached_peer_record(&value, &owner, None));
-            assert!(!super::is_cached_peer_record(&value, &other, Some(&owner)));
+            assert!(super::is_cached_peer_record(
+                super::cached_record_owner(&value),
+                &other,
+                None
+            ));
+            assert!(!super::is_cached_peer_record(
+                super::cached_record_owner(&value),
+                &owner,
+                None
+            ));
+            assert!(!super::is_cached_peer_record(
+                super::cached_record_owner(&value),
+                &other,
+                Some(&owner)
+            ));
         }
-        assert!(!super::is_cached_peer_record(b"NK", &other, None));
+        assert!(!super::is_cached_peer_record(
+            super::cached_record_owner(b"NK"),
+            &other,
+            None
+        ));
     }
 
     #[test]

@@ -56,8 +56,9 @@ pub(crate) fn peer_ad_binding_ok(
         .get_local(&IdentityDocument::dht_key(&ad.receiver_node_id))
         .and_then(|bytes| IdentityDocument::decode(&bytes).ok())
         .filter(|doc| doc.node_id == ad.receiver_node_id)
+        && let Some(time) = authorization.certificate_interval(now)
     {
-        authorization.observe(&doc, now);
+        authorization.observe(&doc, time);
     }
     delegated_ad_binding_ok(authorization, ad, now)
 }
@@ -72,13 +73,16 @@ pub(super) fn delegated_ad_binding_ok(
     let Some(doc) = authorization.current(&ad.receiver_node_id) else {
         return false;
     };
-    if veil_identity::verify::verify_identity_document(&doc, now).is_err() {
+    let Some(time) = authorization.certificate_interval(now) else {
+        return false;
+    };
+    if veil_identity::verify::verify_identity_document_in_interval(&doc, time).is_err() {
         return false;
     }
     let keys: Vec<_> = doc
         .identity_keys
         .iter()
-        .filter(|key| authorization.allows_device_proof(&doc.node_id, &key.device_id, now))
+        .filter(|key| authorization.allows_device_proof(&doc.node_id, &key.device_id, time))
         .map(|key| key.pubkey.clone())
         .collect();
     veil_anonymity::rendezvous::verify_rendezvous_ad_delegated(ad, &doc.node_id, &keys).is_ok()
@@ -94,7 +98,10 @@ pub(super) fn authorized_identity_devices(
     now: u64,
 ) -> Option<Vec<[u8; 32]>> {
     let doc = authorization.current(identity)?;
-    if veil_identity::verify::verify_identity_document(&doc, now).is_err() {
+    let Some(time) = authorization.certificate_interval(now) else {
+        return Some(Vec::new());
+    };
+    if veil_identity::verify::verify_identity_document_in_interval(&doc, time).is_err() {
         return Some(Vec::new());
     }
     let mut devices = Vec::new();
@@ -103,7 +110,7 @@ pub(super) fn authorized_identity_devices(
         .iter()
         .take(veil_proto::identity_document::MAX_IDENTITY_KEYS)
     {
-        if authorization.allows_device_proof(identity, &key.device_id, now)
+        if authorization.allows_device_proof(identity, &key.device_id, time)
             && !devices.contains(&key.device_id)
         {
             devices.push(key.device_id);
@@ -278,6 +285,56 @@ mod tests {
         now: u64,
     ) -> RendezvousAd {
         decode_rendezvous_ad(&delegated_ad_bytes(receiver, signer, now)).unwrap()
+    }
+
+    #[tokio::test]
+    async fn anonymous_identity_targets_use_certificate_clock_independent_of_host() {
+        use veil_identity::publication_time_transport::{
+            PublicationTimeSource, PublicationTimeWitness, answer_publication_time,
+        };
+        let now = veil_util::unix_secs_now_u64();
+        let scope = [7; 32];
+        let mut witnesses = Vec::new();
+        let mut servers = tokio::task::JoinSet::new();
+        for index in 1..=3 {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let key = ed25519_dalek::SigningKey::from_bytes(&[index; 32]);
+            witnesses.push(PublicationTimeWitness {
+                address: listener.local_addr().unwrap(),
+                public_key: key.verifying_key().to_bytes(),
+            });
+            servers.spawn(async move {
+                let (stream, _) = listener.accept().await.unwrap();
+                let _ = answer_publication_time(stream, &scope, &key, || Some((now, 0))).await;
+            });
+        }
+        let source = Arc::new(
+            PublicationTimeSource::new(scope, witnesses.try_into().ok().unwrap()).unwrap(),
+        );
+        let floor = crate::identity_document_floor::IdentityDocumentFloor::ephemeral();
+        let (doc, _) = delegated_document(163, now - 60, false);
+        assert!(floor.observe(&doc, now));
+        floor.set_certificate_source(Some(source.clone()));
+        assert_eq!(
+            authorized_identity_devices(&floor, &doc.node_id, now),
+            Some(vec![])
+        );
+        source.current().await.unwrap();
+        for delta in [120, 3600, 86400, 31536000, 315360000] {
+            for host in [now - delta, now + delta] {
+                assert_eq!(
+                    authorized_identity_devices(&floor, &doc.node_id, host)
+                        .unwrap()
+                        .len(),
+                    2
+                );
+            }
+        }
+        floor.set_certificate_source(None);
+        assert_eq!(
+            authorized_identity_devices(&floor, &doc.node_id, now + 86400),
+            Some(vec![])
+        );
     }
 
     #[test]

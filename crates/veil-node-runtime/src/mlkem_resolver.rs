@@ -2160,10 +2160,11 @@ impl DhtMlKemEkResolver {
     ) -> Option<T> {
         // The local mirror can change while a replica walk or a separate
         // authorization step is pending. Verify and compare its latest value too.
-        if let Some(bytes) = self.dht.get_local(&key)
-            && !candidates.contains(&bytes)
+        let snapshot = self.dht.peek_value(&key);
+        if let Some(bytes) = &snapshot
+            && !candidates.contains(bytes)
         {
-            candidates.push(bytes);
+            candidates.push(bytes.clone());
         }
         let candidate_count = candidates.len();
         let mut decoded: Vec<(T, Vec<u8>)> = candidates
@@ -2196,7 +2197,10 @@ impl DhtMlKemEkResolver {
         let (winner, bytes) = decoded.into_iter().next()?;
         // Keep other DHT consumers (and our own next walk) from re-reading a
         // known-older value from the ordinary local mirror.
-        self.dht.store_local(key, bytes);
+        if snapshot.as_ref() != Some(&bytes) {
+            self.dht
+                .store_local_if(key, bytes, |live| live == snapshot.as_deref());
+        }
         Some(winner)
     }
 
@@ -3633,6 +3637,39 @@ mod tests {
             Arc::new(crate::mlkem_cert_store::MlKemCertStore::ephemeral()),
             Arc::new(NodeLogger::new_noop()),
         )
+    }
+
+    #[test]
+    fn mirror_selection_does_not_refresh_or_overwrite_a_concurrent_publication() {
+        let dht = Arc::new(KademliaService::new([1; 32]));
+        let resolver = make_test_resolver(dht.clone());
+        let key = [2; 32];
+        dht.store_local(key, vec![1]);
+        let original = dht.get_local_with_meta(&key).unwrap();
+        assert_eq!(
+            resolver.select_freshest_candidate(
+                key,
+                None,
+                vec![],
+                |b| b.first().copied(),
+                |v| (*v as u64, 0)
+            ),
+            Some(1)
+        );
+        assert_eq!(dht.get_local_with_meta(&key).unwrap(), original);
+        resolver.select_freshest_candidate(
+            key,
+            None,
+            vec![vec![2]],
+            |b| {
+                if b == [2] {
+                    dht.store_local(key, vec![3]);
+                }
+                b.first().copied()
+            },
+            |v| (*v as u64, 0),
+        );
+        assert_eq!(dht.peek_value(&key), Some(vec![3]));
     }
 
     fn current_cert_signer(seed: u8) -> crate::mlkem_cert_store::fixture::Signer {

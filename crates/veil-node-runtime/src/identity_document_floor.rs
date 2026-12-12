@@ -63,10 +63,29 @@ pub(crate) struct IdentityDocumentFloor {
     path: Option<PathBuf>,
     state: Mutex<State>,
     checkpointed: tokio::sync::Notify,
+    certificate_source:
+        Mutex<Option<Arc<veil_identity::publication_time_transport::PublicationTimeSource>>>,
     host_changed: Mutex<Option<Arc<dyn Fn() + Send + Sync>>>,
 }
 
 impl IdentityDocumentFloor {
+    pub(crate) fn set_certificate_source(
+        &self,
+        source: Option<Arc<veil_identity::publication_time_transport::PublicationTimeSource>>,
+    ) {
+        *lock!(self.certificate_source) = source;
+    }
+
+    /// The issuer's calendar policy also applies to devices authorizing a
+    /// rendezvous ad. No local or peer fallback for a cold configured source.
+    pub(crate) fn certificate_interval(&self, local: u64) -> Option<PublicationTimeInterval> {
+        let source = lock!(self.certificate_source).clone();
+        match source {
+            Some(source) => source.cached_or_request(),
+            None => Some(local.into()),
+        }
+    }
+
     pub(crate) fn set_host_change_notifier(&self, notify: Arc<dyn Fn() + Send + Sync>) {
         *lock!(self.host_changed) = Some(notify);
     }
@@ -374,6 +393,7 @@ impl IdentityDocumentFloor {
             state: Mutex::new(State::default()),
             checkpointed: tokio::sync::Notify::new(),
             host_changed: Mutex::new(None),
+            certificate_source: Mutex::new(None),
         }
     }
 
@@ -445,6 +465,7 @@ impl IdentityDocumentFloor {
             state: Mutex::new(state),
             checkpointed: tokio::sync::Notify::new(),
             host_changed: Mutex::new(None),
+            certificate_source: Mutex::new(None),
         }
     }
 

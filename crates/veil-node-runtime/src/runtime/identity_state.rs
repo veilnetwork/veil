@@ -240,6 +240,9 @@ impl IdentityState {
             >,
         >,
     ) -> Self {
+        peer_mlkem_cert_store
+            .document_floor
+            .set_certificate_source(publication_time.clone());
         Self {
             local_identity,
             sovereign_identity,
