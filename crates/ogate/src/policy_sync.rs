@@ -886,7 +886,15 @@ mod tests {
         .await
         .expect("the pending poll kept waiting after IPC closed")
         .unwrap_err();
-        assert!(error.to_string().contains("policy IPC disconnected"));
+        // The disconnect watcher and the pending RPC race on socket close.
+        assert!(
+            error.to_string() == "P-Net policy IPC disconnected"
+                || matches!(
+                    error.downcast_ref::<veilclient::ClientError>(),
+                    Some(veilclient::ClientError::ConnectionClosed)
+                ),
+            "unexpected admission failure: {error:#}"
+        );
         daemon.await.unwrap();
     }
 

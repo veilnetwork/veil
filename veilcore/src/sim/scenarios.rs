@@ -7837,25 +7837,10 @@ mod tests {
             .expect("ed25519 identity")
             .verifying_key()
             .as_bytes();
-        let now = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map(|d| d.as_secs())
-            .unwrap_or(0);
-        let period = bd::current_period(now);
-        let dht_key = bd::descriptor_dht_key(&identity_vk, period).unwrap();
-
-        // Publication is intentionally deferred until the relay confirms the
-        // cookie binding; wait for that ordering barrier instead of racing it.
-        let initial = tokio::time::timeout(Duration::from_secs(5), async {
-            loop {
-                if let Some(bytes) = net.node(4).runtime.dht_get_local(&dht_key) {
-                    break bytes;
-                }
-                tokio::time::sleep(Duration::from_millis(25)).await;
-            }
-        })
-        .await
-        .expect("descriptor stored after circuit confirmation");
+        let runtime = &net.node(4).runtime;
+        let (period, dht_key, initial) = stored_descriptor_until(runtime, &identity_vk)
+            .await
+            .expect("descriptor stored after circuit confirmation");
         assert!(bd::open_descriptor(&identity_vk, period, &initial).is_some());
 
         // Corrupt the stored descriptor; it must no longer open.
@@ -7869,18 +7854,27 @@ mod tests {
             "corrupted descriptor must not open"
         );
 
-        // Force a due maintenance tick (REFRESH_SECS = 150 s) and assert the
-        // descriptor is re-published + openable again.
-        net.node(4)
-            .runtime
-            .access()
-            .maintain_onion_circuits(now + 200);
-        let restored = tokio::time::timeout(Duration::from_secs(5), async {
-            loop {
-                if let Some(bytes) = net.node(4).runtime.dht_get_local(&dht_key)
-                    && bd::open_descriptor(&identity_vk, period, &bytes).is_some()
+        // A wall-clock jump must not consume the 150s refresh interval.
+        let service = runtime.access();
+        let built = service.anonymity.onion_services.lock().unwrap()[0].built_tick;
+        let now = veil_util::unix_secs_now_u64();
+        service.maintain_onion_circuits(now + 200);
+        {
+            let mut entries = service.anonymity.onion_services.lock().unwrap();
+            assert_eq!(entries[0].built_tick, built, "wall time triggered refresh");
+            entries[0].built_tick = built.checked_sub(200).unwrap();
+        }
+        service.maintain_onion_circuits(now);
+        let (period, restored) = tokio::time::timeout(Duration::from_secs(5), async {
+            'wait: loop {
+                for (candidate, key) in
+                    descriptor_key_candidates(&identity_vk, veil_util::unix_secs_now_u64())
                 {
-                    break bytes;
+                    if let Some(bytes) = runtime.dht_get_local(&key)
+                        && bd::open_descriptor(&identity_vk, candidate, &bytes).is_some()
+                    {
+                        break 'wait (candidate, bytes);
+                    }
                 }
                 tokio::time::sleep(Duration::from_millis(25)).await;
             }

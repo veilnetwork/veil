@@ -6780,13 +6780,23 @@ async fn reload_publishes_the_promoted_identity_bundle_into_the_live_dht() {
 #[test]
 fn the_deferred_boot_marks_its_identity_as_a_placeholder() {
     let src = include_str!("../admin.rs");
-    for entry in [
-        "pub async fn run_foreground_deferred_with_shutdown",
-        "pub async fn run_embedded_deferred_with_shutdown",
+    for (entry, next) in [
+        (
+            "pub async fn run_foreground_deferred_with_shutdown",
+            "run_deferred_with_shutdown(",
+        ),
+        (
+            "pub async fn run_embedded_deferred_with_shutdown",
+            "run_embedded_deferred_with_log_and_shutdown(",
+        ),
+        (
+            "pub async fn run_embedded_deferred_with_log_and_shutdown",
+            "run_deferred_with_shutdown(",
+        ),
     ] {
         let wrapper = &src[src.find(entry).expect("deferred entry")..];
         let wrapper = &wrapper[..wrapper.find("\n}\n").expect("end of entry")];
-        assert!(wrapper.contains("run_deferred_with_shutdown("));
+        assert!(wrapper.contains(next), "{entry} must call {next}");
     }
     let deferred = &src[src
         .find("async fn run_deferred_with_shutdown")
