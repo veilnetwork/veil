@@ -1239,12 +1239,41 @@ impl KademliaService {
         origin: [u8; 32],
         still_wins: impl FnOnce(Option<&[u8]>) -> bool,
     ) -> bool {
+        self.store_with_age_if(key, value, origin, None, still_wins)
+    }
+
+    /// The sender's age can shorten retention only on a new copy. A
+    /// forwarding peer cannot modify an existing identical copy's age.
+    pub fn store_with_age_if(
+        &self,
+        key: [u8; 32],
+        value: Vec<u8>,
+        origin: [u8; 32],
+        age_ms: Option<u32>,
+        still_wins: impl FnOnce(Option<&[u8]>) -> bool,
+    ) -> bool {
         let mut inner = lock!(self.inner);
         let current = inner.store.get(&key);
         if !still_wins(current.as_ref().map(|v| v.as_slice())) {
             return false;
         }
-        let accepted = inner.store_insert_with_origin(key, value, origin);
+        let accepted = if let Some(ms) = age_ms {
+            let age = Duration::from_millis(u64::from(ms));
+            if age >= DEFAULT_TTL {
+                return false;
+            }
+            if current == Some(&value) {
+                return true;
+            }
+            let Some(first_seen) = Instant::now().checked_sub(age) else {
+                return false;
+            };
+            inner
+                .store
+                .put_with_origin_at(key, value, origin, first_seen)
+        } else {
+            inner.store_insert_with_origin(key, value, origin)
+        };
         if accepted && let Some(m) = &self.metrics {
             m.inc_dht_store();
         }
@@ -1974,7 +2003,7 @@ impl KademliaService {
         value: Vec<u8>,
         outbox: Arc<dyn FrameRouter>,
     ) -> Result<usize, KademliaError> {
-        self.replicate_inner(key, value, outbox, None).await
+        self.replicate_inner(key, value, outbox, None, false).await
     }
 
     /// Periodic forwarding must never rewrite the source record. A walk
@@ -1984,9 +2013,11 @@ impl KademliaService {
         key: [u8; 32],
         value: Vec<u8>,
         outbox: Arc<dyn FrameRouter>,
+        forwarding: bool,
         valid: &ReplicaCheck<'_>,
     ) -> Result<usize, KademliaError> {
-        self.replicate_inner(key, value, outbox, Some(valid)).await
+        self.replicate_inner(key, value, outbox, Some(valid), forwarding)
+            .await
     }
 
     async fn replicate_inner(
@@ -1995,19 +2026,20 @@ impl KademliaService {
         value: Vec<u8>,
         outbox: Arc<dyn FrameRouter>,
         periodic: Option<&ReplicaCheck<'_>>,
+        forwarding: bool,
     ) -> Result<usize, KademliaError> {
         let snapshot = periodic.map(|_| value.clone());
         let current = || match (periodic, snapshot.as_deref()) {
             (Some(valid), Some(bytes)) => {
-                let matches = lock!(self.inner)
+                let entry = lock!(self.inner)
                     .store
                     .peek_with_meta(&key, Instant::now())
-                    .is_some_and(|entry| entry.age < DEFAULT_TTL && entry.value == bytes);
-                matches && valid(bytes)
+                    .filter(|entry| entry.age < DEFAULT_TTL && entry.value == bytes)?;
+                valid(bytes).then_some(entry.age)
             }
-            _ => true,
+            _ => Some(Duration::ZERO),
         };
-        if !current() {
+        if current().is_none() {
             return Ok(0);
         }
         let is_p_net_ban = value.starts_with(b"PBAN");
@@ -2066,9 +2098,8 @@ impl KademliaService {
             self.find_node_iterative_network(key, Arc::clone(&outbox))
                 .await
         };
-        if !current() {
-            return Ok(0);
-        }
+        let Some(age) = current() else { return Ok(0) };
+        let age_ms = forwarding.then(|| age.as_nanos().div_ceil(1_000_000) as u32);
         // A certificate can expire during the asynchronous walk. Validate
         // again before handing the ban to any session outbox.
         if is_p_net_ban && !closest.is_empty() && !verify_ban(&values[0]) {
@@ -2100,7 +2131,8 @@ impl KademliaService {
             }
             let mut sent_to_peer = false;
             for value in &values {
-                let (request_id, frame) = self.store_replica_frame(key, value.clone(), None);
+                let (request_id, frame) =
+                    self.store_replica_frame(key, value.clone(), None, age_ms);
                 // Fire-and-forget: drop the response channel (we don't wait for an ack).
                 // `send_request` returns Some(receiver) when the frame was accepted
                 // onto the outbox; None when there is no live session for the peer
@@ -2136,7 +2168,7 @@ impl KademliaService {
             return Err(KademliaError::InvalidNetworkRecord);
         }
         Ok(self
-            .store_replica_frame(key, value, Some(veil_proto::priority::BACKGROUND))
+            .store_replica_frame(key, value, Some(veil_proto::priority::BACKGROUND), None)
             .1)
     }
 
@@ -2145,9 +2177,13 @@ impl KademliaService {
         key: [u8; 32],
         value: Vec<u8>,
         priority: Option<u8>,
+        age_ms: Option<u32>,
     ) -> (u32, Vec<u8>) {
         let request_id = self.store_req_id.fetch_add(1, Ordering::Relaxed);
-        let body = StorePayload::unsigned(key, value).encode();
+        let body = match age_ms {
+            Some(ms) => StorePayload::encode_replica(key, value, ms),
+            None => StorePayload::unsigned(key, value).encode(),
+        };
         let mut header = veil_proto::header::FrameHeader::new(
             veil_proto::family::FrameFamily::Discovery as u8,
             veil_proto::family::DiscoveryMsg::Store as u16,
@@ -2829,21 +2865,21 @@ mod tests {
         svc.store_local(key, vec![1]);
         let original = svc.get_local_with_meta(&key).unwrap();
         assert_eq!(
-            svc.republish_existing(key, vec![1], router.clone(), &|_| true)
+            svc.republish_existing(key, vec![1], router.clone(), true, &|_| true)
                 .await
                 .unwrap(),
             1
         );
         assert_eq!(svc.get_local_with_meta(&key).unwrap(), original);
         assert_eq!(
-            svc.republish_existing(key, vec![2], router.clone(), &|_| true)
+            svc.republish_existing(key, vec![2], router.clone(), true, &|_| true)
                 .await
                 .unwrap(),
             0
         );
         let once = std::sync::atomic::AtomicBool::new(true);
         assert_eq!(
-            svc.republish_existing(key, vec![1], router.clone(), &|_| once
+            svc.republish_existing(key, vec![1], router.clone(), true, &|_| once
                 .swap(false, std::sync::atomic::Ordering::Relaxed))
                 .await
                 .unwrap(),
@@ -2852,7 +2888,7 @@ mod tests {
         assert_eq!(svc.get_local_with_meta(&key).unwrap(), original);
         svc.cleanup_expired(original.1 + DEFAULT_TTL);
         assert_eq!(
-            svc.republish_existing(key, vec![1], router, &|_| true)
+            svc.republish_existing(key, vec![1], router, true, &|_| true)
                 .await
                 .unwrap(),
             0

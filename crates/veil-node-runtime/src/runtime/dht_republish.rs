@@ -697,7 +697,7 @@ impl NodeRuntime {
                                     !dht.store_local_if(key, value.clone(), |current| current == Some(value.as_slice()))) {
                                     continue;
                                 }
-                                dht.republish_existing(key, value, outbox, &still_valid).await
+                                dht.republish_existing(key, value, outbox, peer_copy, &still_valid).await
                             } else {
                                 dht.store_replicated(key, value, outbox).await
                             };

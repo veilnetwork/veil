@@ -296,7 +296,7 @@ impl FrameDispatcher {
                 if !lock!(self.abuse.dht_quota).allow(*node_id.as_bytes()) {
                     return DispatchResult::RateLimited;
                 }
-                let payload = match StorePayload::decode(body) {
+                let (payload, age_ms) = match StorePayload::decode_with_age(body) {
                     Ok(p) => p,
                     Err(e) => return DispatchResult::Violation(format!("bad Store: {e}")),
                 };
@@ -527,7 +527,12 @@ impl FrameDispatcher {
                             }
                             origin
                         };
-                        if !self.store_discovery_value(payload.key, payload.value, origin) {
+                        if !self.store_discovery_value_with_age(
+                            payload.key,
+                            payload.value,
+                            origin,
+                            age_ms,
+                        ) {
                             // per-origin byte cap exceeded — soft-drop (matches the
                             // recursive plane's DoS-resistant behaviour).
                             return DispatchResult::RateLimited;

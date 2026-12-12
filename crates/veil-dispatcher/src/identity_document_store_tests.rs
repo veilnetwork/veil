@@ -276,3 +276,33 @@ async fn replica_checks_authority_in_configured_interval_without_resetting_to_lo
         }
     }
 }
+
+#[test]
+fn forwarded_document_ages_across_hops_without_clock_comparison() {
+    use std::time::{Duration, Instant};
+    use veil_proto::discovery::StorePayload;
+    let d = make_test_dispatcher(NodeRole::Core);
+    let doc = document(veil_util::unix_secs_now_u64() - 1, false);
+    let key = IdentityDocument::dht_key(&doc.node_id);
+    let header = FrameHeader::new(
+        FrameFamily::Discovery as u8,
+        veil_proto::family::DiscoveryMsg::Store as u16,
+    );
+    let send = |age| {
+        let wire = StorePayload::encode_replica(key, doc.encode(), age);
+        assert_eq!(StorePayload::decode(&wire).unwrap().value, doc.encode());
+        assert!(StorePayload::decode_with_age(&wire[..wire.len() - 1]).is_err());
+        let _ = d.dispatch(&header, &wire, [9; 32]);
+    };
+    send(3600000);
+    assert!(d.dht.get_local(&key).is_none());
+    send(3500000);
+    let first = d.dht.get_local_with_meta(&key).unwrap();
+    assert!(first.1.elapsed() >= Duration::from_secs(3500));
+    send(0);
+    send(3599000);
+    assert_eq!(d.dht.get_local_with_meta(&key).unwrap(), first);
+    d.dht
+        .cleanup_expired(Instant::now() + Duration::from_secs(101));
+    assert!(d.dht.get_local(&key).is_none());
+}

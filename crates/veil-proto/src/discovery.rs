@@ -1625,6 +1625,29 @@ impl StorePayload {
         buf
     }
 
+    /// Unsigned STORE with an elapsed-age hint for a forwarded copy.
+    /// Legacy decoders treat this flag as unsigned. The hint is never
+    /// part of the authority check and can only shorten local retention.
+    pub fn encode_replica(key: [u8; 32], value: Vec<u8>, age_ms: u32) -> Vec<u8> {
+        let mut bytes = Self::unsigned(key, value).encode();
+        *bytes.last_mut().expect("STORE flag") = 2;
+        bytes.extend_from_slice(&age_ms.to_be_bytes());
+        bytes
+    }
+
+    pub fn decode_with_age(buf: &[u8]) -> Result<(Self, Option<u32>), ProtoError> {
+        let payload = Self::decode(buf)?;
+        let flag = Self::FIXED_SIZE + payload.value.len();
+        let age = if buf[flag] == 2 {
+            Some(u32::from_be_bytes(buf[flag + 1..].try_into().map_err(
+                |_| ProtoError::Malformed("invalid replica age".into()),
+            )?))
+        } else {
+            None
+        };
+        Ok((payload, age))
+    }
+
     /// Parse from wire bytes. `sig_flag` byte is mandatory.
     pub fn decode(buf: &[u8]) -> Result<Self, ProtoError> {
         if buf.len() < Self::FIXED_SIZE {

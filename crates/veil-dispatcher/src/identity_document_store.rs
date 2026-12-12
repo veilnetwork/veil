@@ -25,8 +25,23 @@ impl FrameDispatcher {
         value: Vec<u8>,
         origin: [u8; 32],
     ) -> bool {
+        self.store_discovery_value_with_age(key, value, origin, None)
+    }
+
+    pub(crate) fn store_discovery_value_with_age(
+        &self,
+        key: [u8; 32],
+        value: Vec<u8>,
+        origin: [u8; 32],
+        age_ms: Option<u32>,
+    ) -> bool {
         if value.get(..2) != Some(&IDENTITY_DOCUMENT_MAGIC[..]) {
-            return self.dht.store_with_origin(key, value, origin);
+            return match age_ms {
+                None => self.dht.store_with_origin(key, value, origin),
+                Some(_) => self
+                    .dht
+                    .store_with_age_if(key, value, origin, age_ms, |_| true),
+            };
         }
         // The DHT retains bytes by local elapsed age. Authority to use
         // those bytes follows the same policy as live packet verification.
@@ -72,7 +87,7 @@ impl FrameDispatcher {
             }
             if self
                 .dht
-                .store_with_origin_if(key, value.clone(), origin, |live| {
+                .store_with_age_if(key, value.clone(), origin, age_ms, |live| {
                     live == current.as_deref()
                 })
             {
