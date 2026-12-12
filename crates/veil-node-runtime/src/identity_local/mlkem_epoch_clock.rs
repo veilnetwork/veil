@@ -19,6 +19,7 @@ const PROPOSAL: &str = "mlkem-epoch-v1-proposal";
 const HOST: &str = "mlkem-epoch-v1-host";
 const DOMAIN: &str = "veil/local ML-KEM epoch checkpoint/v1";
 const MAGIC: &[u8; 4] = b"VME1";
+const FIRST_ROTATION: &[u8; 4] = b"VMI1";
 const FIELDS_LEN: usize = 4 + 8 * 4 + 16;
 const RECORD_LEN: usize = FIELDS_LEN + 32;
 const CHECKPOINT_INTERVAL: u64 = 3600;
@@ -28,6 +29,7 @@ const HOST_CHECKPOINT_INTERVAL: u64 = 12 * 3600;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 struct Record {
+    follows_initial: bool,
     epoch: u64,
     elapsed_secs: u64,
     period_secs: u64,
@@ -38,6 +40,7 @@ struct Record {
 impl Record {
     fn new(epoch: u64, elapsed_secs: u64, period_secs: u64, boot: Option<BootClockSample>) -> Self {
         Self {
+            follows_initial: false,
             epoch,
             elapsed_secs,
             period_secs,
@@ -55,15 +58,21 @@ impl Record {
     }
 
     fn selected(self, elapsed_secs: u64) -> SelectedEpoch {
-        SelectedEpoch::new(
+        let mut selected = SelectedEpoch::new(
             self.epoch,
             Duration::from_secs(self.period_secs.saturating_sub(elapsed_secs)),
-        )
+        );
+        selected.follows_initial = self.follows_initial;
+        selected
     }
 
     fn encode(self, key: &[u8; 32]) -> [u8; RECORD_LEN] {
         let mut bytes = [0; RECORD_LEN];
-        bytes[..4].copy_from_slice(MAGIC);
+        bytes[..4].copy_from_slice(if self.follows_initial {
+            FIRST_ROTATION
+        } else {
+            MAGIC
+        });
         for (index, value) in [
             self.epoch,
             self.elapsed_secs,
@@ -84,7 +93,8 @@ impl Record {
 
     fn decode(bytes: &[u8; RECORD_LEN], key: &[u8; 32]) -> io::Result<Self> {
         let tag = blake3::keyed_hash(key, &bytes[..FIELDS_LEN]);
-        if &bytes[..4] != MAGIC
+        let follows_initial = &bytes[..4] == FIRST_ROTATION;
+        if (!follows_initial && &bytes[..4] != MAGIC)
             || tag != blake3::Hash::from_bytes(bytes[FIELDS_LEN..].try_into().unwrap())
         {
             return Err(io::Error::new(
@@ -94,6 +104,7 @@ impl Record {
         }
         let read = |offset| u64::from_be_bytes(bytes[offset..offset + 8].try_into().unwrap());
         let record = Self {
+            follows_initial,
             epoch: read(4),
             elapsed_secs: read(12),
             period_secs: read(20),
@@ -132,6 +143,7 @@ impl EpochStore {
         &self,
         period: u64,
         witnessed: Option<u64>,
+        allow_initial: bool,
     ) -> io::Result<Option<SelectedEpoch>> {
         const SAVED: &str = "mlkem-confirmed-v1";
         const PENDING: &str = "mlkem-confirmed-v1-proposal";
@@ -151,9 +163,24 @@ impl EpochStore {
             .map(|r| r.selected(r.elapsed_at(boot)));
         // Restoring a key does not supply a date to certificate verification.
         let Some(now) = witnessed else {
+            if allow_initial
+                && prior.is_none()
+                && store.read(PENDING)?.is_none()
+                && (!store.host || store.dir.join("mlkem-confirmed-v1-empty").is_file())
+            {
+                return Ok(
+                    veil_identity::sovereign_flow::initial_mailbox_marker(&store.dir)
+                        .map(SelectedEpoch::initial),
+                );
+            }
             return Ok(fallback);
         };
-        let candidate = Record::new(rotation_epoch(now, period), now % period, period, boot);
+        let mut candidate = Record::new(rotation_epoch(now, period), now % period, period, boot);
+        // Bind the exceptional predecessor to the first acknowledged rotation.
+        // Later rotations can only restore their immediate numeric predecessor.
+        candidate.follows_initial = prior.is_none()
+            && (!store.host || store.dir.join("mlkem-confirmed-v1-empty").is_file())
+            && veil_identity::sovereign_flow::initial_mailbox_marker(&store.dir).is_some();
         if let Some(saved) = prior.filter(|r| r.period_secs == period && r.epoch >= candidate.epoch)
         {
             let elapsed = saved.elapsed_at(boot);
@@ -374,31 +401,52 @@ mod tests {
         store
             .load_or_initialize(PERIOD, 999 * PERIOD, None)
             .unwrap();
-        assert!(store.confirmed(PERIOD, None).unwrap().is_none());
+        assert!(store.confirmed(PERIOD, None, true).unwrap().is_none());
         let t = 7 * PERIOD + 1;
-        assert_eq!(store.confirmed(PERIOD, Some(t)).unwrap().unwrap().epoch, 7);
-        assert_eq!(store.confirmed(PERIOD, None).unwrap().unwrap().epoch, 7);
         assert_eq!(
             store
-                .confirmed(PERIOD, Some(t - PERIOD))
+                .confirmed(PERIOD, Some(t), true)
                 .unwrap()
                 .unwrap()
                 .epoch,
             7
         );
-        assert!(store.confirmed(PERIOD * 2, None).unwrap().is_none());
+        assert_eq!(
+            store.confirmed(PERIOD, None, true).unwrap().unwrap().epoch,
+            7
+        );
+        assert_eq!(
+            store
+                .confirmed(PERIOD, Some(t - PERIOD), true)
+                .unwrap()
+                .unwrap()
+                .epoch,
+            7
+        );
+        assert!(store.confirmed(PERIOD * 2, None, true).unwrap().is_none());
         let p = dir.path();
         std::fs::write(p.join("mlkem-confirmed-v1-host"), []).unwrap();
-        assert!(store.confirmed(PERIOD, Some(t + PERIOD)).unwrap().is_none());
-        assert_eq!(store.confirmed(PERIOD, None).unwrap().unwrap().epoch, 7);
+        assert!(
+            store
+                .confirmed(PERIOD, Some(t + PERIOD), true)
+                .unwrap()
+                .is_none()
+        );
+        assert_eq!(
+            store.confirmed(PERIOD, None, true).unwrap().unwrap().epoch,
+            7
+        );
         std::fs::copy(
             p.join("mlkem-confirmed-v1-proposal"),
             p.join("mlkem-confirmed-v1"),
         )
         .unwrap();
-        assert_eq!(store.confirmed(PERIOD, None).unwrap().unwrap().epoch, 8);
+        assert_eq!(
+            store.confirmed(PERIOD, None, true).unwrap().unwrap().epoch,
+            8
+        );
         std::fs::copy(p.join(STATE), p.join("mlkem-confirmed-v1")).unwrap();
-        assert!(store.confirmed(PERIOD, None).is_err());
+        assert!(store.confirmed(PERIOD, None, true).is_err());
     }
 
     #[test]

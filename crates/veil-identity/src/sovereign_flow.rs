@@ -886,7 +886,44 @@ pub fn issue_initial_identity(
         )
         .into());
     }
-    issue_at_interval(opts, &|| time.interval(), validity_secs)
+    let marker_path = opts.veil_dir.join(INITIAL_MAILBOX_FILE);
+    let output = issue_at_interval(opts, &|| time.interval(), validity_secs)?;
+    if time.single_reply() {
+        let marker = mailbox_marker(output.identity_sk_seed.as_array(), &output.document);
+        atomic_write(&marker_path, marker.as_bytes())?;
+    }
+    Ok(output)
+}
+
+/// Device-local authorization to derive a genesis mailbox key for this exact
+/// initial document. No date from a single issuer becomes a rotation number.
+pub const INITIAL_MAILBOX_FILE: &str = "initial-mailbox-v1";
+
+fn mailbox_marker(seed: &[u8; 32], doc: &IdentityDocument) -> blake3::Hash {
+    let key = Zeroizing::new(blake3::derive_key(
+        "veil/initial mailbox authorization/v1",
+        seed,
+    ));
+    blake3::keyed_hash(&key, &doc.encode())
+}
+
+pub fn initial_mailbox_marker(dir: &Path) -> Option<[u8; 32]> {
+    let path = dir.join(INITIAL_MAILBOX_FILE);
+    let meta = std::fs::symlink_metadata(&path).ok()?;
+    if !meta.is_file() || meta.len() != 32 {
+        return None;
+    }
+    use std::io::Read;
+    let mut file = std::fs::File::open(path).ok()?;
+    let mut bytes = [0; 32];
+    file.read_exact(&mut bytes).ok()?;
+    if file.read(&mut [0]).ok()? != 0 {
+        return None;
+    }
+    let marker = blake3::Hash::from_bytes(bytes);
+    let seed = load_identity_sk(dir).ok()?;
+    let identity = crate::sovereign::SovereignIdentity::load_from_dir(dir).ok()?;
+    (marker == mailbox_marker(seed.as_array(), &identity.document)).then(|| *marker.as_bytes())
 }
 
 type IssueClock<'a> =

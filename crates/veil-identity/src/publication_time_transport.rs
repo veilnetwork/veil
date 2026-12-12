@@ -106,6 +106,10 @@ enum InitialEvidence {
 }
 
 impl InitialIssuanceTime {
+    pub(crate) fn single_reply(&self) -> bool {
+        matches!(self.0, InitialEvidence::Single(_))
+    }
+
     pub(crate) fn interval(&self) -> Result<PublicationTimeInterval, PublicationTimeError> {
         match &self.0 {
             InitialEvidence::Verified(time) => time.current_interval(),

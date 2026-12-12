@@ -8780,6 +8780,15 @@ async fn topology_repair_keeps_the_signed_bundle_after_the_old_republish_deadlin
 /// The reader joins after the publisher has gone away.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn one_holder_serves_confirmed_keys_after_witness_outage() {
+    check_one_holder(false).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn one_holder_serves_first_mailbox_without_a_confirmed_epoch() {
+    check_one_holder(true).await;
+}
+
+async fn check_one_holder(single: bool) {
     use veil_cfg::{BootstrapPeer, NodeRole};
     use veil_proto::{mlkem_cert::MlKemKeyCert, relay_key::RelayKeyRecord};
     let core_dir = tempfile::tempdir().unwrap();
@@ -8796,7 +8805,45 @@ async fn one_holder_serves_confirmed_keys_after_witness_outage() {
         isolated_certificate_network_config(certificate_network_test_identity(), NodeRole::Leaf);
     pub_cfg.anonymity.receive_anonymous = true;
     let now = veil_util::unix_secs_now_u64();
-    let (source, mut witnesses) = publication_time_fixture([now - 4, now - 4, now + 3600]).await;
+    let (mut source, mut witnesses) =
+        publication_time_fixture([now - 4, now - 4, now + 3600]).await;
+    if single {
+        use veil_identity::sovereign_flow::{
+            MasterRecovery, RestoreIdentityOptions, issue_initial_identity,
+        };
+        source.witnesses[1].address = std::net::SocketAddr::from(([127, 0, 0, 1], 0));
+        source.witnesses[2].address = std::net::SocketAddr::from(([127, 0, 0, 2], 0));
+        let time = source.source().unwrap().initial_issuance().await.unwrap();
+        let device = super::load_signing_key(&pub_cfg).unwrap();
+        issue_initial_identity(
+            RestoreIdentityOptions {
+                veil_dir: pub_dir.path().to_owned(),
+                master: MasterRecovery::Seed(veil_identity::master_seed::generate_master_seed()),
+                save_encrypted_with_password: None,
+                argon2_params_override: None,
+                instance_label: "one holder".into(),
+                pow_difficulty: 0,
+                now_unix: 0,
+                valid_until_unix: 0,
+                algo: SignatureAlgorithm::Ed25519,
+                master_falcon_keypair_bytes: None,
+                device_sk_seed: Some(zeroize::Zeroizing::new(device.to_bytes())),
+            },
+            time,
+            30 * 86400,
+        )
+        .unwrap();
+        let marker = pub_dir
+            .path()
+            .join(veil_identity::sovereign_flow::INITIAL_MAILBOX_FILE);
+        let original = fs::read(&marker).unwrap();
+        fs::write(&marker, [0; 32]).unwrap();
+        assert!(veil_identity::sovereign_flow::initial_mailbox_marker(pub_dir.path()).is_none());
+        fs::write(&marker, original).unwrap();
+        fs::write(pub_dir.path().join("mlkem-confirmed-v1-host"), []).unwrap();
+        fs::write(pub_dir.path().join("mlkem-confirmed-v1-empty"), []).unwrap();
+    }
+
     pub_cfg.publication_time = Some(source);
     veil_cfg::save_config(&pub_path, &pub_cfg).unwrap();
     let mut first = NodeRuntime::start(&pub_path, true).await.unwrap();
@@ -8804,6 +8851,8 @@ async fn one_holder_serves_confirmed_keys_after_witness_outage() {
     let id = *sov.node_id();
     let instance = sov.active_instance_id();
     let epoch = first.identity.mlkem_keys.epoch();
+    let first_ready = first.identity.mlkem_keys.has_current_epoch();
+    let initial_seed = first.identity.mlkem_keys.current_seed();
     let ek = first.identity.mlkem_keys.current_ek();
     let relay = first.anonymity_x25519_pk().unwrap();
     first.stop().await.unwrap();
@@ -8888,6 +8937,8 @@ async fn one_holder_serves_confirmed_keys_after_witness_outage() {
         no_portable,
         "a portable publication would invalidate the outage fixture"
     );
+    assert!(first_ready);
+    assert_eq!(epoch == 0, single);
     let (k, r) = placed.expect("single holder received both independently signed key records");
     assert_eq!(MlKemKeyCert::decode(&k).unwrap().mlkem_pubkey, ek);
     assert_eq!(RelayKeyRecord::decode(&r).unwrap().relay_kem_pk, relay);
@@ -8898,4 +8949,57 @@ async fn one_holder_serves_confirmed_keys_after_witness_outage() {
             .mlkem_ek,
         ek
     );
+
+    if single {
+        pub_cfg.bootstrap_peers.clear();
+        let dir = pub_dir.path().to_owned();
+        let ack = tokio::spawn(async move {
+            timeout(Duration::from_secs(15), async {
+                loop {
+                    if let Ok(bytes) = fs::read(dir.join("mlkem-confirmed-v1-proposal")) {
+                        veil_util::atomic_write_owner_only(&dir.join("mlkem-confirmed-v1"), &bytes)
+                            .unwrap();
+                        break;
+                    }
+                    sleep(Duration::from_millis(10)).await;
+                }
+            })
+            .await
+            .unwrap()
+        });
+        let mut confirmed = None;
+        for clocks in [[now, now, now + 3600], [now - 3600, now, now + 3600]] {
+            let (source, mut servers) = publication_time_fixture(clocks).await;
+            pub_cfg.publication_time = Some(source);
+            veil_cfg::save_config(&pub_path, &pub_cfg).unwrap();
+            let mut node = NodeRuntime::start(&pub_path, true).await.unwrap();
+            let keys = &node.identity.mlkem_keys;
+            let number = keys.epoch();
+            let active = keys.current_ek();
+            let overlap = keys.decrypt_seeds().contains(&*initial_seed);
+            node.stop().await.unwrap();
+            servers.shutdown().await;
+            assert!(number > 0 && active != ek);
+            assert!(
+                overlap,
+                "in-flight initial mail survives the first rotation"
+            );
+            if let Some(pair) = confirmed {
+                assert_eq!(pair, (number, active));
+            } else {
+                confirmed = Some((number, active));
+                for name in [
+                    "publication-time-v1",
+                    "mlkem-confirmed-v1-empty",
+                    "mlkem-confirmed-v1-proposal",
+                ] {
+                    let path = pub_dir.path().join(name);
+                    if path.exists() {
+                        fs::remove_file(path).unwrap();
+                    }
+                }
+            }
+        }
+        ack.await.unwrap();
+    }
 }

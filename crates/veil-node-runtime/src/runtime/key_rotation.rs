@@ -102,7 +102,7 @@ impl NodeRuntime {
                     _ = interval.tick() => {
                         mlkem_keys.prune();
                         let selected = if let Some(source) = publication_time.as_deref() {
-                            let Some(epoch) = confirmed_epoch(&veil_dir, rotation_secs, source, &logger).await else {
+                            let Some(epoch) = confirmed_epoch(&veil_dir, rotation_secs, source, &logger, false).await else {
                                 continue;
                             };
                             epoch

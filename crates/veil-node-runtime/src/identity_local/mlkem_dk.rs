@@ -49,6 +49,8 @@ pub fn rotation_epoch(now_unix: u64, rotation_secs: u64) -> u64 {
 pub(crate) struct SelectedEpoch {
     pub epoch: u64,
     predecessor_budget: Duration,
+    pub(super) follows_initial: bool,
+    initial_marker: Option<[u8; 32]>,
 }
 
 impl SelectedEpoch {
@@ -56,6 +58,15 @@ impl SelectedEpoch {
         Self {
             epoch,
             predecessor_budget,
+            follows_initial: false,
+            initial_marker: None,
+        }
+    }
+
+    pub(super) fn initial(marker: [u8; 32]) -> Self {
+        Self {
+            initial_marker: Some(marker),
+            ..Self::new(0, Duration::ZERO)
         }
     }
 
@@ -63,6 +74,8 @@ impl SelectedEpoch {
         let epoch = rotation_epoch(now, rotation_secs);
         Self {
             epoch,
+            follows_initial: false,
+            initial_marker: None,
             predecessor_budget: if epoch == 0 {
                 Duration::ZERO
             } else {
@@ -72,6 +85,18 @@ impl SelectedEpoch {
     }
 
     pub fn restore_predecessor(self, ring: &MlKemSeedRing, key_path: &Path, veil_dir: &Path) {
+        if self.follows_initial {
+            if let Some(marker) = veil_identity::sovereign_flow::initial_mailbox_marker(veil_dir)
+                && let Some(base) = derive_seed_for_epoch(key_path, veil_dir, 0)
+            {
+                ring.restore_predecessor(
+                    self.epoch,
+                    &initial_seed(&base, &marker),
+                    self.predecessor_budget,
+                );
+            }
+            return;
+        }
         if let Some(previous) = self.epoch.checked_sub(1)
             && let Some(seed) = derive_seed_for_epoch(key_path, veil_dir, previous)
         {
@@ -100,7 +125,7 @@ pub(crate) async fn select_start_epoch(
         return Some(SelectedEpoch::from_unix(0, 0));
     }
     if let Some(source) = source {
-        return confirmed_epoch(veil_dir, rotation_secs, source, logger).await;
+        return confirmed_epoch(veil_dir, rotation_secs, source, logger, true).await;
     }
 
     let result = async {
@@ -141,6 +166,7 @@ pub(crate) async fn confirmed_epoch(
     period: u64,
     source: &PublicationTimeSource,
     logger: &veil_observability::NodeLogger,
+    allow_initial: bool,
 ) -> Option<SelectedEpoch> {
     let witnessed = crate::mlkem_resolver::current_certificate_time(Some(source), logger)
         .await
@@ -148,13 +174,13 @@ pub(crate) async fn confirmed_epoch(
     let result = async {
         let store = EpochStore::open(veil_dir)?;
         for _ in 0..20 {
-            let selected = store.confirmed(period, witnessed)?;
+            let selected = store.confirmed(period, witnessed, allow_initial)?;
             if selected.is_some() || witnessed.is_none() {
                 return Ok(selected);
             }
             tokio::time::sleep(Duration::from_millis(50)).await;
         }
-        store.confirmed(period, None)
+        store.confirmed(period, None, false)
     }
     .await;
     match result {
@@ -169,6 +195,20 @@ pub(crate) async fn confirmed_epoch(
     }
 }
 
+fn initial_seed(
+    dk: &[u8; DK_SEED_BYTES],
+    marker: &[u8; 32],
+) -> zeroize::Zeroizing<[u8; DK_SEED_BYTES]> {
+    // A separate KDF domain keeps the provisional epoch-zero
+    // key private. Bind both halves to this exact provisioning.
+    let mut kdf = blake3::Hasher::new_derive_key("veil/initial mailbox seed/v1");
+    kdf.update(dk);
+    kdf.update(marker);
+    let mut seed = zeroize::Zeroizing::new([0; DK_SEED_BYTES]);
+    kdf.finalize_xof().fill(seed.as_mut());
+    seed
+}
+
 pub(crate) fn build_derived_ring(
     key_path: &Path,
     veil_dir: &Path,
@@ -178,6 +218,13 @@ pub(crate) fn build_derived_ring(
 ) -> MlKemSeedRing {
     match selected {
         Some(epoch) => {
+            if let Some(marker) = epoch.initial_marker {
+                let seed = initial_seed(&dk, &marker);
+                return match keypair_from_dk_seed(&seed) {
+                    Ok((ek, dk)) => MlKemSeedRing::new(0, dk, ek),
+                    Err(_) => MlKemSeedRing::awaiting_epoch(dk, ek),
+                };
+            }
             let ring = MlKemSeedRing::new(epoch.epoch, dk, ek);
             epoch.restore_predecessor(&ring, key_path, veil_dir);
             ring

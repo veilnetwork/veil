@@ -127,3 +127,18 @@ A dishonest sole responder can give the owner a date that other verifiers
 reject. The owner still needs the master secret to sign. Each verifier
 enforces its own validity checks. A successful local signature alone does
 not promise network admission.
+
+## Initial mailbox and first rotation
+
+With one reply, provisioning also writes a device-authenticated marker
+bound to the exact signed identity document. The runtime can derive an
+initial mailbox seed in a separate KDF domain when there is no confirmed
+checkpoint or pending proposal. An embedded runtime also needs a successful
+empty read from the vault. A failed read cannot authorize this fallback.
+The provisional key stays private.
+
+The first acknowledged rotation records the initial predecessor under
+the authenticated VMI1 header. During the remaining overlap, a restart
+can still decrypt messages sealed to that first key. Subsequent rotations
+use VME1 and restore the preceding numeric epoch. Neither record supplies
+calendar evidence for peer authentication.
