@@ -431,27 +431,41 @@ impl NodeRuntime {
         if self.anonymity.onion_service_hops.is_some() {
             return Ok(None);
         }
-        let source = config.publication_time_source()?.map(|configured| {
-            self.identity
-                .publication_time
-                .as_ref()
-                .filter(|running| running.same_configuration(&configured))
-                .cloned()
-                .unwrap_or_else(|| Arc::new(configured))
-        });
-        if let Some(source) = &source {
-            let local = HandshakeIdentity::from_config(config)?;
-            let identity_dir = config.identity_dir_for(&self.config_path);
-            let doc_exists = identity_dir
-                .join(veil_identity::sovereign::IDENTITY_DOCUMENT_FILE)
-                .exists();
-            if self.needs_standalone_on_reload(config, &local, &identity_dir, doc_exists) {
-                // Query before stopping the old services or persisting an
-                // applied configuration. The new issuer shares this sample.
-                source.current().await?;
-            }
+        let Some(configured) = config.publication_time_source()? else {
+            return Ok(None);
+        };
+        let local = HandshakeIdentity::from_config(config)?;
+        let identity_dir = config.identity_dir_for(&self.config_path);
+        let same_identity = self.identity.local_identity.node_id == local.node_id
+            && self.identity.local_identity.private_key == local.private_key
+            && self.identity_dir == identity_dir;
+        let checkpoint_enabled = !config.ephemeral_identity
+            && PublicationTimeSource::checkpoint_enabled(&identity_dir, config.persist_enabled);
+        let source = self
+            .identity
+            .publication_time
+            .as_ref()
+            .filter(|running| {
+                same_identity
+                    && running.has_checkpoint() == checkpoint_enabled
+                    && running.same_configuration(&configured)
+            })
+            .cloned()
+            .unwrap_or_else(|| {
+                let configured = if checkpoint_enabled {
+                    configured.with_checkpoint(&identity_dir, local.private_key.as_bytes())
+                } else {
+                    configured
+                };
+                Arc::new(configured)
+            });
+        let doc_exists = identity_dir
+            .join(veil_identity::sovereign::IDENTITY_DOCUMENT_FILE)
+            .exists();
+        if self.needs_standalone_on_reload(config, &local, &identity_dir, doc_exists) {
+            source.current().await?;
         }
-        Ok(source)
+        Ok(Some(source))
     }
 
     fn needs_standalone_on_reload(

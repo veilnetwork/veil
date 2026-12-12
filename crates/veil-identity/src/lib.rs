@@ -52,6 +52,7 @@ pub mod network_recovery;
 pub mod pair_runtime;
 pub mod pair_transport;
 pub mod publication_time;
+mod publication_time_checkpoint;
 pub mod publication_time_transport;
 pub mod publish;
 pub mod resolver;

@@ -16,7 +16,7 @@ const MAX_EVIDENCE_AGE: Duration = Duration::from_secs(10 * 60);
 // Allow 1 ms of elapsed-clock error per second (1,000 ppm), rounded
 // outwards to whole UTC seconds, for the short witness-outage window.
 const ELAPSED_SECS_PER_DRIFT_SEC: u64 = 1_000;
-const MAX_INTERVAL_SECS: u64 = 20;
+pub(crate) const MAX_INTERVAL_SECS: u64 = 20;
 
 #[derive(Debug, thiserror::Error, PartialEq, Eq)]
 pub enum PublicationTimeError {
@@ -234,8 +234,8 @@ impl PublicationTimeQuery {
 
 /// Evidence is usable only against this process's suspend-inclusive clock.
 pub struct VerifiedPublicationTime {
-    interval: PublicationTimeInterval,
-    observed: Duration,
+    pub(crate) interval: PublicationTimeInterval,
+    pub(crate) observed: Duration,
 }
 
 impl VerifiedPublicationTime {
@@ -256,7 +256,10 @@ impl VerifiedPublicationTime {
             && self.interval_at(projected).is_ok()
     }
 
-    fn interval_at(&self, now: Duration) -> Result<PublicationTimeInterval, PublicationTimeError> {
+    pub(crate) fn interval_at(
+        &self,
+        now: Duration,
+    ) -> Result<PublicationTimeInterval, PublicationTimeError> {
         let age = now
             .checked_sub(self.observed)
             .ok_or(PublicationTimeError::ElapsedClock)?;

@@ -5,6 +5,7 @@
 use std::{
     io,
     net::SocketAddr,
+    path::Path,
     sync::{Arc, RwLock},
     time::Duration,
 };
@@ -23,6 +24,7 @@ use crate::publication_time::{
     PublicationTimeError, PublicationTimeInterval, PublicationTimeQuery, TIME_QUERY_BYTES,
     TIME_REPLY_BYTES, VerifiedPublicationTime, sign_publication_time,
 };
+use crate::publication_time_checkpoint::PublicationTimeCheckpoint;
 
 const EXCHANGE_TIMEOUT: Duration = Duration::from_secs(3);
 const RECEIVE_REFRESH_MARGIN: Duration = Duration::from_secs(5);
@@ -72,6 +74,7 @@ pub struct PublicationTimeSource {
     witnesses: [PublicationTimeWitness; 3],
     evidence: RwLock<Option<Arc<VerifiedPublicationTime>>>,
     retry_after: Arc<Mutex<Option<Instant>>>,
+    checkpoint: Option<Arc<PublicationTimeCheckpoint>>,
 }
 
 impl PublicationTimeSource {
@@ -86,7 +89,35 @@ impl PublicationTimeSource {
             witnesses,
             evidence: RwLock::default(),
             retry_after: Arc::default(),
+            checkpoint: None,
         })
+    }
+
+    /// Keep a sample only with the same device, pins and OS boot clock.
+    pub fn with_checkpoint(mut self, directory: &Path, device_secret: &[u8]) -> Self {
+        if !device_secret.is_empty() {
+            let checkpoint = PublicationTimeCheckpoint::new(
+                directory,
+                device_secret,
+                &self.network,
+                &self.witnesses,
+            );
+            self.evidence = RwLock::new(checkpoint.restore().map(Arc::new));
+            self.checkpoint = Some(Arc::new(checkpoint));
+        }
+        self
+    }
+
+    /// An embedded host can opt into this one file inside its private lease
+    /// without enabling the daemon's other on-disk state.
+    pub fn checkpoint_enabled(directory: &Path, persist_enabled: bool) -> bool {
+        persist_enabled
+            || std::fs::symlink_metadata(directory.join("publication-time-v1-host"))
+                .is_ok_and(|entry| entry.is_file())
+    }
+
+    pub fn has_checkpoint(&self) -> bool {
+        self.checkpoint.is_some()
     }
 
     /// Keep a verified sample across a reload of unrelated node settings.
@@ -176,6 +207,15 @@ impl PublicationTimeSource {
                 let time = Arc::new(time);
                 *self.evidence.write().unwrap_or_else(|p| p.into_inner()) = Some(Arc::clone(&time));
                 *retry_after = None;
+                if let Some(checkpoint) = &self.checkpoint {
+                    let checkpoint = Arc::clone(checkpoint);
+                    let sample = Arc::clone(&time);
+                    // Persistence is optional. Slow storage does not hold a
+                    // runtime worker or make a valid interval unavailable.
+                    drop(tokio::task::spawn_blocking(move || {
+                        checkpoint.save(&sample)
+                    }));
+                }
                 Ok(time)
             }
             Err(error) => {
