@@ -2458,6 +2458,33 @@ int veil_reissue_device_delegation_zeroize(const uint8_t *credential,
 ;
 #endif
 
+#if defined(VEIL_FFI_NODE_EMBEDDED)
+/**
+ * Renew the local device using signed time from explicitly configured
+ * publication witnesses. This call performs network I/O and belongs on a
+ * worker thread. Failure leaves the existing document untouched.
+ *
+ * The JSON contains a 32-byte hex `scope` and exactly three `witnesses`,
+ * each with a socket `address` and 32-byte hex `public_key`.
+ *
+ * # Safety
+ * `credential` readable for its length or NULL; `secret` writable for
+ * its length and wiped on every path; `veil_dir` and `configuration`
+ * readable for their lengths; `err_out` a writable error slot.
+ */
+
+int veil_reissue_device_delegation_at_publication_time_zeroize(const uint8_t *credential,
+                                                               uintptr_t credential_len,
+                                                               uint8_t *secret,
+                                                               uintptr_t secret_len,
+                                                               const uint8_t *veil_dir,
+                                                               uintptr_t veil_dir_len,
+                                                               const uint8_t *configuration,
+                                                               uintptr_t configuration_len,
+                                                               char **err_out)
+;
+#endif
+
 /**
  * Admit a device into this identity's document under the master — hybrid or
  * classic.

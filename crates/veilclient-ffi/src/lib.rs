@@ -7097,48 +7097,11 @@ pub unsafe extern "C" fn veil_reissue_device_delegation_zeroize(
     let dir = std::path::PathBuf::from(dir_str);
     let secret_bytes = unsafe { std::slice::from_raw_parts(secret as *const u8, secret_len) };
 
-    let master = if credential.is_null() || credential_len == 0 {
-        // No credential: the classic identity, whose master the words give.
-        let Ok(phrase_str) = std::str::from_utf8(secret_bytes) else {
-            unsafe { write_err(err_out, "secret is not valid UTF-8") };
-            return VEIL_ERR_INVALID_ARG;
-        };
-        match veil_identity::master_seed::decode_master_seed_from_phrase(phrase_str) {
-            Ok(seed) => veil_identity::sovereign_flow::MasterSecret::Seed(seed),
-            Err(e) => {
-                unsafe { write_err(err_out, format!("decode phrase: {e}")) };
-                return VEIL_ERR;
-            }
-        }
-    } else {
-        let credential_bytes = unsafe { std::slice::from_raw_parts(credential, credential_len) };
-        let opened = if credential_bytes.starts_with(b"XVRC") {
-            veil_identity::sovereign_bundle::open_recovery_certificate(
-                credential_bytes,
-                secret_bytes,
-            )
-        } else {
-            veil_identity::sovereign_bundle::open(credential_bytes, secret_bytes)
-        };
-        match opened {
-            Ok(material) => match material.as_master_secret() {
-                Some(m) => m,
-                None => {
-                    unsafe {
-                        write_err(
-                            err_out,
-                            "this credential is not Ed25519+Falcon-512, so it names no \
-                             hybrid master",
-                        )
-                    };
-                    return VEIL_ERR_INVALID_ARG;
-                }
-            },
-            Err(e) => {
-                unsafe { write_err(err_out, format!("credential did not open: {e}")) };
-                return VEIL_ERR_INVALID_ARG;
-            }
-        }
+    let master = match unsafe {
+        master_secret_for_device_lifecycle(credential, credential_len, secret_bytes, err_out)
+    } {
+        Ok(master) => master,
+        Err(code) => return code,
     };
 
     if !device_pubkey.is_null() && device_pubkey_len != 32 {
@@ -7165,6 +7128,125 @@ pub unsafe extern "C" fn veil_reissue_device_delegation_zeroize(
             valid_until_unix: now_unix + VEIL_DEFAULT_RESTORE_VALIDITY_SECS,
             out_path: None,
         },
+    ) {
+        Ok(_) => VEIL_OK,
+        Err(e) => {
+            unsafe { write_err(err_out, format!("reissue_device_delegation: {e}")) };
+            VEIL_ERR
+        }
+    }
+}
+
+/// Renew the local device using signed time from explicitly configured
+/// publication witnesses. This call performs network I/O and belongs on a
+/// worker thread. Failure leaves the existing document untouched.
+///
+/// The JSON contains a 32-byte hex `scope` and exactly three `witnesses`,
+/// each with a socket `address` and 32-byte hex `public_key`.
+///
+/// # Safety
+/// `credential` readable for its length or NULL; `secret` writable for
+/// its length and wiped on every path; `veil_dir` and `configuration`
+/// readable for their lengths; `err_out` a writable error slot.
+#[cfg(feature = "node-embedded")]
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn veil_reissue_device_delegation_at_publication_time_zeroize(
+    credential: *const u8,
+    credential_len: usize,
+    secret: *mut u8,
+    secret_len: usize,
+    veil_dir: *const u8,
+    veil_dir_len: usize,
+    configuration: *const u8,
+    configuration_len: usize,
+    err_out: *mut *mut c_char,
+) -> c_int {
+    use veil_identity::publication_time_transport::{
+        PublicationTimeWitness, query_publication_time,
+    };
+
+    #[derive(serde::Deserialize)]
+    #[serde(deny_unknown_fields)]
+    struct WitnessConfig {
+        address: std::net::SocketAddr,
+        public_key: String,
+    }
+
+    #[derive(serde::Deserialize)]
+    #[serde(deny_unknown_fields)]
+    struct TimeConfig {
+        scope: String,
+        witnesses: [WitnessConfig; 3],
+    }
+
+    unsafe { clear_err(err_out) };
+    let Some(_secret_guard) = (unsafe { ZeroOnDrop::arm(secret, secret_len) }) else {
+        unsafe { write_err(err_out, "secret is NULL or too long (>4 KiB)") };
+        return VEIL_ERR_INVALID_ARG;
+    };
+    if in_tokio_runtime() {
+        unsafe {
+            write_err(
+                err_out,
+                "publication time query requires a host worker thread",
+            )
+        };
+        return VEIL_ERR_REENTRANT;
+    }
+    let Some(dir) = (unsafe { slice_to_str(veil_dir, veil_dir_len) }) else {
+        unsafe { write_err(err_out, "veil_dir is NULL or invalid UTF-8") };
+        return VEIL_ERR_INVALID_ARG;
+    };
+    let config = (configuration_len <= 4096)
+        .then(|| unsafe { slice_to_str(configuration, configuration_len) })
+        .flatten()
+        .and_then(|value| serde_json::from_str::<TimeConfig>(value).ok())
+        .and_then(|config| {
+            let scope = veil_util::hex_to_array::<32>(&config.scope).ok()?;
+            let witness = |entry: WitnessConfig| {
+                Some(PublicationTimeWitness {
+                    address: entry.address,
+                    public_key: veil_util::hex_to_array::<32>(&entry.public_key).ok()?,
+                })
+            };
+            let [a, b, c] = config.witnesses;
+            Some((scope, [witness(a)?, witness(b)?, witness(c)?]))
+        });
+    let Some((scope, witnesses)) = config else {
+        unsafe { write_err(err_out, "invalid publication time configuration") };
+        return VEIL_ERR_INVALID_ARG;
+    };
+    let runtime = match tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+    {
+        Ok(runtime) => runtime,
+        Err(_) => {
+            unsafe { write_err(err_out, "cannot start publication time worker") };
+            return VEIL_ERR;
+        }
+    };
+    let time = match runtime.block_on(query_publication_time(scope, witnesses)) {
+        Ok(time) => time,
+        Err(e) => {
+            unsafe { write_err(err_out, format!("publication time: {e}")) };
+            return VEIL_ERR;
+        }
+    };
+    let secret_bytes = unsafe { std::slice::from_raw_parts(secret.cast_const(), secret_len) };
+    let master = match unsafe {
+        master_secret_for_device_lifecycle(credential, credential_len, secret_bytes, err_out)
+    } {
+        Ok(master) => master,
+        Err(code) => return code,
+    };
+    match veil_identity::sovereign_flow::reissue_device_delegation_at_publication_time(
+        dir.into(),
+        master,
+        None,
+        None,
+        &time,
+        VEIL_DEFAULT_RESTORE_VALIDITY_SECS,
     ) {
         Ok(_) => VEIL_OK,
         Err(e) => {

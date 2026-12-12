@@ -1684,6 +1684,33 @@ fn a_recovery_certificate_restores_the_same_identity() {
     assert!(!fresh.path().join("master.enc").exists());
 }
 
+#[cfg(feature = "node-embedded")]
+#[test]
+fn publication_time_renewal_wipes_secret_when_configuration_is_invalid() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().to_str().unwrap();
+    let mut secret = b"fixture secret".to_vec();
+    let config = b"{}";
+    let mut error = ptr::null_mut();
+    let status = unsafe {
+        veil_reissue_device_delegation_at_publication_time_zeroize(
+            ptr::null(),
+            0,
+            secret.as_mut_ptr(),
+            secret.len(),
+            path.as_ptr(),
+            path.len(),
+            config.as_ptr(),
+            config.len(),
+            &mut error,
+        )
+    };
+    unsafe { veil_free_string(error) };
+    assert_eq!(status, VEIL_ERR_INVALID_ARG);
+    assert!(secret.iter().all(|byte| *byte == 0));
+    assert!(!dir.path().join("identity_document.bin").exists());
+}
+
 /// A device that came back from a week offline renews itself — one secret, no
 /// other device, no new key.
 ///
