@@ -411,6 +411,7 @@ class GroupFanoutTransport : public webrtc::Transport {
     if (std::find(channels_.begin(), channels_.end(), chan) == channels_.end()) {
       channels_.push_back(chan);
       ++membership_epoch_;
+      retries_ = {};
     }
   }
 
@@ -419,7 +420,10 @@ class GroupFanoutTransport : public webrtc::Transport {
     const auto before = channels_.size();
     channels_.erase(std::remove(channels_.begin(), channels_.end(), chan),
                     channels_.end());
-    if (channels_.size() != before) ++membership_epoch_;
+    if (channels_.size() != before) {
+      ++membership_epoch_;
+      retries_ = {};
+    }
   }
 
   void SetVideoSendPaused(bool paused) {
@@ -434,7 +438,15 @@ class GroupFanoutTransport : public webrtc::Transport {
     // Membership is caller-owned opaque handles, not raw engine pointers.
     // Snapshot under a short lock; video/RTCP sends must not hold audio here.
     // A removed/closed handle rejects a late already-selected send in Veil.
-    const auto channels = Snapshot();
+    const auto retry = veil_media::GroupVideoRetries::Key(packet, options.is_media);
+    uint64_t epoch = 0;
+    const auto channels = Snapshot(&epoch);
+    if (retry && channels.size() > 1) {
+      std::lock_guard<std::mutex> lock(mu_);
+      if (epoch == membership_epoch_ && retries_.Recent(retry, webrtc::TimeMicros()))
+        return false;  // No packet sent, no transport feedback expected.
+    }
+    bool all = true;
     veil_media::RememberVideoLossPacket(*video_history_, packet, video_ssrc_, webrtc::TimeMicros());
     bool any = false;
     bool admitted_frame_marker = false;
@@ -443,6 +455,7 @@ class GroupFanoutTransport : public webrtc::Transport {
       const bool video = video_stats_.mark_attempt(packet, video_ssrc_, began_ns, 96);
       const int rc = veil_media_send_datagram(chan, packet.data(), packet.size());
       const bool sent = rc == 0;
+      all = all && sent;
       if (video) {
         video_stats_.mark_result(began_ns, webrtc::TimeMicros() * 1000,
                                  sent, options.is_media);
@@ -457,6 +470,10 @@ class GroupFanoutTransport : public webrtc::Transport {
       if (!sent && !veil_media::IsSecondaryInboundRtp(packet))
         audio_drops_.fetch_add(1, std::memory_order_relaxed);
       any = sent || any;
+    }
+    if (retry && all && channels.size() > 1) {
+      std::lock_guard<std::mutex> lock(mu_);
+      if (epoch == membership_epoch_) retries_.Record(retry, webrtc::TimeMicros());
     }
     // Each original marker counts once, regardless of how many peers accepted it.
     if (admitted_frame_marker)
@@ -542,6 +559,7 @@ class GroupFanoutTransport : public webrtc::Transport {
   std::mutex mu_;
   std::vector<uint64_t> channels_;
   uint64_t membership_epoch_ = 0;
+  veil_media::GroupVideoRetries retries_;
   veil_media::RembCadence video_remb_cadence_;
 };
 

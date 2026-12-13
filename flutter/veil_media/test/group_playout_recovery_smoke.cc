@@ -123,6 +123,35 @@ extern "C" int veil_media_set_recv_callback(
 
 int main(int argc, char** argv) {
   using veil_media::AudioRtpLagSample;
+  veil_media::GroupVideoRetries retries;
+  std::array<uint8_t, 12> packet{0x80, 96};
+  assert(!retries.Key(packet, true));
+  packet[1] = 111;
+  assert(!retries.Key(packet, false));
+  packet[1] = 96 | 0x80;
+  const auto retry = retries.Key(packet, false);
+  assert(retry && !retries.Recent(retry, 0));
+  retries.Record(retry, 100);
+  assert(retries.Recent(retry, 150'099));
+  assert(!retries.Recent(retry, 150'100));
+  assert(!retries.Recent(retry, 99));
+  packet[7]++;
+  assert(!retries.Recent(retries.Key(packet, false), 101));
+  veil_media::GroupVideoRecovery startup;
+  assert(!startup.Observe(0, 0, 0));
+  assert(!startup.Observe(10'000'000, 1, 0));
+  veil_media::GroupVideoRecovery sparse;
+  for (int t = 0; t <= 6; ++t) {
+    assert(sparse.Observe(t * 500'000, 1 + t / 2, 0) == (t == 6));
+  }
+  assert(!sparse.Observe(7'000'000, 4, 0));
+  assert(!sparse.Observe(8'000'000, 5, 0));
+  assert(sparse.Observe(9'000'000, 6, 0));
+  assert(!sparse.Observe(30'000'000, 6, 0));
+  assert(!sparse.Observe(30'500'000, 7, 1));
+  assert(!sparse.Observe(33'000'000, 8, 1));
+  assert(!sparse.Observe(34'000'000, 1, 1));
+  assert(!sparse.Observe(35'000'000, 2, 1));
   veil_media::GroupVideoRecovery stalled;
   assert(!stalled.Observe(0, 1, 0));
   assert(!stalled.Observe(2'999'999, 2, 0));
