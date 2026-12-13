@@ -2,6 +2,14 @@
 
 ## Unreleased
 
+## v0.12.4 — 2026-12-13
+
+- Spread private media routes across relays and avoid opening redundant
+  fallback circuits while authenticated offers are in flight.
+- Release mailbox reply circuits sooner and bound overlapping registrations.
+- Recover stalled group video with targeted retransmissions, listener-specific
+  audio feedback and more frequent keyframes at low frame rates.
+
 ## v0.12.3 — 2026-12-13
 
 - Locate production time services through opt-in public rendezvous and
