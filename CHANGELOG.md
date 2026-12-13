@@ -2,6 +2,14 @@
 
 ## Unreleased
 
+## v0.12.5 — 2026-12-13
+
+- Restore Android mailbox key rotation and publication after identity renewal
+  by locking epoch checkpoints with Android's native file locking API.
+- Use the same exclusive locks for folder publication, policy storage,
+  configuration writes and updates. Skip cleanup and refuse installation
+  if the installer cannot acquire a lock.
+
 ## v0.12.4 — 2026-12-13
 
 - Spread private media routes across relays and avoid opening redundant

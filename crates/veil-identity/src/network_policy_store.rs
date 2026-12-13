@@ -514,13 +514,13 @@ impl RoutePolicyStore {
 
     fn lock(&self, initialize: bool) -> Result<File, StoreError> {
         let lock = self.open_lock(initialize)?;
-        lock.lock()?;
+        veil_util::file_lock::lock_exclusive(&lock)?;
         Ok(lock)
     }
 
     fn try_lock(&self) -> Result<File, StoreError> {
         let lock = self.open_lock(false)?;
-        match lock.try_lock() {
+        match veil_util::file_lock::try_lock_exclusive(&lock) {
             Ok(()) => Ok(lock),
             Err(std::fs::TryLockError::WouldBlock) => Err(StoreError::Busy),
             Err(std::fs::TryLockError::Error(error)) => Err(error.into()),

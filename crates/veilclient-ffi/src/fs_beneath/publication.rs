@@ -458,7 +458,7 @@ impl Parent {
             Some(file) => file,
             None => self.required(LOCK_NAME, true, true)?,
         };
-        file.try_lock().map_err(|error| match error {
+        veil_util::file_lock::try_lock_exclusive(&file).map_err(|error| match error {
             std::fs::TryLockError::WouldBlock => "folder publication is busy".to_owned(),
             std::fs::TryLockError::Error(error) => io_error(error),
         })?;

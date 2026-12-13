@@ -1,6 +1,6 @@
 [package]
 name = "veilclient-ffi"
-version = "0.12.4"
+version = "0.12.5"
 edition = "2024"
 license = "MIT OR Apache-2.0"
 description = "C-FFI surface around veilclient — driver for non-Rust hosts (Flutter, Swift, Kotlin)"
@@ -42,7 +42,6 @@ node-embedded = [
     "dep:veil-node-runtime",
     "dep:veil-ipc",
     "dep:veil-cfg",
-    "dep:veil-util",
     "dep:veil-e2e",
     "dep:tempfile",
 ]
@@ -67,7 +66,7 @@ veil-node-runtime = { path = "../veil-node-runtime", default-features = false, o
 # Origin admission tracing shares the embedded node's existing stand toggle.
 veil-ipc = { path = "../veil-ipc", optional = true }
 veil-cfg = { path = "../veil-cfg", optional = true }
-veil-util = { path = "../veil-util", optional = true }
+veil-util = { path = "../veil-util" }
 # Ratchet conversation state — the half of a one-to-one conversation veil
 # cannot keep, exported here so the host can put it in the hidden volume.
 veil-e2e = { path = "../veil-e2e", optional = true }

@@ -355,7 +355,7 @@ pub struct ApplyOutcome {
 ///
 /// The comment this replaces said closing the window "needs a lock the two
 /// processes share, which is a platform decision this crate has not made".
-/// It no longer has to: `File::try_lock` is std, and is `flock` on Unix and
+/// The shared lock helper uses `flock` on Android and Unix and
 /// `LockFileEx` on Windows. The lock file is a sibling of the install path
 /// rather than of the state file, because the sweep knows only the install
 /// path — and it is never removed, since deleting a lock file is how a third
@@ -392,15 +392,13 @@ impl InstallLock {
             opts.mode(0o600).custom_flags(libc::O_NOFOLLOW);
         }
         let file = opts.open(&path)?;
-        match file.try_lock() {
+        match veil_util::file_lock::try_lock_exclusive(&file) {
             Ok(()) => Ok(Self { _file: file }),
             Err(std::fs::TryLockError::WouldBlock) => {
                 Err(ApplyError::AnotherInstallInProgress { lock_path: path })
             }
-            // The filesystem does not honour locks. Proceeding is what this
-            // code did before there was a lock at all, and refusing every
-            // update on such a mount would be worse than the race it closes.
-            Err(std::fs::TryLockError::Error(_)) => Ok(Self { _file: file }),
+            // Neither installation nor cleanup is safe without exclusion.
+            Err(std::fs::TryLockError::Error(error)) => Err(error.into()),
         }
     }
 }

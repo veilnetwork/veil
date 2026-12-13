@@ -7,6 +7,7 @@
 pub mod boot_clock;
 pub mod diagnostic_clock;
 pub mod discovery_network;
+pub mod file_lock;
 pub mod operator_trace;
 pub mod sealed_trace;
 pub mod suspend_clock;

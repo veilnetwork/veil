@@ -71,7 +71,7 @@ fn acquire_config_update_lock(config: &Path) -> veil_cfg::Result<File> {
 
     let started = Instant::now();
     loop {
-        match file.try_lock() {
+        match veil_util::file_lock::try_lock_exclusive(&file) {
             Ok(()) => return Ok(file),
             Err(TryLockError::WouldBlock) if started.elapsed() < Duration::from_secs(5) => {
                 std::thread::sleep(Duration::from_millis(20));

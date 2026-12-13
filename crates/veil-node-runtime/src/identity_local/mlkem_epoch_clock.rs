@@ -210,7 +210,7 @@ impl EpochStore {
             .create(true)
             .truncate(false)
             .open(self.dir.join("mlkem-epoch-v1-lock"))?;
-        file.try_lock()?;
+        veil_util::file_lock::try_lock_exclusive(&file)?;
         Ok(file)
     }
 
