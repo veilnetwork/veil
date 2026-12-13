@@ -2320,6 +2320,36 @@ impl NodeServices {
         .await
     }
 
+    /// Race a slow confirmation only if another live first hop is available.
+    /// Use the same producer reservation and the same authenticated terminus.
+    pub fn open_alternate_stream_circuit(
+        &self,
+        relay: [u8; 32],
+        reg_kp: &veil_crypto::GeneratedKeyPair,
+        last_epoch: &std::sync::atomic::AtomicU64,
+        hop_count: usize,
+        group: &LocalCircuitPathGroup,
+        pending: [u8; 32],
+    ) -> std::result::Result<
+        (DataCircuit, tokio::sync::mpsc::Receiver<Vec<u8>>),
+        veil_types::AnonOnionSendError,
+    > {
+        let ((mut circuit, rx), reservation) = group.select(|excluded, preferred| {
+            let path = self.select_onion_relay_path_to_avoiding(
+                relay,
+                hop_count,
+                excluded,
+                preferred,
+                Some(pending),
+            )?;
+            let opened = self.open_stream_circuit(&path, reg_kp, last_epoch)?;
+            let first_hop = opened.0.first_hop();
+            Ok::<_, veil_types::AnonOnionSendError>((opened, first_hop))
+        })?;
+        circuit._local_path = Some(reservation);
+        Ok((circuit, rx))
+    }
+
     /// Prefer a separate first-hop session for this local producer. The group
     /// never appears in circuit setup, cell headers or relay scheduling.
     pub async fn open_stream_circuit_to_rendezvous_relay_in_group(
@@ -2361,6 +2391,7 @@ impl NodeServices {
                     hop_count,
                     excluded,
                     preferred,
+                    None,
                 )?;
                 let opened = self.open_stream_circuit(&path, reg_kp, last_epoch)?;
                 let first_hop = opened.0.first_hop();
@@ -2785,7 +2816,7 @@ impl NodeServices {
         r: [u8; 32],
         hop_count: usize,
     ) -> std::result::Result<Vec<[u8; 32]>, veil_types::AnonOnionSendError> {
-        self.select_onion_relay_path_to_avoiding(r, hop_count, &[], &[])
+        self.select_onion_relay_path_to_avoiding(r, hop_count, &[], &[], None)
     }
 
     fn select_onion_relay_path_to_avoiding(
@@ -2794,6 +2825,7 @@ impl NodeServices {
         hop_count: usize,
         excluded_first_hops: &[[u8; 32]],
         preferred_first_hops: &[[u8; 32]],
+        pending: Option<[u8; 32]>,
     ) -> std::result::Result<Vec<[u8; 32]>, veil_types::AnonOnionSendError> {
         use veil_anonymity::directory::{
             DEFAULT_FRESHNESS_WINDOW_SECS, discover_relay_hops_cached, relay_directory_dht_key,
@@ -2899,6 +2931,13 @@ impl NodeServices {
                     .copied()
                     .collect()
             };
+            let mut session_peers = session_peers;
+            if let Some(first) = pending {
+                session_peers.remove(&first);
+                if session_peers.is_empty() {
+                    return Err(AnonOnionSendError::NoRelays);
+                }
+            }
             local_circuit_paths::prefer_first_hop(
                 &mut discovered,
                 &session_peers,

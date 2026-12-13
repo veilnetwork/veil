@@ -358,23 +358,35 @@ impl Drop for PinnedRoute {
 
 /// A circuit becomes owned before its first confirmation await. Cancellation
 /// during a probe closes the receive sink and feed instead of orphaning them.
-async fn open_private_route(
+async fn begin_private_route(
     core: &CircuitCells,
     relay: [u8; 32],
     owner: &MediaRoutes,
+    pending: Option<[u8; 32]>,
 ) -> Option<PinnedRoute> {
     let registration = outbound_registration(&core.reg_kp, &core.epoch, true).ok()?;
-    let (circuit, rx) = core
-        .services
-        .open_stream_circuit_to_rendezvous_relay_in_group(
+    let (circuit, rx) = match pending {
+        Some(first) => core.services.open_alternate_stream_circuit(
             relay,
             &registration.keypair,
             &registration.epoch,
             CIRCUIT_HOPS,
-            Some(&core.path_group),
-        )
-        .await
-        .ok()?;
+            &core.path_group,
+            first,
+        ),
+        None => {
+            core.services
+                .open_stream_circuit_to_rendezvous_relay_in_group(
+                    relay,
+                    &registration.keypair,
+                    &registration.epoch,
+                    CIRCUIT_HOPS,
+                    Some(&core.path_group),
+                )
+                .await
+        }
+    }
+    .ok()?;
     let circuit = Arc::new(circuit);
     let receive_activity = Arc::new(AtomicU64::new(0));
     let peer_delivered = Arc::new(AtomicBool::new(false));
@@ -418,11 +430,50 @@ async fn open_private_route(
         probe_task: Mutex::new(None),
         local_datagram_lane: core.local_datagram_lane,
     };
+    Some(owned)
+}
+
+async fn finish_private_route(core: &CircuitCells, owned: PinnedRoute) -> Option<PinnedRoute> {
     if !confirm_circuit_with_probe(&core.services, &owned.circuit, &owned.cookie).await {
         return None;
     }
     owned.prepare_datagram().await;
     owned.is_live().then_some(owned)
+}
+
+async fn open_private_route(
+    core: &CircuitCells,
+    relay: [u8; 32],
+    owner: &MediaRoutes,
+) -> Option<PinnedRoute> {
+    let owned = begin_private_route(core, relay, owner, None).await?;
+    finish_private_route(core, owned).await
+}
+
+async fn open_video_sender(
+    core: &CircuitCells,
+    relay: [u8; 32],
+    owner: &MediaRoutes,
+) -> Option<PinnedRoute> {
+    let owned = begin_private_route(core, relay, owner, None).await?;
+    let first = owned.circuit.first_hop();
+    // The receiver fixes the terminus. Retrying via the same congested
+    // link cannot help. Keep one pending path and at most one alternative.
+    let primary = finish_private_route(core, owned);
+    tokio::pin!(primary);
+    tokio::select! {
+        result = &mut primary => return result,
+        _ = tokio::time::sleep(Duration::from_secs(2)) => {}
+    }
+    let Some(other) = begin_private_route(core, relay, owner, Some(first)).await else {
+        return primary.await;
+    };
+    let backup = finish_private_route(core, other);
+    tokio::pin!(backup);
+    tokio::select! {
+        result = &mut primary => match result {Some(route) => Some(route), None => backup.await},
+        result = &mut backup => match result {Some(route) => Some(route), None => primary.await},
+    }
 }
 
 /// Give the preferred relay a short head start, then open alternatives while
@@ -844,7 +895,15 @@ impl MediaRoutes {
             if ready && let Some((_, route, _)) = self.outgoing[i].lock().await.as_ref() {
                 route.probe();
             }
-            if !ready && let Some(route) = open_private_route(core, address.relay, self).await {
+            if ready {
+                return;
+            }
+            let opened = if i == 1 || i == 2 {
+                open_video_sender(core, address.relay, self).await
+            } else {
+                open_private_route(core, address.relay, self).await
+            };
+            if let Some(route) = opened {
                 let mut outgoing = self.outgoing[i].lock().await;
                 let offers = self.offers.lock().unwrap_or_else(|p| p.into_inner());
                 if offers.destination(i) == Some((offer.channel, address))
@@ -1270,6 +1329,20 @@ impl MediaRoutes {
             std::array::from_fn(|i| self.private_sent[i].load(Ordering::Relaxed)),
             std::array::from_fn(|i| self.fallback_attempts[i].load(Ordering::Relaxed)),
         )
+    }
+
+    pub(crate) async fn check_alternate_video_hop(&self) {
+        let (relay, pending) = {
+            let video = self.outgoing[1].lock().await;
+            let (address, route, _) = video.as_ref().unwrap();
+            (address.relay, route.circuit.first_hop())
+        };
+        let core = &self.cores[1];
+        let backup = begin_private_route(core, relay, self, Some(pending))
+            .await
+            .expect("another live first hop");
+        assert_ne!(backup.circuit.first_hop(), pending);
+        assert!(finish_private_route(core, backup).await.is_some());
     }
 
     pub(crate) async fn outgoing_for_test(&self) -> Vec<RouteSnapshot> {

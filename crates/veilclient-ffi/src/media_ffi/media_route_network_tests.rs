@@ -1916,6 +1916,9 @@ async fn private_media_paths_use_distinct_first_hops_when_alternatives_exist() {
         assert_ne!(outgoing[0].first_hop, file_first_hop);
         assert_ne!(outgoing[1].first_hop, file_first_hop);
     }
+    // A speculative second build must avoid the pending first hop.
+    // Dropping it must leave the established media paths usable.
+    ca.routes.check_alternate_video_hop().await;
     for seq in 0..12 {
         let audio = packet(111, seq);
         let video = packet(96, seq);
