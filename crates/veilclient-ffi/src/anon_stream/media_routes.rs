@@ -17,6 +17,21 @@ const BOOTSTRAP_RETRY_AFTER: Duration = Duration::from_secs(12);
 pub(crate) const BOOTSTRAP_MAX_BYTES: usize =
     1 + crate::media::MEDIA_SEAL_OVERHEAD + 21 + ROUTE_BYTES * 4;
 
+// Only a fresh camera cell already on an established private route may
+// wait past the 200 ms source budget boundary. Never restart its clock
+// on a retry, extend route construction, or revive an expired packet.
+fn private_queue_deadline(
+    plane: LocalMediaPlane,
+    deadline: std::time::Instant,
+    now: std::time::Instant,
+) -> std::time::Instant {
+    if matches!(plane, LocalMediaPlane::Secondary) && now < deadline {
+        deadline + Duration::from_millis(100)
+    } else {
+        deadline
+    }
+}
+
 #[derive(Default)]
 struct BootstrapBudget {
     revision: u64,
@@ -837,7 +852,7 @@ impl MediaRoutes {
                     &route.circuit,
                     &env,
                     core.local_datagram_lane,
-                    deadline.into_std(),
+                    private_queue_deadline(plane, deadline.into_std(), std::time::Instant::now()),
                 ),
                 None => core.services.send_circuit_datagram_on_local_lane_detailed(
                     &route.circuit,
@@ -1435,6 +1450,27 @@ impl MediaRoutes {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn private_queue_grace_only_for_fresh_camera_cells() {
+        use LocalMediaPlane::*;
+        let start = std::time::Instant::now();
+        let deadline = start + Duration::from_millis(200);
+        for plane in [Primary, Screen, Control] {
+            assert_eq!(private_queue_deadline(plane, deadline, start), deadline);
+        }
+        let limit = start + Duration::from_millis(300);
+        assert_eq!(private_queue_deadline(Secondary, deadline, start), limit);
+        assert_eq!(
+            private_queue_deadline(Secondary, deadline, deadline - Duration::from_millis(1)),
+            limit
+        );
+        assert_eq!(
+            private_queue_deadline(Secondary, deadline, deadline),
+            deadline
+        );
+        assert_eq!(private_queue_deadline(Secondary, deadline, limit), deadline);
+    }
 
     #[tokio::test]
     async fn private_route_lifetime_follows_its_exact_tx_registration() {

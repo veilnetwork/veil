@@ -214,7 +214,26 @@ pub(crate) fn cell(stage: &'static str, priority: u8, frame: &[u8]) {
     {
         crate::opaque_forward_trace::signaling_drop(stage, frame);
     }
+    record_circuit(stage, priority, frame);
     record_cell(stage, priority, frame, 0);
+}
+
+// A circuit hides the inner media header. Count endpoint admission stages
+// without opening the envelope or logging circuit ids, peer ids or hashes.
+// Transit cells use INTERACTIVE and must never enter this trace.
+fn record_circuit(stage: &str, priority: u8, frame: &[u8]) {
+    if !enabled() || !owned_secondary(priority) {
+        return;
+    }
+    if crate::frame_diag::family_and_type(frame)
+        == Some((
+            veil_proto::family::FrameFamily::RelayChain as u8,
+            veil_proto::family::RelayChainMsg::CircuitDatagram as u16,
+        ))
+        && cell_row_available(stage)
+    {
+        log::info!("media.source_circuit stage={stage} local_slot={priority}");
+    }
 }
 
 /// A complete owned primary/secondary frame reached the local DATAGRAM handle.
@@ -225,6 +244,7 @@ pub(crate) fn datagram_accepted(
     frame: &[u8],
     connection_trace_id: impl FnOnce() -> u64,
 ) {
+    record_circuit("datagram_accepted", priority, frame);
     if let Some(connection_trace_id) =
         accepted_connection(enabled(), priority, frame, connection_trace_id)
     {

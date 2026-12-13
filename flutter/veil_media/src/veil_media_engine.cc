@@ -1226,6 +1226,7 @@ struct GroupPeerState {
   uint32_t audio_ssrc = 0;
   uint32_t video_ssrc = 0;
   uint64_t observed_playout_sequence = 0;
+  int64_t first_concealment_us = 0;
   bool observed_playout_supported = false;
   bool observed_playout_fresh = false;
   std::unique_ptr<veil_media::VeilTransportShim> shim;
@@ -2869,6 +2870,9 @@ char* veil_media_group_engine_get_stats(VeilGroupMediaEngine* engine) {
   int video_reports = 0, video_loss = 0, video_jitter = 0;
   int64_t video_rtt = 0;
   int64_t audio_loss_report_us = 0, video_loss_report_us = 0;
+  int64_t group_loss_predecessor_us = 0;
+  int group_loss_fraction = 0;
+  bool first_concealment = false;
   int64_t video_persistent_loss_report_us = 0;
   int64_t peer_audio_recovery_report_us = 0;
   int64_t peer_audio_concealment_report_us = 0;
@@ -2900,8 +2904,13 @@ char* veil_media_group_engine_get_stats(VeilGroupMediaEngine* engine) {
     if (entry.second->shim->peer_audio_recovery_supported()) ++peer_audio_recovery_peers;
     peer_audio_recovery_report_us = std::max(peer_audio_recovery_report_us,
         entry.second->shim->peer_audio_recovery_report_us(now_us));
-    peer_audio_concealment_report_us = std::max(peer_audio_concealment_report_us,
-        entry.second->shim->peer_audio_concealment_report_us(now_us));
+    const auto concealment = entry.second->shim->peer_audio_concealment_report_us(now_us);
+    if (concealment && !entry.second->first_concealment_us)
+      entry.second->first_concealment_us = concealment;
+    if (concealment > peer_audio_concealment_report_us) {
+      peer_audio_concealment_report_us = concealment;
+      first_concealment = concealment == entry.second->first_concealment_us;
+    }
     const auto playout = entry.second->shim->audio_playout_feedback();
     auto* peer = entry.second.get();
     const bool fresh = playout.fresh_at(now_us);
@@ -2935,8 +2944,14 @@ char* veil_media_group_engine_get_stats(VeilGroupMediaEngine* engine) {
       video_rtt = std::max(video_rtt, video_report.rtt_ms);
     }
     const auto report = entry.second->shim->audio_feedback();
-    audio_loss_report_us = std::max(audio_loss_report_us,
-        report.fresh_loss_report_us(now_us));
+    // Keep the predecessor paired with the same listener. Two independent
+    // startup losses must not look like persistent damage on one path.
+    const auto loss_at = report.fresh_loss_report_us(now_us);
+    if (loss_at > audio_loss_report_us) {
+      audio_loss_report_us = loss_at;
+      group_loss_predecessor_us = report.previous_loss_report_us;
+      group_loss_fraction = report.loss_report_fraction;
+    }
     if (!report.fresh_at(now_us)) continue;
     ++reports;
     loss = std::max(loss, report.loss_pct);
@@ -3170,6 +3185,9 @@ char* veil_media_group_engine_get_stats(VeilGroupMediaEngine* engine) {
   snapshot += ",\"video_rtcp_remb_coalesced_copies\":" +
               std::to_string(rtcp_send.video_remb_coalesced_copies);
   snapshot += ",\"audio_loss_report_us\":" + std::to_string(audio_loss_report_us) +
+              ",\"group_first_concealment\":" + std::to_string(first_concealment) +
+              ",\"group_loss_fraction\":" + std::to_string(group_loss_fraction) +
+              ",\"group_loss_predecessor_us\":" + std::to_string(group_loss_predecessor_us) +
               ",\"audio_loss_report_age_ms\":" + std::to_string(
                   audio_loss_report_us > 0 ? (now_us - audio_loss_report_us) / 1000 : -1) +
               ",\"video_loss_report_us\":" + std::to_string(video_loss_report_us);

@@ -18,6 +18,9 @@ python3 - "$STAND_DIR/stats.json" <<'PYTEST'
 import json, re, sys
 with open(sys.argv[1], encoding='utf-8') as stream:
     stats = json.load(stream)
+assert stats['group_first_concealment'] in (0, 1)
+assert 0 <= stats['group_loss_fraction'] <= 255
+assert 0 <= stats['group_loss_predecessor_us'] <= stats['audio_loss_report_us']
 peers = stats['video_delivery_peers']
 expected = {prefix + '00' * 28 for prefix in ['02225cff', '03225cff']}
 assert set(peers) == expected
