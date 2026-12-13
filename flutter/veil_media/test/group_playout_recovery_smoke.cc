@@ -4,6 +4,8 @@
 // No physical microphone, speaker or network is opened.
 #undef NDEBUG
 #include "veil_media_engine.h"
+#include "veil_audio_recovery.h"
+#include "veil_group_video_recovery.h"
 #include <algorithm>
 #include <array>
 #include <cassert>
@@ -120,6 +122,24 @@ extern "C" int veil_media_set_recv_callback(
 }
 
 int main(int argc, char** argv) {
+  using veil_media::AudioRtpLagSample;
+  veil_media::GroupVideoRecovery stalled;
+  assert(!stalled.Observe(0, 1, 0));
+  assert(!stalled.Observe(2'999'999, 2, 0));
+  assert(stalled.Observe(3'000'000, 3, 0));
+  assert(!stalled.Observe(6'000'000, 4, 0));
+  assert(stalled.Observe(9'000'000, 5, 0));
+  assert(stalled.Observe(21'000'000, 6, 0));
+  assert(!stalled.Observe(50'000'000, 7, 0));
+  assert(!stalled.Observe(51'000'000, 8, 1));
+  assert(!stalled.Observe(55'000'000, 8, 1));
+  assert(stalled.Observe(58'000'000, 9, 1));
+  assert((AudioRtpLagSample{537, 479}.GroupQueueMs(69) == 69));
+  assert((AudioRtpLagSample{537, 479}.GroupQueueMs(40) == 58));
+  assert((AudioRtpLagSample{537, 479}.GroupQueueMs(500) == 500));
+  assert((AudioRtpLagSample{537, -1}.GroupQueueMs(40) == 537));
+  assert((AudioRtpLagSample{50, 51}.GroupQueueMs(40) == 50));
+  assert((AudioRtpLagSample{}.GroupQueueMs(40) == 40));
   std::array<std::array<uint8_t, 32>, 3> ids{};
   using Engine = std::unique_ptr<VeilGroupMediaEngine,
                                  decltype(&veil_media_group_engine_destroy)>;

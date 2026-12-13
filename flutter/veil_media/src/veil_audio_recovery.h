@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: MIT
 #ifndef VEIL_AUDIO_RECOVERY_H_
 #define VEIL_AUDIO_RECOVERY_H_
+#include <algorithm>
 #include <atomic>
 #include <cstdint>
 #include <memory>
@@ -19,6 +20,18 @@ struct AudioRecoverySample {
 struct AudioRtpLagSample {
   int age_ms = -1;
   int arrival_excess_ms = -1;
+
+  // A group has one encoder for every recipient. A single sender clock
+  // drifting relative to an arrival floor must not freeze the whole room.
+  // Keep the measured queue and excess accumulated *after* NetEq input.
+  // Without an aligned breakdown retain the conservative full estimate.
+  uint32_t GroupQueueMs(uint32_t buffered_ms) const {
+    const int upstream = arrival_excess_ms >= 0 && arrival_excess_ms <= age_ms
+        ? arrival_excess_ms : 0;
+    return age_ms > upstream
+        ? std::max(buffered_ms, static_cast<uint32_t>(age_ms - upstream))
+        : buffered_ms;
+  }
 };
 
 // One writer: this NetEq's render callback. No allocation or registry lock is

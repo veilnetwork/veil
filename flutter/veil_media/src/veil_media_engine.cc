@@ -12,6 +12,7 @@
  */
 
 #include "veil_bounded_vp8.h"
+#include "veil_group_video_recovery.h"
 #include "veil_media_engine.h"
 #include "veil_audio_level_band.h"
 #include "veil_audio_output_selection.h"
@@ -1201,6 +1202,7 @@ bool should_encode_video_frame(VideoState* ws) {
 }
 
 struct GroupPeerState {
+  veil_media::GroupVideoRecovery video_recovery;
   uint64_t chan = 0;
   uint8_t id[32] = {0};
   uint32_t audio_ssrc = 0;
@@ -1268,6 +1270,7 @@ struct GroupWebrtcState {
   std::atomic<int64_t> video_last_encoded_frame_us{0};
   std::unique_ptr<veil_media::CameraCapturer> camera;
   std::unique_ptr<veil_media::ScreenCapturer> screen;
+  int64_t last_join_keyframe_us = 0;  // Video worker only.
   std::map<std::string, std::unique_ptr<GroupPeerState>> peers;
   int prepared_video_bps = 0;  // Video-worker owned, consumed by next start.
   double prepared_video_fps = 1;
@@ -1466,6 +1469,7 @@ bool start_group_peer_video(GroupWebrtcState* ws, GroupPeerState* peer) {
                            kGroupVp8PayloadType);
   peer->video_recv_stream = ws->video_call->CreateVideoReceiveStream(std::move(rc));
   if (!peer->video_recv_stream) return false;
+  peer->video_recovery = {};
   peer->video_recv_stream->Start();
   peer->shim->SetRemoteVideoSsrc(peer->video_ssrc);
   return true;
@@ -2281,7 +2285,18 @@ int veil_media_group_engine_add_peer(VeilGroupMediaEngine* engine,
     // Discarded for the same reason: `video_recv_stream` stays null.
     (void)run_on(ws->video_worker_tq.get(), [&]() {
       ensure_group_video_codecs(ws);
-      start_group_peer_video(ws, peer.get());
+      if (start_group_peer_video(ws, peer.get()) && ws->video_send_stream &&
+          !ws->video_send_paused.load()) {
+        // The shared encoder may have sent its first keyframe before this
+        // channel joined the fanout. Don't wait for a decoder timeout and a
+        // PLI round trip. Coalesce joins on the worker to bound burst cost.
+        const int64_t now = webrtc::TimeMicros();
+        if (!ws->last_join_keyframe_us ||
+            now - ws->last_join_keyframe_us >= 500'000) {
+          ws->last_join_keyframe_us = now;
+          ws->video_send_stream->GenerateKeyFrame({});
+        }
+      }
     });
     if (peer->video_recv_stream == nullptr) {
       if (peer->recv_stream) {
@@ -2946,8 +2961,8 @@ char* veil_media_group_engine_get_stats(VeilGroupMediaEngine* engine) {
           const auto lag = active ? ws->recovery_stats->receivers.Lag(
               peer->audio_ssrc, webrtc::TimeMicros()) : veil_media::AudioRtpLagSample{};
           const int rtp_lag_ms = lag.age_ms;
-          const uint32_t pressure_delay_ms = device_ms + std::max(
-              sample.jitter_buffer_ms, static_cast<uint32_t>(std::max(0, rtp_lag_ms)));
+          const uint32_t pressure_delay_ms =
+              device_ms + lag.GroupQueueMs(sample.jitter_buffer_ms);
           peer->shim->SetLocalAudioPlayout(peer->audio_ssrc, sample_sequence,
               active ? static_cast<int>(pressure_delay_ms) : -1, now_us,
               static_cast<int>(delay_ms),
@@ -3020,6 +3035,9 @@ char* veil_media_group_engine_get_stats(VeilGroupMediaEngine* engine) {
       if (peer->video_recv_stream && peer->video_sink) {
         const auto v = peer->video_recv_stream->GetStats();
         const auto frame = peer->video_sink->delivery_frame();
+        if (peer->video_recovery.Observe(webrtc::TimeMicros(),
+                v.rtp_stats.packet_counter.payload_bytes, frame.first))
+          peer->video_recv_stream->GenerateKeyFrame();
         peer->shim->SetLocalVideoDelivery(peer->video_ssrc,
             v.rtp_stats.packet_counter.payload_bytes, frame.first,
             frame.second, v.current_delay_ms, webrtc::TimeMicros(), v.target_delay_ms);

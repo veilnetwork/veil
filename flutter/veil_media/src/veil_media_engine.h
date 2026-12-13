@@ -187,7 +187,8 @@ int veil_media_group_engine_hold_source_growth(VeilGroupMediaEngine *engine, uin
  * `audio_rtp_arrival_excess_ms` is the part already present at NetEq input
  * relative to the recent best arrival. It includes sender pacing and path
  * delay variation, and uses -1 when no aligned breakdown is available.
- * `audio_pressure_delay_ms` includes the larger of that age and queue plus
+ * `audio_pressure_delay_ms` uses the larger of the measured queue and RTP
+ * age after subtracting known arrival excess (full age if unknown), plus
  * ADM delay. It drives endpoint playout feedback; it is not absolute latency.
  * `audio_filtered_delay_ms` retains WebRTC's RTP-span estimate for diagnostics;
  * sender timestamp resets can invalidate it without delaying actual PCM.

@@ -545,7 +545,22 @@ impl MediaRoutes {
         let receive_planes = self.receive_plane_count();
         for plane in 0..receive_planes {
             let routes = Arc::clone(self);
-            tasks.push(runtime.spawn(routes.run_receiver(plane)));
+            // Each receiver races up to three circuit registrations. Starting
+            // all four at once for every participant can crowd the primary
+            // audio path out of the first hop. Stagger only initial setup,
+            // independent of capture state. All offers stay compatible.
+            tasks.push(runtime.spawn(async move {
+                let delay_ms = match plane {
+                    0 => 0,
+                    1 => 500,
+                    3 => 1000,
+                    _ => 1500,
+                };
+                if delay_ms != 0 {
+                    tokio::time::sleep(Duration::from_millis(delay_ms)).await;
+                }
+                routes.run_receiver(plane).await;
+            }));
         }
         for plane in 0..4 {
             let routes = Arc::clone(self);
