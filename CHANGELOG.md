@@ -2,6 +2,11 @@
 
 ## Unreleased
 
+## v0.12.6 — 2026-12-14
+
+- Build the isolated filesystem test library with the same portable locking
+  implementation as the SDK. No changes to network or storage behaviour.
+
 ## v0.12.5 — 2026-12-13
 
 - Restore Android mailbox key rotation and publication after identity renewal

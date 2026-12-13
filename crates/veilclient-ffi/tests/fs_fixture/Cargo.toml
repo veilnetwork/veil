@@ -11,6 +11,7 @@ publish = false
 crate-type = ["cdylib", "rlib"]
 
 [dependencies]
+veil-util = { path = "../../../veil-util" }
 libc = "=0.2.186"
 zeroize = "=1.8.2"
 
