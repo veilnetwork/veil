@@ -15,4 +15,4 @@
 /// Excluded from cbindgen's output (see `cbindgen.toml`) -- a header that
 /// contained its own hash could never be regenerated to a fixed point.
 pub const VEIL_ABI_CONTRACT_HASH: &core::ffi::CStr =
-    c"8a99e819af9d40c2ac36251a9573efc5a6c36b16817999febec6a99518b40ba8";
+    c"d176a33571df0099383acc582cd631df1f5ecdc5830d3e5441896a4f9627bd94";

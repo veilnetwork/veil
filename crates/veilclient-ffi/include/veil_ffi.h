@@ -2519,6 +2519,28 @@ int veil_provision_identity_at_publication_time_zeroize(const uint8_t *credentia
 ;
 #endif
 
+#if defined(VEIL_FFI_NODE_EMBEDDED)
+/**
+ * Resolve the unkeyed production publication routes on a host worker.
+ * Flags are explicit consent for Nostr (1) and Mainline (2), zero is offline.
+ * Returns JSON with no private material. Free with veil_free_string.
+ * A null result means invalid input or local failure, never use a fallback clock.
+ *
+ * # Safety
+ * All three input slices must remain readable for this call. The caller must
+ * wipe the identity and PSK buffers after return.
+ */
+
+char *veil_discover_publication_routes(const uint8_t *identity_toml,
+                                       uintptr_t identity_toml_len,
+                                       const uint8_t *configuration,
+                                       uintptr_t configuration_len,
+                                       const uint8_t *psk,
+                                       uintptr_t psk_len,
+                                       uint32_t flags)
+;
+#endif
+
 /**
  * Admit a device into this identity's document under the master — hybrid or
  * classic.

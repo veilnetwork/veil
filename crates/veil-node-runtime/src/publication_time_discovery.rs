@@ -3,6 +3,8 @@
 //! key, not ownership of an IP (a proxy could relay it). No time sample from
 //! discovery is reused to issue or verify a certificate.
 
+use crate::local_identity::HandshakeIdentity;
+use std::sync::Arc;
 use std::{
     net::{IpAddr, SocketAddr},
     time::Duration,
@@ -20,6 +22,7 @@ use veil_identity::publication_time_transport::{
     PublicationTimeConfig, PublicationTimeWitness, PublicationTimeWitnessConfig,
 };
 use veil_mainline::endpoint::{is_internal, normalize};
+use veil_transport::{TransportContext, TransportRegistry, TransportUri};
 use veil_util::suspend_clock;
 
 const PORT: u16 = 17996;
@@ -122,6 +125,125 @@ async fn locate(
         return Err(PublicationTimeError::Expired);
     }
     Ok(found)
+}
+
+const VEIL_PORT: u16 = 5556;
+
+/// Call only for direct public discovery, with a real, mined device identity.
+/// Never use a stub identity for outbound traffic. A verified Veil transport
+/// selects a single route. The time client still requires a separate fresh
+/// challenge signed by the corresponding time key before using any date.
+async fn authenticated_routes(
+    scope: [u8; 32],
+    pins: [[u8; 32]; 3],
+    nodes: [[u8; 32]; 3],
+    identity: Arc<HandshakeIdentity>,
+    psk: [u8; 32],
+    candidates: impl IntoIterator<Item = SocketAddr>,
+) -> Result<PublicationTimeConfig, PublicationTimeError> {
+    validate_pins(scope, pins, nodes)?;
+    let mut context = veil_cfg::transport_glue::context_from_config(&veil_cfg::Config::default())
+        .map_err(|_| PublicationTimeError::NoQuorum)?;
+    context.obfs4_psk = Some(Arc::new(psk));
+    let context = Arc::new(context);
+    let mut tasks = JoinSet::new();
+    let mut found = [None; 3];
+    for address in destinations(
+        candidates
+            .into_iter()
+            .take(64)
+            .filter(|a| a.port() == VEIL_PORT)
+            .map(|a| a.ip()),
+    ) {
+        let local = Arc::clone(&identity);
+        let ctx = Arc::clone(&context);
+        tasks.spawn(async move {
+            let id = authenticate(address.ip(), local, ctx).await?;
+            let i = nodes.iter().position(|node| *node == id)?;
+            Some((
+                i,
+                PublicationTimeWitness {
+                    address,
+                    public_key: pins[i],
+                },
+            ))
+        });
+    }
+    let _ = timeout(DEADLINE, async {
+        while let Some(answer) = tasks.join_next().await {
+            if let Ok(Some((i, w))) = answer {
+                found[i].get_or_insert(w);
+                if found.iter().all(Option::is_some) {
+                    break;
+                }
+            }
+        }
+    })
+    .await;
+    Ok(to_config(scope, pins, found))
+}
+
+async fn authenticate(
+    ip: IpAddr,
+    local: Arc<HandshakeIdentity>,
+    ctx: Arc<TransportContext>,
+) -> Option<[u8; 32]> {
+    let uri =
+        TransportUri::parse(&format!("obfs4-tcp://{}", SocketAddr::new(ip, VEIL_PORT))).ok()?;
+    let mut stream = TransportRegistry::with_defaults()
+        .connect(&uri, ctx)
+        .await
+        .ok()?
+        .into_stream()
+        .ok()?;
+    // Some(zero) is the outbound, unknown-peer marker. Never resume a ticket.
+    let verified = veil_transport::obfs4_tcp::with_outbound_session_open(
+        true,
+        veil_session::handshake::perform_ovl1_handshake(
+            &mut stream,
+            &*local,
+            veil_cfg::NodeRole::Leaf,
+            veil_cfg::DiscoveryMode::Public,
+            None,
+            None,
+            None,
+            Some([0; 32]),
+            None,
+            None,
+            None,
+            &[],
+            false,
+            false,
+            None,
+            None,
+            None,
+        ),
+    )
+    .await
+    .ok()?;
+    veil_session::handshake::verify_identity_binding(
+        &verified.remote_identity_payload,
+        "clock route",
+    )
+    .ok()?;
+    Some(*verified.node_id.as_bytes())
+}
+mod bootstrap;
+pub use bootstrap::RoutePins;
+fn validate_pins(
+    scope: [u8; 32],
+    pins: [[u8; 32]; 3],
+    nodes: [[u8; 32]; 3],
+) -> Result<(), PublicationTimeError> {
+    PublicationTimeQuery::begin(scope, pins)?;
+    if nodes
+        .iter()
+        .enumerate()
+        .any(|(i, id)| *id == [0; 32] || nodes[..i].contains(id))
+    {
+        return Err(PublicationTimeError::InvalidWitnesses);
+    }
+    Ok(())
 }
 
 #[cfg(test)]

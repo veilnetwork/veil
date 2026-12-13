@@ -142,3 +142,24 @@ the authenticated VMI1 header. During the remaining overlap, a restart
 can still decrypt messages sealed to that first key. Subsequent rotations
 use VME1 and restore the preceding numeric epoch. Neither record supplies
 calendar evidence for peer authentication.
+
+## Locating publication services without bundled endpoints
+
+For direct, public production discovery, the host may configure each time
+key with a Veil transport node ID instead of an address. The scope and the
+three ordered pairs are local trust anchors. Discovery cannot add a key.
+The host supplies the actual mined identity, transport PSK and explicit
+source flags to `veil_discover_publication_routes` on a worker thread.
+
+Only the permanent production label is read. No announcement is published.
+The client samples at most eight distinct public candidates per source on
+the advertised obfs4 port 5556. A successful outbound session handshake
+and the transport public key hash select a single time key for port 17996
+on the same IP. A relay returning unrelated announcements does not cancel
+the independent Mainline lookup. No date is consumed during discovery.
+The certificate worker still challenges each configured key separately.
+
+With public discovery disabled the host retains the pins without addresses.
+Unreachable pins stay in the set. One response can support initial signing,
+but cannot authorize a peer, enlarge a lifetime or renew an existing
+delegation. The per-holder grants above do not require multiple replicas.

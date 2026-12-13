@@ -7339,6 +7339,58 @@ pub unsafe extern "C" fn veil_provision_identity_at_publication_time_zeroize(
     }
 }
 
+/// Resolve the unkeyed production publication routes on a host worker.
+/// Flags are explicit consent for Nostr (1) and Mainline (2), zero is offline.
+/// Returns JSON with no private material. Free with veil_free_string.
+/// A null result means invalid input or local failure, never use a fallback clock.
+///
+/// # Safety
+/// All three input slices must remain readable for this call. The caller must
+/// wipe the identity and PSK buffers after return.
+#[cfg(feature = "node-embedded")]
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn veil_discover_publication_routes(
+    identity_toml: *const u8,
+    identity_toml_len: usize,
+    configuration: *const u8,
+    configuration_len: usize,
+    psk: *const u8,
+    psk_len: usize,
+    flags: u32,
+) -> *mut c_char {
+    use base64::{Engine as _, engine::general_purpose::STANDARD};
+    use veil_node_runtime::publication_time_discovery::RoutePins;
+    let resolve = || -> Option<CString> {
+        if in_tokio_runtime()
+            || flags & !3 != 0
+            || identity_toml_len > 1024 * 1024
+            || configuration_len > 4096
+            || psk_len > 128
+        {
+            return None;
+        }
+        let pins: RoutePins =
+            serde_json::from_str(unsafe { slice_to_str(configuration, configuration_len) }?)
+                .ok()?;
+        let key: [u8; 32] = STANDARD
+            .decode(unsafe { slice_to_str(psk, psk_len) }?.trim())
+            .ok()?
+            .try_into()
+            .ok()?;
+        let cfg =
+            veil_cfg::parse_toml_str(unsafe { slice_to_str(identity_toml, identity_toml_len) }?)
+                .ok()?;
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .ok()?;
+        let routes = runtime.block_on(pins.discover(&cfg, key, flags & 1 != 0, flags & 2 != 0));
+        runtime.shutdown_background();
+        CString::new(serde_json::to_string(&routes.ok()?).ok()?).ok()
+    };
+    resolve().map_or(std::ptr::null_mut(), CString::into_raw)
+}
+
 unsafe fn query_publication_time(
     configuration: *const u8,
     configuration_len: usize,
