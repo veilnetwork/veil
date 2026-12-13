@@ -2431,7 +2431,7 @@ async fn publication_time_fixture(
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let key = ed25519_dalek::SigningKey::from_bytes(&[index as u8 + 1; 32]);
         witnesses.push(PublicationTimeWitnessConfig {
-            address: listener.local_addr().unwrap(),
+            address: Some(listener.local_addr().unwrap()),
             public_key: veil_util::hex_str(&key.verifying_key().to_bytes()),
         });
         servers.spawn(async move {
@@ -8811,8 +8811,8 @@ async fn check_one_holder(single: bool) {
         use veil_identity::sovereign_flow::{
             MasterRecovery, RestoreIdentityOptions, issue_initial_identity,
         };
-        source.witnesses[1].address = std::net::SocketAddr::from(([127, 0, 0, 1], 0));
-        source.witnesses[2].address = std::net::SocketAddr::from(([127, 0, 0, 2], 0));
+        source.witnesses[1].address = None;
+        source.witnesses[2].address = None;
         let time = source.source().unwrap().initial_issuance().await.unwrap();
         let device = super::load_signing_key(&pub_cfg).unwrap();
         issue_initial_identity(

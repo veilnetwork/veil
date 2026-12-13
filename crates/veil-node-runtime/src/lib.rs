@@ -30,6 +30,7 @@ pub mod peer_list_provider;
 pub mod pnet_status_provider;
 pub mod process_env;
 pub mod proxy;
+pub mod publication_time_discovery;
 pub mod runtime;
 pub mod socks_fallback;
 pub mod state;

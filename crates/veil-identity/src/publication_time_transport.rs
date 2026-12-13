@@ -40,7 +40,9 @@ pub struct PublicationTimeConfig {
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
 pub struct PublicationTimeWitnessConfig {
-    pub address: SocketAddr,
+    /// An absent route never removes the corresponding trust anchor.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub address: Option<SocketAddr>,
     pub public_key: String,
 }
 
@@ -57,7 +59,7 @@ impl PublicationTimeConfig {
         };
         let [a, b, c] = &self.witnesses;
         let witnesses = [witness(a)?, witness(b)?, witness(c)?];
-        let mut source = PublicationTimeSource::new(network, witnesses)?;
+        let mut source = PublicationTimeSource::from_routes(network, witnesses)?;
         source.share_live_sample = true;
         Ok(source)
     }
@@ -81,16 +83,27 @@ impl PublicationTimeConfig {
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
-pub struct PublicationTimeWitness {
-    pub address: SocketAddr,
+pub struct PublicationTimeWitness<A = SocketAddr> {
+    pub address: A,
     pub public_key: [u8; 32],
+}
+
+pub(crate) type WitnessRoute = PublicationTimeWitness<Option<SocketAddr>>;
+
+impl From<PublicationTimeWitness> for WitnessRoute {
+    fn from(w: PublicationTimeWitness) -> Self {
+        Self {
+            address: Some(w.address),
+            public_key: w.public_key,
+        }
+    }
 }
 
 // One process-wide slot, regardless of profile count. Retain the original
 // observation point so that repeated worker calls cannot renew the sample.
 struct LiveExchange {
     network: [u8; 32],
-    witnesses: [PublicationTimeWitness; 3],
+    witnesses: [WitnessRoute; 3],
     time: Arc<VerifiedPublicationTime>,
 }
 
@@ -122,7 +135,7 @@ impl InitialIssuanceTime {
 /// and its result, including a short retry interval when the quorum is down.
 pub struct PublicationTimeSource {
     network: [u8; 32],
-    witnesses: [PublicationTimeWitness; 3],
+    witnesses: [WitnessRoute; 3],
     evidence: RwLock<Option<Arc<VerifiedPublicationTime>>>,
     retry_after: Arc<Mutex<Option<Instant>>>,
     checkpoint: Option<Arc<PublicationTimeCheckpoint>>,
@@ -133,6 +146,13 @@ impl PublicationTimeSource {
     pub fn new(
         network: [u8; 32],
         witnesses: [PublicationTimeWitness; 3],
+    ) -> Result<Self, PublicationTimeError> {
+        Self::from_routes(network, witnesses.map(Into::into))
+    }
+
+    fn from_routes(
+        network: [u8; 32],
+        witnesses: [WitnessRoute; 3],
     ) -> Result<Self, PublicationTimeError> {
         check_addresses(&witnesses)?;
         PublicationTimeQuery::validate_keys(witnesses.map(|witness| witness.public_key))?;
@@ -312,7 +332,10 @@ impl PublicationTimeSource {
         // Set the retry deadline before awaiting as well, so cancellations
         // during a handshake storm cannot force unbounded refresh attempts.
         *retry_after = Some(Instant::now() + FAILURE_RETRY_INTERVAL);
-        match query_publication_time(self.network, self.witnesses).await {
+        match collect_publication_time(self.network, self.witnesses)
+            .await
+            .and_then(PublicationTimeQuery::finish)
+        {
             Ok(time) => {
                 let time = Arc::new(time);
                 *self.evidence.write().unwrap_or_else(|p| p.into_inner()) = Some(Arc::clone(&time));
@@ -337,10 +360,13 @@ impl PublicationTimeSource {
     }
 }
 
-fn check_addresses(witnesses: &[PublicationTimeWitness; 3]) -> Result<(), PublicationTimeError> {
-    let [a, b, c] = witnesses;
-    if a.address == b.address || a.address == c.address || b.address == c.address {
-        return Err(PublicationTimeError::InvalidWitnesses);
+fn check_addresses(witnesses: &[WitnessRoute; 3]) -> Result<(), PublicationTimeError> {
+    let mut seen = Vec::with_capacity(3);
+    for address in witnesses.iter().filter_map(|w| w.address) {
+        if seen.contains(&address) {
+            return Err(PublicationTimeError::InvalidWitnesses);
+        }
+        seen.push(address);
     }
     Ok(())
 }
@@ -351,21 +377,26 @@ pub async fn query_publication_time(
     network: [u8; 32],
     witnesses: [PublicationTimeWitness; 3],
 ) -> Result<VerifiedPublicationTime, PublicationTimeError> {
-    collect_publication_time(network, witnesses).await?.finish()
+    collect_publication_time(network, witnesses.map(Into::into))
+        .await?
+        .finish()
 }
 
 async fn collect_publication_time(
     network: [u8; 32],
-    witnesses: [PublicationTimeWitness; 3],
+    witnesses: [WitnessRoute; 3],
 ) -> Result<PublicationTimeQuery, PublicationTimeError> {
     check_addresses(&witnesses)?;
     let mut query = PublicationTimeQuery::begin(network, witnesses.map(|w| w.public_key))?;
     let request = *query.request();
     let mut exchanges = JoinSet::new();
     for witness in witnesses {
+        let Some(address) = witness.address else {
+            continue;
+        };
         exchanges.spawn(async move {
             let reply = timeout(EXCHANGE_TIMEOUT, async {
-                let mut stream = TcpStream::connect(witness.address).await?;
+                let mut stream = TcpStream::connect(address).await?;
                 stream.write_all(&request).await?;
                 let mut reply = [0; TIME_REPLY_BYTES];
                 stream.read_exact(&mut reply).await?;

@@ -13,7 +13,7 @@ use zeroize::Zeroizing;
 
 use crate::{
     publication_time::{MAX_INTERVAL_SECS, PublicationTimeInterval, VerifiedPublicationTime},
-    publication_time_transport::PublicationTimeWitness,
+    publication_time_transport::WitnessRoute,
 };
 
 const NAME: &str = "publication-time-v1";
@@ -33,7 +33,7 @@ impl PublicationTimeCheckpoint {
         dir: &Path,
         device_secret: &[u8],
         network: &[u8; 32],
-        witnesses: &[PublicationTimeWitness; 3],
+        witnesses: &[WitnessRoute; 3],
     ) -> Self {
         let mut key = blake3::Hasher::new_derive_key("veil/publication time checkpoint/v1");
         key.update(&(device_secret.len() as u64).to_be_bytes());
@@ -41,7 +41,9 @@ impl PublicationTimeCheckpoint {
         key.update(network);
         for witness in witnesses {
             key.update(&witness.public_key);
-            key.update(witness.address.to_string().as_bytes());
+            if let Some(address) = witness.address {
+                key.update(address.to_string().as_bytes());
+            }
             key.update(&[0]);
         }
         Self {
@@ -161,10 +163,12 @@ mod tests {
     #[test]
     fn restored_evidence_keeps_its_original_age_and_trust_scope() {
         let directory = tempfile::tempdir().unwrap();
-        let witnesses = [1, 2, 3].map(|n| PublicationTimeWitness {
-            address: format!("127.0.0.1:{}", 9000 + u16::from(n))
-                .parse()
-                .unwrap(),
+        let witnesses = [1, 2, 3].map(|n| WitnessRoute {
+            address: Some(
+                format!("127.0.0.1:{}", 9000 + u16::from(n))
+                    .parse()
+                    .unwrap(),
+            ),
             public_key: [n; 32],
         });
         let open = |key: u8, network: u8, authorities| {
@@ -227,10 +231,12 @@ mod tests {
             directory.path(),
             false
         ));
-        let witnesses = [1, 2, 3].map(|n| PublicationTimeWitness {
-            address: format!("127.0.0.1:{}", 9000 + u16::from(n))
-                .parse()
-                .unwrap(),
+        let witnesses = [1, 2, 3].map(|n| WitnessRoute {
+            address: Some(
+                format!("127.0.0.1:{}", 9000 + u16::from(n))
+                    .parse()
+                    .unwrap(),
+            ),
             public_key: [n; 32],
         });
         let open =
