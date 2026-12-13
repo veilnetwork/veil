@@ -3029,12 +3029,31 @@ char* veil_media_group_engine_get_stats(VeilGroupMediaEngine* engine) {
           entry.second->shim->local_audio_concealment_report_us(now_us));
     }
   }
+#if defined(VEIL_MEDIA_TEST_HOOKS)
+  std::string video_receivers;
+#endif
   const bool video_sampled = veil_media::run_on_with_timeout(ws->video_worker_tq.get(), [&] {
     for (auto& entry : ws->peers) {
       auto* peer = entry.second.get();
       if (peer->video_recv_stream && peer->video_sink) {
         const auto v = peer->video_recv_stream->GetStats();
         const auto frame = peer->video_sink->delivery_frame();
+#if defined(VEIL_MEDIA_TEST_HOOKS)
+        // Local stand only. Separate RTP ingress, complete frames, decode and
+        // delivery without introducing another collection of peer IDs in releases.
+        if (!video_receivers.empty()) video_receivers += ',';
+        video_receivers += '"';
+        constexpr char digits[] = "0123456789abcdef";
+        for (auto byte : peer->id) {
+          video_receivers += digits[byte >> 4];
+          video_receivers += digits[byte & 15];
+        }
+        video_receivers += "\":{\"bytes\":" +
+            std::to_string(v.rtp_stats.packet_counter.payload_bytes) +
+            ",\"keyframes\":" + std::to_string(v.frame_counts.key_frames) +
+            ",\"decoded\":" + std::to_string(v.frames_decoded) +
+            ",\"delivered\":" + std::to_string(frame.first) + "}";
+#endif
         if (peer->video_recovery.Observe(webrtc::TimeMicros(),
                 v.rtp_stats.packet_counter.payload_bytes, frame.first))
           peer->video_recv_stream->GenerateKeyFrame();
@@ -3202,6 +3221,10 @@ char* veil_media_group_engine_get_stats(VeilGroupMediaEngine* engine) {
       std::to_string(ws->recovery_stats->fallback_frames.load(std::memory_order_relaxed));
   snapshot += ",\"audio_rx_supported\":1,\"audio_rx_native_age_supported\":1,\"audio_receivers\":{";
   if (audio_sampled) snapshot += audio_receivers;
+#if defined(VEIL_MEDIA_TEST_HOOKS)
+  snapshot += "},\"video_receivers\":{";
+  if (video_sampled) snapshot += video_receivers;
+#endif
   snapshot += "}}";
   return dup_cstr(snapshot.c_str());
 #else
