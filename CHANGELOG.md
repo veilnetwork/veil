@@ -2,6 +2,14 @@
 
 ## Unreleased
 
+## v0.12.3 — 2026-12-13
+
+- Locate production time services through opt-in public rendezvous and
+  authenticated Veil handshakes without bundling fixed service addresses.
+- Keep missing routes separate from trust anchors. Support a first signature
+  with one reachable service while preserving independent verification.
+- Expose route discovery to embedded clients through the C ABI.
+
 ## v0.12.2 — 2026-12-13
 
 - Sign document and delegated key placement separately for each reachable
