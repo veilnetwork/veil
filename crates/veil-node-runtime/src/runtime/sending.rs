@@ -439,7 +439,13 @@ impl NodeServices {
             // and never collides; the epoch is just `unix_now`.
             let reply_epoch = std::sync::atomic::AtomicU64::new(0);
             let confirmed = self
-                .build_onion_circuit_once(&relay_path, cookie, &reply_reg_kp, &reply_epoch, true)
+                .build_onion_circuit_once(
+                    &relay_path,
+                    cookie,
+                    &reply_reg_kp,
+                    &reply_epoch,
+                    super::node_services::CircuitPurpose::reply(target_app_id, target_endpoint_id),
+                )
                 .map_err(
                     |_| veil_anonymity::sender::SenderError::InsufficientRelayCandidates {
                         need: REPLY_CIRCUIT_HOPS,
@@ -635,7 +641,13 @@ impl NodeServices {
         if let Some((relay_path, cookie, reply_reg_kp)) = pending_reply_circuit {
             let reply_epoch = std::sync::atomic::AtomicU64::new(0);
             let confirmed = self
-                .build_onion_circuit_once(&relay_path, cookie, &reply_reg_kp, &reply_epoch, true)
+                .build_onion_circuit_once(
+                    &relay_path,
+                    cookie,
+                    &reply_reg_kp,
+                    &reply_epoch,
+                    super::node_services::CircuitPurpose::reply(target_app_id, target_endpoint_id),
+                )
                 .map_err(|e| {
                     // See reply_path_failed above — keep the real circuit-build
                     // error visible instead of the generic NO_ROUTE it becomes

@@ -7929,6 +7929,7 @@ async fn a_reply_circuit_is_torn_down_once_its_answer_has_lingered() {
         Arc::downgrade(&sessions),
         first_hop,
         cid,
+        super::node_services::CircuitPurpose::Reply,
         Duration::from_millis(10),
         move || clock.load(Ordering::Relaxed),
     ));
@@ -7977,6 +7978,7 @@ async fn a_reply_circuit_already_gone_is_not_torn_down_twice() {
         Arc::downgrade(&sessions),
         first_hop,
         42,
+        super::node_services::CircuitPurpose::Reply,
         Duration::from_millis(10),
         || u64::MAX,
     )
@@ -8047,7 +8049,13 @@ async fn building_a_reply_circuit_schedules_its_teardown() {
     let reg_kp = generate_keypair(SignatureAlgorithm::Ed25519);
     let epoch = std::sync::atomic::AtomicU64::new(0);
     access
-        .build_onion_circuit_once(&[hop], [5u8; 16], &reg_kp, &epoch, true)
+        .build_onion_circuit_once(
+            &[hop],
+            [5u8; 16],
+            &reg_kp,
+            &epoch,
+            super::node_services::CircuitPurpose::Reply,
+        )
         .expect("reply circuit built");
     next_relay_chain_frame(&mut rx, RelayChainMsg::CircuitBuild).await;
 

@@ -6,7 +6,9 @@ use std::sync::atomic::{AtomicBool, Ordering};
 pub(crate) const CONTROL_MAGIC: &[u8; 4] = b"VMR1";
 const ROUTE_BYTES: usize = 81;
 const REFRESH_AFTER: Duration = Duration::from_secs(240);
-const PRIVATE_RETIRE_GRACE: Duration = Duration::from_secs(30);
+// Retain the replaced address for four advertisement ticks. Holding it
+// for 30s across repeated repairs can occupy two extra slots per plane.
+const PRIVATE_RETIRE_GRACE: Duration = Duration::from_secs(8);
 const PROBE_STALE_AFTER: Duration = Duration::from_secs(12);
 const PROBE_IDLE_AFTER: Duration = Duration::from_secs(2);
 const PROBE_RETRY_AFTER: Duration = Duration::from_secs(6);
@@ -433,10 +435,15 @@ async fn begin_private_route(
     Some(owned)
 }
 
-async fn finish_private_route(core: &CircuitCells, owned: PinnedRoute) -> Option<PinnedRoute> {
+async fn confirm_private_route(core: &CircuitCells, owned: PinnedRoute) -> Option<PinnedRoute> {
     if !confirm_circuit_with_probe(&core.services, &owned.circuit, &owned.cookie).await {
         return None;
     }
+    owned.is_live().then_some(owned)
+}
+
+async fn finish_private_route(core: &CircuitCells, owned: PinnedRoute) -> Option<PinnedRoute> {
+    let owned = confirm_private_route(core, owned).await?;
     owned.prepare_datagram().await;
     owned.is_live().then_some(owned)
 }
@@ -536,6 +543,7 @@ pub(crate) struct MediaRoutes {
     closed: AtomicBool,
     secondary_active: AtomicBool,
     screen_active: AtomicBool,
+    screen_requested: tokio::sync::Notify,
     control_active: AtomicBool,
     incoming: Mutex<IncomingRoutes>,
     tasks: Mutex<Vec<tokio::task::JoinHandle<()>>>,
@@ -583,6 +591,7 @@ impl MediaRoutes {
             closed: AtomicBool::new(false),
             secondary_active: AtomicBool::new(false),
             screen_active: AtomicBool::new(false),
+            screen_requested: tokio::sync::Notify::new(),
             control_active: AtomicBool::new(false),
             incoming: Mutex::new(IncomingRoutes::default()),
             tasks: Mutex::new(Vec::new()),
@@ -606,12 +615,19 @@ impl MediaRoutes {
         for plane in 0..receive_planes {
             let routes = Arc::clone(self);
             // Each receiver races up to three circuit registrations. Starting
-            // all four at once for every participant can crowd the primary
+            // all planes at once for every participant can crowd the primary
             // audio path out of the first hop. Stagger only initial setup,
-            // independent of capture state. All offers stay compatible.
+            // while keeping the legacy two-plane offer compatible.
             tasks.push(runtime.spawn(async move {
+                // Publish a screen address when either side needs one.
+                // A local producer wakes its receiver, whose authenticated
+                // offer wakes the peer receiver. Notify retains an early
+                // request even if it arrives before this task is polled.
+                if plane == 2 {
+                    routes.screen_requested.notified().await;
+                }
                 let delay_ms = match plane {
-                    0 => 0,
+                    0 | 2 => 0,
                     1 => 500,
                     3 => 1000,
                     _ => 1500,
@@ -686,6 +702,13 @@ impl MediaRoutes {
                 highest: offers.highest.clone(),
             };
             offers.accept(offer);
+            if offers
+                .highest
+                .as_ref()
+                .is_some_and(|o| o.routes.iter().any(|r| r.plane == 2))
+            {
+                self.screen_requested.notify_one();
+            }
             for (i, changes) in self.outgoing_changes.iter().enumerate() {
                 if previous.destination(i) != offers.destination(i) {
                     changes.send_modify(|_| {});
@@ -727,8 +750,16 @@ impl MediaRoutes {
             self.secondary_active.store(true, Ordering::Release);
         } else if i == 2 {
             self.screen_active.store(true, Ordering::Release);
+            self.screen_requested.notify_one();
         } else if i == 3 {
             self.control_active.store(true, Ordering::Release);
+        }
+        if self.outgoing[i].try_lock().is_ok_and(|route| {
+            route.as_ref().is_some_and(|(_, path, generation)| {
+                *generation == self.repair_generation[i].load(Ordering::Acquire) && path.is_live()
+            })
+        }) {
+            return;
         }
         self.cores[i]
             .ensure_outbound_opening(self.peer, RouteClass::Bulk)
@@ -872,6 +903,21 @@ impl MediaRoutes {
             .await
     }
 
+    // A confirmed private sender supersedes its isolated bootstrap pool.
+    // In-flight selections retain their own guard. A racing late publication
+    // or a busy pool is handled on the next maintenance tick. On path loss,
+    // send_fallback starts a fresh open without waiting for maintenance.
+    fn release_bootstrap_pool(&self, i: usize) {
+        let core = &self.cores[i];
+        if core.producer_owner.is_some()
+            && let Ok(mut pool) = core.outbound_circuits.try_lock()
+        {
+            let retired = pool.remove(&self.peer);
+            drop(pool);
+            drop(retired);
+        }
+    }
+
     async fn refresh_outgoing(self: &Arc<Self>, i: usize) {
         let core = &self.cores[i];
         let offer = self
@@ -894,6 +940,7 @@ impl MediaRoutes {
                     });
             if ready && let Some((_, route, _)) = self.outgoing[i].lock().await.as_ref() {
                 route.probe();
+                self.release_bootstrap_pool(i);
             }
             if ready {
                 return;
@@ -923,6 +970,8 @@ impl MediaRoutes {
                         );
                     }
                     *outgoing = Some((address.clone(), route, repair_generation));
+                    drop(offers);
+                    self.release_bootstrap_pool(i);
                 }
             }
         }
@@ -1013,14 +1062,21 @@ impl MediaRoutes {
                 let (untried, tried): (Vec<_>, Vec<_>) = relays
                     .into_iter()
                     .partition(|relay| !repairing || !failed_relays.contains(relay));
-                let opener = |relay| open_private_route(core, relay, &self);
+                // Race registrations only. Warming the datagram carrier can
+                // outlast the stagger even for a confirmed circuit. Drop the
+                // other reservations before warming the chosen receiver.
+                let owner = &self;
+                let opener = |relay| async move {
+                    let route = begin_private_route(core, relay, owner, None).await?;
+                    confirm_private_route(core, route).await
+                };
                 let opening = async {
-                    let route = first_ready_private_route(untried, opener).await;
-                    if route.is_some() {
-                        route
-                    } else {
-                        first_ready_private_route(tried, opener).await
-                    }
+                    let route = match first_ready_private_route(untried, opener).await {
+                        Some(route) => route,
+                        None => first_ready_private_route(tried, opener).await?,
+                    };
+                    route.prepare_datagram().await;
+                    route.is_live().then_some(route)
                 };
                 let Some(route) = open_until_receive_repair(&mut repairs, opening).await else {
                     repair_now = true;
@@ -1067,7 +1123,17 @@ impl MediaRoutes {
     /// marker, media role or relay privilege. Repetition also reaches old routes
     /// during migration and retries a lost offer without using a mailbox.
     async fn advertise(self: Arc<Self>) {
-        self.warm(LocalMediaPlane::Control).await;
+        // An authenticated bootstrap can carry the initial offer without
+        // allocating an extra sender circuit on every leg of the group.
+        // Keep private negotiation active, and race the fallback on the
+        // next tick even if local handoff succeeded but delivery did not.
+        let mut first_offer = self.bootstrap_sender.is_some();
+        if first_offer {
+            self.control_active.store(true, Ordering::Release);
+            self.outgoing_changes[3].send_modify(|_| {});
+        } else {
+            self.warm(LocalMediaPlane::Control).await;
+        }
         let mut bootstrap = BootstrapBudget::default();
         let mut tick = tokio::time::interval(Duration::from_secs(2));
         tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
@@ -1097,6 +1163,7 @@ impl MediaRoutes {
             // sibling which did not answer. Bootstrap only the opaque per-call
             // receive offer through authenticated family delivery as well.
             // It discloses no physical device id and changes no relay header.
+            let initial = std::mem::take(&mut first_offer);
             if let Some(sender) = &self.bootstrap_sender
                 && bootstrap.admit(
                     offer.revision,
@@ -1108,7 +1175,7 @@ impl MediaRoutes {
                 let mut body = vec![crate::media::MEDIA_MAGIC];
                 body.extend_from_slice(sealed.as_bytes());
                 let app = veil_app::address::app_id(&self.peer, STREAM_NAMESPACE, STREAM_NAME);
-                let _ = tokio::time::timeout(
+                let handoff = tokio::time::timeout(
                     Duration::from_millis(500),
                     sender.send_on_local_lane(
                         veil_proto::priority::INTERACTIVE,
@@ -1120,6 +1187,9 @@ impl MediaRoutes {
                     ),
                 )
                 .await;
+                if initial && matches!(handoff, Ok(Ok(()))) {
+                    continue;
+                }
             }
             for offer in self.advertisement_offers(offer) {
                 if let Some(sealed) = self

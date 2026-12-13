@@ -908,7 +908,7 @@ async fn fallback_uses_the_call_receive_address_instead_of_an_obsolete_public_co
     let c = &stand.services[1];
     let mut cc = channel(c.local_node_id(), a.local_node_id(), [0xc1; 32], [0xa1; 32]);
     cc.routes.start(&tokio::runtime::Handle::current());
-    wait_until(|| cc.routes.receive_addresses_for_test().len() == 4).await;
+    wait_until(|| cc.routes.receive_addresses_for_test().len() == 3).await;
     // A family's public ad may refer to a different, unavailable device. The
     // selected call endpoint still has its own authenticated receive address.
     let obsolete_cookie = [0xb7; 16];
@@ -1046,8 +1046,8 @@ async fn audio_only_call_receives_video_without_reserving_an_outgoing_video_rout
     cc.routes.start(&tokio::runtime::Handle::current());
     tokio::time::timeout(Duration::from_secs(20), async {
         loop {
-            if ca.routes.receive_addresses_for_test().len() == 4
-                && cc.routes.receive_addresses_for_test().len() == 4
+            if ca.routes.receive_addresses_for_test().len() == 3
+                && cc.routes.receive_addresses_for_test().len() == 3
                 && ca.routes.outgoing_for_test().await.len() >= 2
                 && cc.routes.outgoing_for_test().await.len() >= 2
             {
@@ -1059,7 +1059,7 @@ async fn audio_only_call_receives_video_without_reserving_an_outgoing_video_rout
     .await
     .unwrap();
     // Allow another maintenance tick: a dormant camera must not allocate a
-    // circuit in the background, while every incoming plane remains ready.
+    // circuit in the background, and screen sharing should not reserve a receive slot.
     tokio::time::sleep(Duration::from_secs(2)).await;
     for routes in [&ca.routes, &cc.routes] {
         let planes: Vec<_> = routes
@@ -1192,6 +1192,22 @@ async fn private_route_liveness_follows_its_datagram_carrier_not_reliable_mainte
     .await;
     stand.copy_ads(0, 1);
     stand.copy_ads(1, 0);
+    // Make the initial fallback observable before negotiating private paths.
+    ca.routes.warm(LocalMediaPlane::Primary).await;
+    let fallback = tokio::time::timeout(Duration::from_secs(10), async {
+        loop {
+            let origins = ca
+                .routes
+                .fallback_origins_for_test(LocalMediaPlane::Primary)
+                .await;
+            if !origins.is_empty() {
+                break origins;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("fallback established before negotiation");
     ca.routes.start(&tokio::runtime::Handle::current());
     cc.routes.start(&tokio::runtime::Handle::current());
     ca.routes.warm(LocalMediaPlane::Secondary).await;
@@ -1205,6 +1221,25 @@ async fn private_route_liveness_follows_its_datagram_carrier_not_reliable_mainte
     })
     .await
     .unwrap();
+    let table = a.dispatcher.circuit_origin.as_ref().unwrap();
+    wait_until(|| {
+        fallback.iter().all(|(hop, id)| {
+            let middle = stand
+                .services
+                .iter()
+                .find(|s| s.local_node_id() == *hop)
+                .unwrap();
+            table.lookup(hop, *id).is_none()
+                && middle
+                    .dispatcher
+                    .circuit_table
+                    .as_ref()
+                    .unwrap()
+                    .lookup_forward(&a.local_node_id(), *id)
+                    .is_none()
+        })
+    })
+    .await;
     let initial_a = ca.routes.outgoing_for_test().await;
     let initial_c = cc.routes.outgoing_for_test().await;
 
@@ -1329,11 +1364,14 @@ async fn private_routes_negotiate_splice_and_repair_while_video_ingress_is_stall
     let outgoing = ca.routes.outgoing_for_test().await;
     assert_eq!(
         incoming.len(),
-        4,
-        "all four producers need independent receive circuits"
+        3,
+        "screen sharing should not allocate an idle route"
     );
     for route in &outgoing {
-        assert_eq!(route.destination_cookie, incoming[route.plane as usize].1);
+        assert_eq!(
+            route.destination_cookie,
+            incoming.iter().find(|r| r.0 == route.plane).unwrap().1
+        );
     }
     assert_eq!(
         incoming
@@ -1341,7 +1379,7 @@ async fn private_routes_negotiate_splice_and_repair_while_video_ingress_is_stall
             .map(|(_, cookie)| *cookie)
             .collect::<std::collections::HashSet<_>>()
             .len(),
-        4
+        3
     );
     assert!(
         incoming
@@ -1356,7 +1394,9 @@ async fn private_routes_negotiate_splice_and_repair_while_video_ingress_is_stall
     assert_eq!(send(ca.id, &feedback), 0);
     expect_packet(&mut cc.rx, &feedback).await;
     // Holding the control receive sink must not hold the primary receive sink.
-    let control_r = registry.lookup(&incoming[3].1).unwrap();
+    let control_r = registry
+        .lookup(&incoming.iter().find(|r| r.0 == 3).unwrap().1)
+        .unwrap();
     let control_m = middle
         .dispatcher
         .circuit_table
@@ -1513,7 +1553,14 @@ async fn private_routes_negotiate_splice_and_repair_while_video_ingress_is_stall
         "route checks must follow their actual datagram carriers"
     );
     assert_eq!(cc.routes.receive_addresses_for_test().len(), 4);
-    assert_eq!(outgoing_all[2].destination_cookie, incoming[2].1);
+    let with_screen = cc.routes.receive_addresses_for_test();
+    assert_eq!(with_screen[2].0, 2);
+    assert_eq!(outgoing_all[2].destination_cookie, with_screen[2].1);
+    assert!(
+        incoming
+            .iter()
+            .all(|(_, cookie)| *cookie != with_screen[2].1)
+    );
     for other in outgoing_all.iter().filter(|r| r.plane != 2) {
         assert_ne!(outgoing_all[2].origin, other.origin);
         assert_ne!(outgoing_all[2].return_cookie, other.return_cookie);
@@ -1636,7 +1683,7 @@ async fn private_media_routes_deliver_over_real_multihop_obfs4_sessions() {
         for route in routes.outgoing_for_test().await {
             assert_eq!(
                 route.destination_cookie,
-                peer_incoming[route.plane as usize].1
+                peer_incoming.iter().find(|r| r.0 == route.plane).unwrap().1
             );
             assert_eq!(route.first_hop, stand.services[2].local_node_id());
             let source = if Arc::ptr_eq(routes, &ca.routes) {

@@ -22,6 +22,41 @@ use std::sync::Arc;
 use super::stream_preparation_trace::{Stage as StreamStage, Trace as StreamTrace};
 use super::*;
 
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(super) enum CircuitPurpose {
+    Hosted,
+    Reply,
+    MailboxFetch,
+    MailboxSlice,
+}
+
+impl CircuitPurpose {
+    pub(super) fn reply(app: [u8; 32], endpoint: u32) -> Self {
+        match (app, endpoint) {
+            (veil_mailbox::MAILBOX_APP_ID, veil_mailbox::MAILBOX_FETCH_ENDPOINT_ID) => {
+                Self::MailboxFetch
+            }
+            (veil_mailbox::MAILBOX_APP_ID, veil_mailbox::MAILBOX_SLICE_ENDPOINT_ID) => {
+                Self::MailboxSlice
+            }
+            _ => Self::Reply,
+        }
+    }
+
+    // Mailbox polling creates a fresh reply path per relay. The caller
+    // stops listening after 5s (FETCH) or 20s (SLICE). Allow two extra
+    // seconds for setup and tick rounding, and a fresh quiet period after
+    // each fragment. Neither hosted paths nor generic ACKs use this policy.
+    fn mailbox_done(self, created: u64, last: u64, now: u64) -> bool {
+        let window = match self {
+            Self::MailboxFetch => 7,
+            Self::MailboxSlice => 22,
+            _ => return false,
+        };
+        now.saturating_sub(created) >= window && (last == 0 || now.saturating_sub(last) >= 7)
+    }
+}
+
 impl NodeServices {
     /// Fence a host's previously authenticated device mapping using this
     /// node's local signed document and monotone authorization floor. No
@@ -1541,7 +1576,7 @@ impl NodeServices {
     /// `REFRESH_SECS` tick in the onion-service maintenance path, which rebuilds
     /// each due service on a fresh or proven-live path and re-publishes its
     /// descriptor.)
-    pub(crate) fn build_onion_circuit_once(
+    pub(super) fn build_onion_circuit_once(
         &self,
         relay_path: &[[u8; 32]],
         cookie: [u8; 16],
@@ -1551,10 +1586,10 @@ impl NodeServices {
         // paths) pass a fresh counter — a unique (cookie, reg_pk) never collides
         // at R, so the epoch is just `unix_now`.
         last_epoch: &std::sync::atomic::AtomicU64,
-        // True for an EPHEMERAL REPLY circuit: an introduce arriving back down
+        // For an EPHEMERAL REPLY circuit: an introduce arriving back down
         // it proves OUR live introduce reached the peer (see
         // `OriginCircuit::is_reply` / the sender stall detector).
-        is_reply: bool,
+        purpose: CircuitPurpose,
     ) -> std::result::Result<
         std::sync::Arc<std::sync::atomic::AtomicBool>,
         veil_types::AnonOnionSendError,
@@ -1640,7 +1675,7 @@ impl NodeServices {
                 return Err(AnonOnionSendError::NoRelays);
             }
         };
-        origin.is_reply = is_reply;
+        origin.is_reply = purpose != CircuitPurpose::Hosted;
         let first_hop = origin.first_hop;
         let origin_circuit_id = origin.origin_circuit_id;
         // Δ2-d: share the circuit's confirmation flag with the caller so the
@@ -1670,8 +1705,13 @@ impl NodeServices {
             );
             return Err(AnonOnionSendError::NoRelays);
         }
-        if is_reply {
-            self.schedule_reply_circuit_teardown(origin_table, first_hop, origin_circuit_id);
+        if purpose != CircuitPurpose::Hosted {
+            self.schedule_reply_circuit_teardown(
+                origin_table,
+                first_hop,
+                origin_circuit_id,
+                purpose,
+            );
         }
         Ok(confirmed)
     }
@@ -1688,6 +1728,7 @@ impl NodeServices {
         origin_table: &Arc<veil_anonymity::circuit_origin::OriginCircuitTable>,
         first_hop: [u8; 32],
         circuit_id: veil_anonymity::circuit_wire::CircuitId,
+        purpose: CircuitPurpose,
     ) {
         let Ok(rt) = tokio::runtime::Handle::try_current() else {
             return;
@@ -1697,6 +1738,7 @@ impl NodeServices {
             Arc::downgrade(&self.session_tx_registry),
             first_hop,
             circuit_id,
+            purpose,
             REPLY_TEARDOWN_POLL,
             veil_anonymity::circuit_clock::now_secs,
         ));
@@ -3583,7 +3625,7 @@ impl NodeServices {
             cookie,
             &reg_keypair,
             &registration_epoch,
-            false, // hosted service, not a reply circuit
+            CircuitPurpose::Hosted,
         )?;
         let now = veil_anonymity::circuit_clock::now_secs();
         let registration = next_onion_registration();
@@ -3794,7 +3836,7 @@ impl NodeServices {
                 cookie_now,
                 &reg_keypair,
                 &registration_epoch,
-                false, // hosted service rebuild, not a reply circuit
+                CircuitPurpose::Hosted,
             );
             if let Ok(new_confirmed) = &built {
                 // COOKIE-DIAG (periodic re-register): the cookie this node now
@@ -3902,11 +3944,12 @@ const REPLY_TEARDOWN_POLL: std::time::Duration = std::time::Duration::from_secs(
 ///
 /// Returns without sending when the circuit is gone from the table already
 /// (evicted for room, or GC'd) or the node is (weak references fail).
-pub(crate) async fn tear_down_reply_circuit_when_due(
+pub(super) async fn tear_down_reply_circuit_when_due(
     origin_table: std::sync::Weak<veil_anonymity::circuit_origin::OriginCircuitTable>,
     sessions: std::sync::Weak<std::sync::RwLock<veil_session::SessionTxRegistry>>,
     first_hop: [u8; 32],
     circuit_id: veil_anonymity::circuit_wire::CircuitId,
+    purpose: CircuitPurpose,
     poll: std::time::Duration,
     now_tick: impl Fn() -> u64,
 ) {
@@ -3918,7 +3961,17 @@ pub(crate) async fn tear_down_reply_circuit_when_due(
         let Some(origin) = table.lookup(&first_hop, circuit_id) else {
             return;
         };
-        if !origin.teardown_due(now_tick()) {
+        let now = now_tick();
+        if !origin.is_reply
+            || (!origin.teardown_due(now)
+                && !purpose.mailbox_done(
+                    origin.created_tick,
+                    origin
+                        .last_return_tick
+                        .load(std::sync::atomic::Ordering::Relaxed),
+                    now,
+                ))
+        {
             continue;
         }
         table.remove(&first_hop, circuit_id);
@@ -3961,4 +4014,32 @@ pub(crate) fn identity_listing_device<'a>(
             doc.node_id != *device && doc.identity_keys.iter().any(|k| k.device_id == *device)
         })
         .map(|doc| doc.node_id)
+}
+
+#[test]
+fn mailbox_reply_window_is_endpoint_scoped_and_extends_for_late_fragments() {
+    use veil_mailbox::{MAILBOX_APP_ID, MAILBOX_FETCH_ENDPOINT_ID, MAILBOX_SLICE_ENDPOINT_ID};
+    for (endpoint, window) in [
+        (MAILBOX_FETCH_ENDPOINT_ID, 7),
+        (MAILBOX_SLICE_ENDPOINT_ID, 22),
+    ] {
+        let purpose = CircuitPurpose::reply(MAILBOX_APP_ID, endpoint);
+        assert!(!purpose.mailbox_done(100, 0, 99));
+        assert!(!purpose.mailbox_done(100, 0, 99 + window));
+        assert!(purpose.mailbox_done(100, 0, 100 + window));
+        let fragment = 99 + window;
+        assert!(!purpose.mailbox_done(100, fragment, fragment + 6));
+        assert!(purpose.mailbox_done(100, fragment, fragment + 7));
+        assert_eq!(
+            CircuitPurpose::reply([0; 32], endpoint),
+            CircuitPurpose::Reply
+        );
+    }
+    for purpose in [
+        CircuitPurpose::Hosted,
+        CircuitPurpose::Reply,
+        CircuitPurpose::reply(MAILBOX_APP_ID, veil_mailbox::MAILBOX_ACK_ENDPOINT_ID),
+    ] {
+        assert!(!purpose.mailbox_done(100, 0, 1000));
+    }
 }

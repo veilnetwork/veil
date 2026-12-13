@@ -441,7 +441,17 @@ async fn rejected_builds_release_state(kind: &str, failure: &str) {
         match kind {
             "data" => services.open_data_circuit(&[hop], b"new path").map(|_| ()),
             "service" | "reply" => services
-                .build_onion_circuit_once(&[hop], [0x52; 16], &key, &epoch, kind == "reply")
+                .build_onion_circuit_once(
+                    &[hop],
+                    [0x52; 16],
+                    &key,
+                    &epoch,
+                    if kind == "reply" {
+                        super::node_services::CircuitPurpose::Reply
+                    } else {
+                        super::node_services::CircuitPurpose::Hosted
+                    },
+                )
                 .map(|_| ()),
             _ => unreachable!("unknown circuit build kind"),
         }

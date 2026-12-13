@@ -207,6 +207,23 @@ fn rank_stream_rendezvous_ads(
     });
 }
 
+// Single-route media producers need only one warm circuit. Spread them
+// across equally recent ads without overriding relay preferences, crossing
+// a device binding, or promoting an older registration.
+fn spread_warm_media_ads(ads: &mut [veil_anonymity::rendezvous::RendezvousAd], offset: usize) {
+    let Some(first) = ads.first() else { return };
+    let tied = ads
+        .iter()
+        .take_while(|ad| {
+            ad.valid_from_unix == first.valid_from_unix
+                && ad.receiver_x25519_pk == first.receiver_x25519_pk
+        })
+        .count();
+    if tied > 1 {
+        ads[..tied].rotate_left(offset % tied);
+    }
+}
+
 fn prefer_fresh_stream_rendezvous_ads(
     ads: &mut [veil_anonymity::rendezvous::RendezvousAd],
     desired_pool_target: usize,
@@ -5684,7 +5701,17 @@ async fn open_outbound_circuit(
     let mut kept_in_flight = 0;
     let mut published_count = 0;
     let mut reused_count = 0;
+    let warming_media = producer_owner.is_some() && pool_target == 1;
+    if warming_media && preferred.is_empty() {
+        use std::hash::BuildHasher;
+        let offset = std::collections::hash_map::RandomState::new().hash_one(dst_node);
+        spread_warm_media_ads(&mut ranked_ads, offset as usize);
+    }
+    let backup_at = tokio::time::Instant::now() + Duration::from_millis(150);
+    let mut first_attempt = true;
     let attempts = outbound_attempts(ranked_ads, |ad| {
+        let delay_backup = warming_media && !first_attempt;
+        first_attempt = false;
         let services = services.clone();
         let reg_kp = reg_kp.clone();
         let epoch = epoch.clone();
@@ -5700,6 +5727,12 @@ async fn open_outbound_circuit(
         let producer_owner = producer_owner.clone();
         let cooled_first_hops = &cooled_first_hops;
         async move {
+            // Avoid registering two paths for every producer at once. The
+            // backup still races an unconfirmed first attempt. All retries
+            // use the original deadline, never a delay per candidate.
+            if delay_backup {
+                tokio::time::sleep_until(backup_at).await;
+            }
             let last_err;
             if intent == PoolOpenIntent::Warm {
                 let reusable = {
@@ -7705,6 +7738,27 @@ mod tests {
             rendezvous_kem_pk: Vec::new(),
             wire_version: 5,
         }
+    }
+
+    #[test]
+    fn warm_media_spreads_only_equally_fresh_same_device_ads() {
+        let mut a = ad_signed_by(&[1; 32], [2; 32]);
+        a.valid_from_unix = 100;
+        let mut b = a.clone();
+        b.rendezvous_node_id = [3; 32];
+        let mut older = b.clone();
+        older.valid_from_unix = 99;
+        let mut other = b.clone();
+        other.receiver_x25519_pk = [4; 32];
+        for last in [older, other] {
+            let mut ads = vec![a.clone(), b.clone(), last.clone()];
+            super::spread_warm_media_ads(&mut ads, 3);
+            assert_eq!(ads[0].rendezvous_node_id, b.rendezvous_node_id);
+            assert_eq!(ads[1].rendezvous_node_id, a.rendezvous_node_id);
+            assert_eq!(ads[2].valid_from_unix, last.valid_from_unix);
+            assert_eq!(ads[2].receiver_x25519_pk, last.receiver_x25519_pk);
+        }
+        super::spread_warm_media_ads(&mut [], 0);
     }
 
     #[test]
