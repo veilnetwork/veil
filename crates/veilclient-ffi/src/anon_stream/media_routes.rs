@@ -18,15 +18,16 @@ pub(crate) const BOOTSTRAP_MAX_BYTES: usize =
     1 + crate::media::MEDIA_SEAL_OVERHEAD + 21 + ROUTE_BYTES * 4;
 
 // Only a fresh camera cell already on an established private route may
-// wait past the 200 ms source budget boundary. Never restart its clock
-// on a retry, extend route construction, or revive an expired packet.
+// cross two 200 ms budget boundaries. In a room the previous window can
+// already be full when three listeners need both fragments of a keyframe.
+// Keep the original deadline as the anchor. No extra bytes or retry credit.
 fn private_queue_deadline(
     plane: LocalMediaPlane,
     deadline: std::time::Instant,
     now: std::time::Instant,
 ) -> std::time::Instant {
     if matches!(plane, LocalMediaPlane::Secondary) && now < deadline {
-        deadline + Duration::from_millis(100)
+        deadline + Duration::from_millis(250)
     } else {
         deadline
     }
@@ -550,6 +551,8 @@ pub(crate) struct MediaRoutes {
     cores: [CircuitCells; 4],
     cipher: Arc<crate::media::MediaCipher>,
     bootstrap_sender: Option<Arc<AppSender>>,
+    private_start: std::sync::OnceLock<tokio::time::Instant>,
+    fallback_enabled: [AtomicBool; 4],
     outgoing: [tokio::sync::Mutex<Option<(ReceiveAddress, PinnedRoute, u64)>>; 4],
     repair_generation: [AtomicU64; 4],
     outgoing_changes: [tokio::sync::watch::Sender<()>; 4],
@@ -598,6 +601,8 @@ impl MediaRoutes {
             cores,
             cipher,
             bootstrap_sender,
+            private_start: Default::default(),
+            fallback_enabled: std::array::from_fn(|_| AtomicBool::new(false)),
             outgoing: std::array::from_fn(|_| tokio::sync::Mutex::new(None)),
             repair_generation: std::array::from_fn(|_| AtomicU64::new(0)),
             outgoing_changes: std::array::from_fn(|_| tokio::sync::watch::channel(()).0),
@@ -625,6 +630,9 @@ impl MediaRoutes {
         let mut tasks = self.tasks.lock().unwrap_or_else(|p| p.into_inner());
         if !tasks.is_empty() || self.closed.load(Ordering::Acquire) {
             return;
+        }
+        if self.bootstrap_sender.is_some() {
+            self.private_start.get_or_init(tokio::time::Instant::now);
         }
         let receive_planes = self.receive_plane_count();
         for plane in 0..receive_planes {
@@ -754,6 +762,25 @@ impl MediaRoutes {
         }
     }
 
+    // An authenticated offer has its own delivery path. Do not race it with
+    // a second full set of pools during room setup. Stagger the safety
+    // net across legs. Failed offers, repairs and previously working paths
+    // retain immediate fallback. No packet waits in memory for negotiation.
+    fn awaiting_private_route(&self, i: usize) -> bool {
+        self.awaiting_private_route_at(i, tokio::time::Instant::now())
+    }
+
+    fn awaiting_private_route_at(&self, i: usize, now: tokio::time::Instant) -> bool {
+        // Allow two offer intervals for control and four for media.
+        let grace_ms = if i == 3 { 4000 } else { 8000 };
+        !self.fallback_enabled[i].load(Ordering::Acquire)
+            && self.repair_generation[i].load(Ordering::Acquire) == 0
+            && self.private_start.get().is_some_and(|start| {
+                now.saturating_duration_since(*start)
+                    < Duration::from_millis(grace_ms + (self.relay_offset % 1000) as u64)
+            })
+    }
+
     pub(crate) async fn warm(&self, plane: LocalMediaPlane) {
         if self.closed.load(Ordering::Acquire) {
             return;
@@ -762,12 +789,17 @@ impl MediaRoutes {
         if i == 1 {
             // Incoming video addresses remain published even when our camera
             // is off. Only the first outgoing video packet needs a send route.
-            self.secondary_active.store(true, Ordering::Release);
+            if !self.secondary_active.swap(true, Ordering::AcqRel) {
+                self.outgoing_changes[i].send_modify(|_| {});
+            }
         } else if i == 2 {
             self.screen_active.store(true, Ordering::Release);
             self.screen_requested.notify_one();
         } else if i == 3 {
             self.control_active.store(true, Ordering::Release);
+        }
+        if self.awaiting_private_route(i) {
+            return;
         }
         if self.outgoing[i].try_lock().is_ok_and(|route| {
             route.as_ref().is_some_and(|(_, path, generation)| {
@@ -894,6 +926,9 @@ impl MediaRoutes {
             outgoing.take();
         }
         drop(outgoing);
+        if self.awaiting_private_route(i) {
+            return false;
+        }
         self.send_fallback(plane, sealed).await
     }
 
@@ -985,6 +1020,7 @@ impl MediaRoutes {
                         );
                     }
                     *outgoing = Some((address.clone(), route, repair_generation));
+                    self.fallback_enabled[i].store(true, Ordering::Release);
                     drop(offers);
                     self.release_bootstrap_pool(i);
                 }
@@ -1140,8 +1176,8 @@ impl MediaRoutes {
     async fn advertise(self: Arc<Self>) {
         // An authenticated bootstrap can carry the initial offer without
         // allocating an extra sender circuit on every leg of the group.
-        // Keep private negotiation active, and race the fallback on the
-        // next tick even if local handoff succeeded but delivery did not.
+        // Keep advertising even after local handoff. The bounded startup
+        // grace expires if the peer never receives the authenticated offer.
         let mut first_offer = self.bootstrap_sender.is_some();
         if first_offer {
             self.control_active.store(true, Ordering::Release);
@@ -1202,8 +1238,12 @@ impl MediaRoutes {
                     ),
                 )
                 .await;
-                if initial && matches!(handoff, Ok(Ok(()))) {
-                    continue;
+                if matches!(handoff, Ok(Ok(()))) {
+                    if initial {
+                        continue;
+                    }
+                } else {
+                    self.fallback_enabled[3].store(true, Ordering::Release);
                 }
             }
             for offer in self.advertisement_offers(offer) {
@@ -1459,7 +1499,7 @@ mod tests {
         for plane in [Primary, Screen, Control] {
             assert_eq!(private_queue_deadline(plane, deadline, start), deadline);
         }
-        let limit = start + Duration::from_millis(300);
+        let limit = start + Duration::from_millis(450);
         assert_eq!(private_queue_deadline(Secondary, deadline, start), limit);
         assert_eq!(
             private_queue_deadline(Secondary, deadline, deadline - Duration::from_millis(1)),
@@ -1566,6 +1606,28 @@ mod tests {
         assert!(budget.admit(3, retry, false));
         assert!(!budget.admit(3, retry, true));
         assert_eq!(BOOTSTRAP_MAX_BYTES, 382);
+    }
+
+    #[tokio::test]
+    async fn private_bootstrap_grace_is_bounded_and_plane_local() {
+        let cipher =
+            Arc::new(crate::media::cipher_for_test(&[0xc1; 32], &[1; 32], &[2; 32]).unwrap());
+        let (_dir, mut runtime, routes) = fixture([0xc1; 32], 1, cipher).await;
+        let now = tokio::time::Instant::now();
+        assert!(!routes.awaiting_private_route_at(0, now));
+        routes.private_start.set(now).unwrap();
+        assert!(routes.awaiting_private_route_at(3, now));
+        let later = now + Duration::from_secs(5);
+        assert!(!routes.awaiting_private_route_at(3, later));
+        assert!(routes.awaiting_private_route_at(1, later));
+        assert!(!routes.awaiting_private_route_at(1, now + Duration::from_secs(9)));
+        routes.fallback_enabled[1].store(true, Ordering::Release);
+        assert!(!routes.awaiting_private_route_at(1, now));
+        assert!(routes.awaiting_private_route_at(0, now));
+        routes.repair();
+        assert!(!routes.awaiting_private_route_at(0, now));
+        routes.stop();
+        runtime.stop().await.unwrap();
     }
 
     #[tokio::test]

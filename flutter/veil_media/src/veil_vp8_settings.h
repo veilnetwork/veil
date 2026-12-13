@@ -10,7 +10,7 @@
 
 namespace veil_media {
 
-inline webrtc::VideoCodecVP8 vp8_codec_settings() {
+inline webrtc::VideoCodecVP8 vp8_codec_settings(double group_fps = 0) {
   auto vp8 = webrtc::VideoEncoder::GetDefaultVp8Settings();
 #if defined(__ANDROID__)
   // Camera2 already applies ISP noise reduction; avoid a second software pass.
@@ -18,19 +18,22 @@ inline webrtc::VideoCodecVP8 vp8_codec_settings() {
 #endif
   // NACK repairs ordinary loss. A 60-frame interval repeatedly burst into the
   // uplink; 240 frames retains recovery without a full intra-frame every 2 s.
-  vp8.keyFrameInterval = 240;
+  // In low-cadence rooms one lost reference can otherwise block a listener
+  // for minutes when its PLI is lost. Count encoded frames, never add frames.
+  vp8.keyFrameInterval = group_fps > 0 && group_fps <= 1 ? 3 :
+                         group_fps > 1 && group_fps <= 2 ? 6 : 240;
   // QualityScaler needs both this permission and codec frame dropping. The
   // default VP8 settings disable scaling even with MAINTAIN_FRAMERATE.
   vp8.automaticResizeOn = true;
   return vp8;
 }
 
-inline webrtc::VideoEncoderConfig vp8_encoder_config() {
+inline webrtc::VideoEncoderConfig vp8_encoder_config(double group_fps = 0) {
   webrtc::VideoEncoderConfig config;
   config.codec_type = webrtc::kVideoCodecVP8;
   config.video_format = webrtc::SdpVideoFormat::VP8();
   config.encoder_specific_settings = webrtc::make_ref_counted<
-      webrtc::VideoEncoderConfig::Vp8EncoderSpecificSettings>(vp8_codec_settings());
+      webrtc::VideoEncoderConfig::Vp8EncoderSpecificSettings>(vp8_codec_settings(group_fps));
   config.content_type = webrtc::VideoEncoderConfig::ContentType::kRealtimeVideo;
   config.number_of_streams = 1;
   // Let the codec shed over-budget input before packetization, then request

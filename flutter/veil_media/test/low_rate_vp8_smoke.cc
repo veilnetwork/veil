@@ -34,6 +34,13 @@ int main() {
   codec.SetFrameDropEnabled(config.frame_drop_enabled);
   config.encoder_specific_settings->FillEncoderSpecificSettings(&codec);
   require(codec.VP8()->keyFrameInterval == 240, "periodic keyframe recovery changed");
+  require(veil_media::vp8_codec_settings(30).keyFrameInterval == 240,
+          "fast group streams should not burst");
+  require(veil_media::vp8_codec_settings(2).keyFrameInterval == 6,
+          "two-fps room refresh interval");
+  const auto group = veil_media::vp8_encoder_config(1);
+  group.encoder_specific_settings->FillEncoderSpecificSettings(&codec);
+  require(codec.VP8()->keyFrameInterval == 3, "sparse group refresh interval");
   webrtc::VideoEncoder::Settings settings(webrtc::VideoEncoder::Capabilities(false), 2, 1000);
   require(encoder->InitEncode(&codec, settings) == 0, "real low-rate VP8 initialization failed");
   const auto info = encoder->GetEncoderInfo();

@@ -26,6 +26,7 @@
 #include "modules/rtp_rtcp/source/rtp_header_extensions.h"
 #include "modules/rtp_rtcp/source/ntp_time_util.h"
 #include "modules/rtp_rtcp/source/rtcp_packet/common_header.h"
+#include "modules/rtp_rtcp/source/rtcp_packet/nack.h"
 #include "modules/rtp_rtcp/source/rtcp_packet/receiver_report.h"
 #include "modules/rtp_rtcp/source/rtcp_packet/sender_report.h"
 #include "modules/rtp_rtcp/source/rtcp_packet/transport_feedback.h"
@@ -987,6 +988,18 @@ void VeilTransportShim::DeliverOnNetworkThread(
     foreign_remb_blocks_[secondary ? 1 : 0].fetch_add(
         filtered.foreign_remb_blocks, std::memory_order_relaxed);
     if (filtered.bytes.empty()) return;
+    if (secondary && group_nacks_) {
+      for (size_t pos = 0; pos < filtered.bytes.size();) {
+        webrtc::rtcp::CommonHeader block;
+        if (!block.Parse(filtered.bytes.data() + pos, filtered.bytes.size() - pos)) break;
+        pos += block.packet_size();
+        if (block.type() != 205 || block.count() != webrtc::rtcp::Nack::kFeedbackMessageType)
+          continue;
+        webrtc::rtcp::Nack nack;
+        if (nack.Parse(block) && nack.media_ssrc() == local_video_ssrc_.load())
+          group_nacks_->Request(veil_chan_.load(), nack.packet_ids(), arrived_us);
+      }
+    }
     if (!secondary) ObserveReceiverFeedback(filtered.bytes, arrived_us);
     else if (audio_ingress_diagnostics_)
       video_loss_trace_.Rtcp(filtered.bytes, 'd', webrtc::TimeMicros(), 0);

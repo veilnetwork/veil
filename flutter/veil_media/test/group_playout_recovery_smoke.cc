@@ -137,6 +137,43 @@ int main(int argc, char** argv) {
   assert(!retries.Recent(retry, 99));
   packet[7]++;
   assert(!retries.Recent(retries.Key(packet, false), 101));
+  veil_media::GroupVideoNacks nacks;
+  nacks.Add(1);
+  nacks.Add(2);
+  std::array<uint16_t, 1> lost{0};
+  auto targets = [&](int64_t now) {
+    std::vector<uint64_t> channels{1, 2};
+    nacks.Select(channels, retry, now);
+    return channels;
+  };
+  nacks.Request(3, lost, 1);
+  assert(targets(2).size() == 2);
+  nacks.Request(1, lost, 10);
+  assert(targets(11) == std::vector<uint64_t>{1});
+  assert(targets(12) == std::vector<uint64_t>{1});  // Local send refused.
+  nacks.Accepted(1, retry, 13);
+  nacks.Request(2, lost, 200'000);
+  assert(targets(200'001) == std::vector<uint64_t>{2});
+  nacks.Request(1, lost, 200'002);
+  assert(targets(200'003).size() == 2);
+  nacks.Accepted(1, retry, 200'004);
+  nacks.Accepted(2, retry, 200'005);
+  assert(targets(400'000).empty());
+  nacks.Request(1, lost, 400'001);
+  nacks.Accepted(1, retry, 400'002);
+  nacks.Request(1, lost, 600'000);
+  assert(targets(600'001).empty());
+  assert(targets(1'700'000).size() == 2);
+  nacks.Remove(1);
+  assert(targets(1'700'001) == std::vector<uint64_t>{2});
+  veil_media::GroupVideoRecovery loss;
+  assert(!loss.Observe(0, 100, 1, 5));
+  assert(!loss.Observe(500'000, 101, 1, 6));
+  assert(!loss.Observe(1'500'000, 101, 1, 7));  // Silence.
+  assert(loss.Observe(1'600'000, 102, 1, 7));
+  assert(!loss.Observe(3'200'000, 103, 1, 8));  // Backoff.
+  assert(!loss.Observe(3'300'000, 104, 2, 8));  // Recovered.
+  assert(!loss.Observe(5'000'000, 105, 2, 8));
   veil_media::GroupVideoRecovery startup;
   assert(!startup.Observe(0, 0, 0));
   assert(!startup.Observe(10'000'000, 1, 0));

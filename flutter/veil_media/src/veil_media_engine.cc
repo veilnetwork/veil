@@ -411,7 +411,7 @@ class GroupFanoutTransport : public webrtc::Transport {
     if (std::find(channels_.begin(), channels_.end(), chan) == channels_.end()) {
       channels_.push_back(chan);
       ++membership_epoch_;
-      retries_ = {};
+      nacks->Add(chan);
     }
   }
 
@@ -422,7 +422,7 @@ class GroupFanoutTransport : public webrtc::Transport {
                     channels_.end());
     if (channels_.size() != before) {
       ++membership_epoch_;
-      retries_ = {};
+      nacks->Remove(chan);
     }
   }
 
@@ -439,14 +439,9 @@ class GroupFanoutTransport : public webrtc::Transport {
     // Snapshot under a short lock; video/RTCP sends must not hold audio here.
     // A removed/closed handle rejects a late already-selected send in Veil.
     const auto retry = veil_media::GroupVideoRetries::Key(packet, options.is_media);
-    uint64_t epoch = 0;
-    const auto channels = Snapshot(&epoch);
-    if (retry && channels.size() > 1) {
-      std::lock_guard<std::mutex> lock(mu_);
-      if (epoch == membership_epoch_ && retries_.Recent(retry, webrtc::TimeMicros()))
-        return false;  // No packet sent, no transport feedback expected.
-    }
-    bool all = true;
+    auto channels = Snapshot();
+    if (retry) nacks->Select(channels, retry, webrtc::TimeMicros());
+    if (channels.empty()) return false;
     veil_media::RememberVideoLossPacket(*video_history_, packet, video_ssrc_, webrtc::TimeMicros());
     bool any = false;
     bool admitted_frame_marker = false;
@@ -455,7 +450,7 @@ class GroupFanoutTransport : public webrtc::Transport {
       const bool video = video_stats_.mark_attempt(packet, video_ssrc_, began_ns, 96);
       const int rc = veil_media_send_datagram(chan, packet.data(), packet.size());
       const bool sent = rc == 0;
-      all = all && sent;
+      if (retry && sent) nacks->Accepted(chan, retry, began_ns / 1000);
       if (video) {
         video_stats_.mark_result(began_ns, webrtc::TimeMicros() * 1000,
                                  sent, options.is_media);
@@ -470,10 +465,6 @@ class GroupFanoutTransport : public webrtc::Transport {
       if (!sent && !veil_media::IsSecondaryInboundRtp(packet))
         audio_drops_.fetch_add(1, std::memory_order_relaxed);
       any = sent || any;
-    }
-    if (retry && all && channels.size() > 1) {
-      std::lock_guard<std::mutex> lock(mu_);
-      if (epoch == membership_epoch_) retries_.Record(retry, webrtc::TimeMicros());
     }
     // Each original marker counts once, regardless of how many peers accepted it.
     if (admitted_frame_marker)
@@ -526,6 +517,9 @@ class GroupFanoutTransport : public webrtc::Transport {
   }
 
  public:
+  const std::shared_ptr<veil_media::GroupVideoNacks> nacks =
+      std::make_shared<veil_media::GroupVideoNacks>();
+
   void ResetVideoClock() {
     video_stats_.reset_payload_clock();
     video_history_->ResetRtpSequence();
@@ -559,7 +553,7 @@ class GroupFanoutTransport : public webrtc::Transport {
   std::mutex mu_;
   std::vector<uint64_t> channels_;
   uint64_t membership_epoch_ = 0;
-  veil_media::GroupVideoRetries retries_;
+
   veil_media::RembCadence video_remb_cadence_;
 };
 
@@ -2276,6 +2270,7 @@ int veil_media_group_engine_add_peer(VeilGroupMediaEngine* engine,
   peer->shim->SetLocalAudioSsrc(local_audio_ssrc);
   peer->shim->SetRemoteAudioSsrc(remote_ssrc);
   peer->shim->SetLocalVideoSsrc(local_video_ssrc);
+  peer->shim->SetGroupNacks(ws->fanout->nacks);
   peer->shim->Start();
   peer->video_sink = std::make_unique<VeilVideoSink>(remote_video_ssrc);
   ws->fanout->Add(veil_chan);
@@ -2647,7 +2642,7 @@ int veil_media_group_engine_start_video(VeilGroupMediaEngine* engine) {
       ws->video_frame_budget->SetProfile(bps);
       ws->video_call->SetClientBitratePreferences(
           veil_media::video_bitrate_settings(bps, true, true));
-      auto ec = veil_media::vp8_encoder_config();
+      auto ec = veil_media::vp8_encoder_config(initial_fps);
       ec.max_bitrate_bps = bps;
       webrtc::VideoStream layer;
       layer.active = true;
@@ -2748,7 +2743,7 @@ static int veil_media_group_engine_apply_video_budget(VeilGroupMediaEngine* engi
       return;
     }
     if (ws->video_target_bitrate_bps != bps || ws->video_max_fps.load() != fps) {
-      auto ec = veil_media::vp8_encoder_config();
+      auto ec = veil_media::vp8_encoder_config(fps);
       ec.max_bitrate_bps = bps;
       webrtc::VideoStream layer;
       layer.active = true;
@@ -2873,6 +2868,7 @@ char* veil_media_group_engine_get_stats(VeilGroupMediaEngine* engine) {
   int64_t group_loss_predecessor_us = 0;
   int group_loss_fraction = 0;
   bool first_concealment = false;
+  bool measured_concealment = false;
   int64_t video_persistent_loss_report_us = 0;
   int64_t peer_audio_recovery_report_us = 0;
   int64_t peer_audio_concealment_report_us = 0;
@@ -2910,6 +2906,9 @@ char* veil_media_group_engine_get_stats(VeilGroupMediaEngine* engine) {
     if (concealment > peer_audio_concealment_report_us) {
       peer_audio_concealment_report_us = concealment;
       first_concealment = concealment == entry.second->first_concealment_us;
+      // Preserve coverage of this exact listener when another participant
+      // has no fresh duration window. Never infer it from the room maximum.
+      measured_concealment = soft.supported && soft.samples > 0;
     }
     const auto playout = entry.second->shim->audio_playout_feedback();
     auto* peer = entry.second.get();
@@ -3088,7 +3087,8 @@ char* veil_media_group_engine_get_stats(VeilGroupMediaEngine* engine) {
             ",\"delivered\":" + std::to_string(frame.first) + "}";
 #endif
         if (peer->video_recovery.Observe(webrtc::TimeMicros(),
-                v.rtp_stats.packet_counter.payload_bytes, frame.first))
+                v.rtp_stats.packet_counter.payload_bytes, frame.first,
+                v.rtcp_packet_type_counts.nack_packets))
           peer->video_recv_stream->GenerateKeyFrame();
         peer->shim->SetLocalVideoDelivery(peer->video_ssrc,
             v.rtp_stats.packet_counter.payload_bytes, frame.first,
@@ -3185,6 +3185,7 @@ char* veil_media_group_engine_get_stats(VeilGroupMediaEngine* engine) {
   snapshot += ",\"video_rtcp_remb_coalesced_copies\":" +
               std::to_string(rtcp_send.video_remb_coalesced_copies);
   snapshot += ",\"audio_loss_report_us\":" + std::to_string(audio_loss_report_us) +
+              ",\"group_measured_concealment\":" + std::to_string(measured_concealment) +
               ",\"group_first_concealment\":" + std::to_string(first_concealment) +
               ",\"group_loss_fraction\":" + std::to_string(group_loss_fraction) +
               ",\"group_loss_predecessor_us\":" + std::to_string(group_loss_predecessor_us) +

@@ -52,6 +52,7 @@
 #include "veil_remb_cadence.h"
 #include "veil_video_loss_trace.h"
 #include "veil_video_delivery_feedback.h"
+#include "veil_group_video_recovery.h"
 
 namespace webrtc {
 class Call;
@@ -202,6 +203,7 @@ class VeilTransportShim : public webrtc::Transport {
   // before WebRTC's per-source cache overwrites one participant with another.
   void SetLocalAudioSsrc(uint32_t ssrc) { local_audio_ssrc_.store(ssrc); }
   RtcpFeedbackSnapshot audio_feedback() const;
+  void SetGroupNacks(std::shared_ptr<GroupVideoNacks> nacks) { group_nacks_ = std::move(nacks); }
   void SetLocalVideoSsrc(uint32_t ssrc) { local_video_ssrc_.store(ssrc); }
   RtcpFeedbackSnapshot video_feedback() const;
   void SetLocalVideoDelivery(uint32_t remote_ssrc, uint64_t bytes,
@@ -387,6 +389,7 @@ class VeilTransportShim : public webrtc::Transport {
   int64_t video_delivery_sent_us_ = 0;
   VideoLossPersistence video_loss_persistence_;
   std::shared_ptr<VideoPacketHistory> video_packet_history_;
+  std::shared_ptr<GroupVideoNacks> group_nacks_;
   VideoPayloadLoss video_payload_loss_;
   AudioPlayoutSnapshot audio_playout_feedback_;
   struct LocalAudioPlayout {
