@@ -34,10 +34,13 @@ impl BootstrapBudget {
             self.sent = 0;
             self.retry_at = None;
         }
-        if self
-            .retry_at
-            .is_some_and(|retry_at| peer_reached_primary || now < retry_at)
-        {
+        // An authenticated packet on this receive circuit proves that the
+        // peer learned our address. The in-call control lane still advertises
+        // every tick. Bootstrap each new revision once, even after delivery.
+        if self.sent > 0 && peer_reached_primary {
+            return false;
+        }
+        if self.retry_at.is_some_and(|retry_at| now < retry_at) {
             return false;
         }
         if self.sent < 4 {
@@ -470,6 +473,7 @@ async fn open_until_receive_repair<T>(
 pub(crate) struct MediaRoutes {
     peer: [u8; 32],
     channel: u64,
+    relay_offset: usize,
     cores: [CircuitCells; 4],
     cipher: Arc<crate::media::MediaCipher>,
     bootstrap_sender: Option<Arc<AppSender>>,
@@ -509,7 +513,12 @@ impl MediaRoutes {
         cipher: Arc<crate::media::MediaCipher>,
         bootstrap_sender: Option<Arc<AppSender>>,
     ) -> Arc<Self> {
+        use std::hash::BuildHasher;
+        // A local scheduling offset, never published or used for authentication.
+        let relay_offset =
+            std::collections::hash_map::RandomState::new().hash_one(channel) as usize;
         Arc::new(Self {
+            relay_offset,
             peer,
             channel,
             cores,
@@ -926,6 +935,7 @@ impl MediaRoutes {
             if repairing || !incoming.as_ref().is_some_and(PinnedRoute::is_live) {
                 let mut relays = core.services.local_published_rendezvous_relays();
                 retain_stream_circuit_relays(&core.services, &mut relays);
+                spread_receive_relays(&mut relays, self.relay_offset, i);
                 if repairing {
                     if generation != last_repair
                         && let Some(old) = &incoming
@@ -1064,6 +1074,17 @@ impl MediaRoutes {
                 }
             }
         }
+    }
+}
+
+// Published relays are sorted by ID. Starting at the same relay for every
+// participant and every plane exhausts the last hop's per-link circuit cap.
+// Vary the starting point per call leg and spread adjacent planes. Keep the
+// complete set and let the existing repair history take precedence.
+fn spread_receive_relays(relays: &mut [[u8; 32]], offset: usize, plane: usize) {
+    if relays.len() > 1 {
+        let start = (offset % relays.len() + plane) % relays.len();
+        relays.rotate_left(start);
     }
 }
 
@@ -1362,6 +1383,9 @@ mod tests {
         assert!(!budget.admit(1, retry, false));
         assert!(!budget.admit(1, retry + BOOTSTRAP_RETRY_AFTER, true));
         assert!(budget.admit(2, retry, true), "announce a new publication");
+        assert!(!budget.admit(2, retry, true));
+        assert!(budget.admit(3, retry, false));
+        assert!(!budget.admit(3, retry, true));
         assert_eq!(BOOTSTRAP_MAX_BYTES, 382);
     }
 
@@ -1678,4 +1702,21 @@ async fn healthy_private_candidate_can_win_while_preferred_relay_confirms() {
     .await;
     assert_eq!(winner, Some(2));
     assert!(start.elapsed() < CIRCUIT_CONFIRM_TIMEOUT);
+}
+
+#[cfg(test)]
+#[test]
+fn receive_planes_spread_first_attempts_without_losing_candidates() {
+    for n in 0..=6 {
+        let original: Vec<_> = (0..n).map(|id| [id; 32]).collect();
+        let mut first = HashSet::new();
+        for plane in 0..4 {
+            let mut candidates = original.clone();
+            spread_receive_relays(&mut candidates, usize::MAX, plane);
+            first.extend(candidates.first().copied());
+            candidates.sort_unstable();
+            assert_eq!(candidates, original);
+        }
+        assert_eq!(first.len(), original.len().min(4));
+    }
 }

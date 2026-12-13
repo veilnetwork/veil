@@ -1214,9 +1214,14 @@ async fn private_route_liveness_follows_its_datagram_carrier_not_reliable_mainte
         .hold_reliable_route_probes
         .store(true, Ordering::Release);
     let started = Instant::now();
+    // Pace against a fixed timeline. Relative sleeps accumulate scheduler
+    // rounding on Windows and can send fewer packets than the test requires.
+    let mut cadence = tokio::time::interval(Duration::from_millis(20));
+    cadence.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     let mut seq = 0;
     let mut received = [0usize; 2];
     while started.elapsed() < Duration::from_secs(16) {
+        cadence.tick().await;
         assert_eq!(send(ca.id, &packet(111, seq)), 0);
         assert_eq!(send(cc.id, &packet(111, seq)), 0);
         for (i, rx) in [&mut ca.rx, &mut cc.rx].into_iter().enumerate() {
@@ -1227,8 +1232,8 @@ async fn private_route_liveness_follows_its_datagram_carrier_not_reliable_mainte
             }
         }
         seq += 1;
-        tokio::time::sleep(Duration::from_millis(20)).await;
     }
+    let sent = seq;
     let healthy_a = ca.routes.outgoing_for_test().await;
     let healthy_c = cc.routes.outgoing_for_test().await;
     let fallback_a = ca.routes.send_paths_for_test().1[0] - before_a;
@@ -1266,7 +1271,7 @@ async fn private_route_liveness_follows_its_datagram_carrier_not_reliable_mainte
     drop((ca, cc));
     stand.stop().await;
     eprintln!(
-        "independent liveness: stable={stable} expired={expired} received={received:?} fallback={fallback_a}/{fallback_c} held_reliable={held}"
+        "independent liveness: stable={stable} expired={expired} sent={sent} received={received:?} fallback={fallback_a}/{fallback_c} held_reliable={held}"
     );
     assert!(
         received.into_iter().all(|n| n > 500),
