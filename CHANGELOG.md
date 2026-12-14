@@ -2,6 +2,13 @@
 
 ## Unreleased
 
+## v0.12.9 — 2026-12-14
+
+- Recover one-way conversations after device key rotation or restoration
+  of reserved send positions, including simultaneous connection attempts.
+- Confirm ambiguous session restarts with a device-bound challenge over
+  direct and relayed routes. Retry limits now use elapsed time.
+
 ## v0.12.8 — 2026-12-14
 
 - Synchronize the isolated filesystem test fixture with the released
