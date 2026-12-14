@@ -1227,6 +1227,24 @@ impl FrameDispatcher {
                 .note_ratchet_stage(Stage::FeedbackSignUnavailable, 1);
             return;
         };
+        self.send_recovery(
+            peer,
+            via,
+            veil_proto::RATCHET_UNOPENABLE_APP_ID,
+            auth.encode(),
+            time.earliest_unix,
+        );
+    }
+
+    fn send_recovery(
+        &self,
+        peer: [u8; 32],
+        via: NodeId,
+        app_id: [u8; 32],
+        payload: Vec<u8>,
+        created_at: u64,
+    ) {
+        use veil_proto::ipc::RatchetDiagnosticStage as Stage;
         let mut candidates = vec![peer];
         candidates.extend(rlock!(self.route_cache).lookup_all(&peer));
         let sent = self.session_tx_registry.as_ref().is_some_and(|reg| {
@@ -1235,12 +1253,13 @@ impl FrameDispatcher {
                 guard.send_to(
                     hop,
                     veil_proto::header::priority::INTERACTIVE,
-                    relayed_unopenable_frame(
+                    recovery_frame(
                         self.local_node_id,
                         peer,
                         *hop,
-                        &auth,
-                        time.earliest_unix,
+                        app_id,
+                        payload.clone(),
+                        created_at,
                     ),
                 )
             };
@@ -1269,7 +1288,7 @@ impl FrameDispatcher {
         self.logger.info(
             "delivery.ratchet.unopenable_reply",
             format!(
-                "signed recovery reply for {}; initial hop {}, admitted={sent}",
+                "authenticated recovery reply for {}; initial hop {}, admitted={sent}",
                 veil_util::bytes_to_hex(&peer[..4]),
                 veil_util::bytes_to_hex(&via.as_bytes()[..4]),
             ),
@@ -1991,6 +2010,10 @@ impl FrameDispatcher {
         // A signed "cannot open" reply is for the ratchet, never for an app.
         // Only the runtime can check its signature (it needs the replier's
         // identity document), so it goes to the verify task and nowhere else.
+        if envelope.app_id == veil_proto::e2e::RATCHET_RESTART_APP_ID {
+            self.handle_restart_challenge(&envelope.payload);
+            return TerminalAdmission::Complete;
+        }
         if envelope.app_id == veil_proto::RATCHET_UNOPENABLE_APP_ID {
             self.enqueue_relayed_unopenable(&envelope.payload);
             return TerminalAdmission::Complete;
@@ -2415,6 +2438,21 @@ impl FrameDispatcher {
                         self.app_registry
                             .note_ratchet_stage(Stage::PrologueRefused, 1);
                         self.warm_ratchet_sender(ratchet_peer, &envelope.payload);
+                        if let Some(challenge) = ratchet
+                            .store
+                            .restart_challenge(ratchet_peer, &envelope.payload)
+                            && self.unopenable_reply_due(envelope.sender_node_id)
+                        {
+                            self.app_registry
+                                .note_ratchet_stage(Stage::FeedbackAttempted, 1);
+                            self.send_recovery(
+                                envelope.sender_node_id,
+                                arrived_from,
+                                veil_proto::e2e::RATCHET_RESTART_APP_ID,
+                                challenge,
+                                now_unix,
+                            );
+                        }
                     }
                     // Not a peer protocol violation: a conversation whose state
                     // the host has not restored yet, or a device of ours the
@@ -3017,11 +3055,30 @@ fn encode_recursive_relay_frame(
 /// to `next_hop` for relaying. An ordinary unsealed envelope: the signature
 /// inside is the whole of its authenticity, and the reserved `app_id` outside
 /// is only what lets the recipient route it without opening anything.
+#[cfg(test)]
 pub(crate) fn relayed_unopenable_frame(
     local_node_id: [u8; 32],
     peer: [u8; 32],
     next_hop: [u8; 32],
     auth: &veil_proto::AuthAppDeliver,
+    created_at: u64,
+) -> Vec<u8> {
+    recovery_frame(
+        local_node_id,
+        peer,
+        next_hop,
+        veil_proto::RATCHET_UNOPENABLE_APP_ID,
+        auth.encode(),
+        created_at,
+    )
+}
+
+fn recovery_frame(
+    local_node_id: [u8; 32],
+    peer: [u8; 32],
+    next_hop: [u8; 32],
+    app_id: [u8; 32],
+    payload: Vec<u8>,
     created_at: u64,
 ) -> Vec<u8> {
     use rand_core::RngCore;
@@ -3033,12 +3090,12 @@ pub(crate) fn relayed_unopenable_frame(
             recipient: veil_proto::recipient::Recipient::any(peer),
             sender_node_id: local_node_id,
             src_app_id: [0u8; 32],
-            app_id: veil_proto::RATCHET_UNOPENABLE_APP_ID,
+            app_id,
             endpoint_id: 0,
             content_id,
             created_at,
             ttl_secs: 30,
-            payload: auth.encode(),
+            payload,
             trace_id: 0,
             require_ack: false,
         },
@@ -7545,6 +7602,102 @@ mod ratchet_terminal_tests {
     }
 
     #[test]
+    fn restart_challenge_roundtrip_direct_and_relay() {
+        use veil_proto::family::AppMsg;
+        use veil_session::SessionTxRegistry;
+        for direct in [true, false] {
+            let (alice, bob) = (party(ALICE, 0x33), party(BOB, 0x44));
+            learn(&alice, &bob);
+            learn(&bob, &alice);
+            let send = |from: &Party, when: u64| {
+                from.runtime
+                    .seal_for(
+                        veil_e2e::PeerRatchetKeys {
+                            node_id: &BOB,
+                            instance_id: &bob.instance_id,
+                            mlkem_ek: &bob.ring.current_ek(),
+                            ratchet_pk: &bob.ring.current_ratchet_pk(),
+                            authorized_until_unix: u64::MAX,
+                        },
+                        b"retry",
+                        when,
+                    )
+                    .unwrap()
+                    .0
+            };
+            let now = veil_util::unix_secs_now_u64();
+            let original = send(&alice, now);
+            bob.runtime.open_payload(&ALICE, &original, now).unwrap();
+            let restarted = party(ALICE, 0x33);
+            learn(&restarted, &bob);
+            let (mut receiver, _h, mut inbox) = dispatcher_for(&bob);
+            let (sender, _h2, mut other) = dispatcher_for(&restarted);
+            let reg = Arc::new(RwLock::new(SessionTxRegistry::new()));
+            let mut out = reg.write().unwrap().register(RELAY);
+            receiver.session_tx_registry = Some(reg);
+            let deliver = |data: Vec<u8>, id: u8| {
+                if direct {
+                    let body = veil_proto::app::AppSendPayload {
+                        src_app_id: [0xA1; 32],
+                        app_id: APP,
+                        endpoint_id: ENDPOINT,
+                        data: veil_bufpool::pooled_shared_from_vec(data),
+                    }
+                    .encode();
+                    let mut hdr =
+                        FrameHeader::new(FrameFamily::App as u8, AppMsg::AppSendSealed as u16);
+                    hdr.body_len = body.len() as u32;
+                    receiver.dispatch(&hdr, &body, NodeId::from(ALICE))
+                } else {
+                    let (h, b) = forward_frame([id; 32], data);
+                    receiver.dispatch(&h, &b, NodeId::from(RELAY))
+                }
+            };
+            let result = deliver(send(&restarted, now - 3600), 1);
+            assert!(take(&mut inbox).is_none());
+            let bytes = if direct {
+                let DispatchResult::Response(bytes) = result else {
+                    panic!("missing direct challenge")
+                };
+                bytes
+            } else {
+                out.try_recv()
+                    .expect("missing relayed challenge")
+                    .1
+                    .to_vec()
+            };
+            let header = veil_proto::codec::decode_header(&bytes).unwrap();
+            let body = &bytes[veil_proto::header::HEADER_SIZE..];
+            // Forwarding overwrites only the next hop.
+            if direct {
+                assert_eq!(header.msg_type, AppMsg::AppSend as u16);
+                sender.dispatch(&header, body, NodeId::from(BOB));
+            } else {
+                let mut fwd = ForwardPayload::decode(body).unwrap();
+                assert_eq!(fwd.envelope.app_id, veil_proto::e2e::RATCHET_RESTART_APP_ID);
+                fwd.next_hop_node_id = ALICE;
+                sender.dispatch(&header, &fwd.encode(), NodeId::from(RELAY));
+            }
+            assert!(take(&mut other).is_none());
+            let proof = send(&restarted, now - 3599);
+            assert_eq!(proof[2], 2);
+            deliver(proof.clone(), 2);
+            assert_eq!(take(&mut inbox).unwrap().2, b"retry");
+            deliver(proof, 3);
+            assert!(take(&mut inbox).is_none());
+            let receipt = seal(&bob, &restarted, b"ok");
+            assert_eq!(
+                restarted
+                    .runtime
+                    .open_payload(&BOB, &receipt, now)
+                    .unwrap()
+                    .plaintext,
+                b"ok"
+            );
+        }
+    }
+
+    #[test]
     fn rotated_sender_key_requests_repair_without_delivery_or_ack() {
         use veil_proto::delivery::ForwardPayload;
         use veil_proto::family::AppMsg;
@@ -7702,14 +7855,44 @@ mod ratchet_terminal_tests {
                         [0x70 + index as u8 * 16 + i; 32],
                         replay.clone(),
                     );
-                    if direct {
-                        assert!(
-                            matches!(result, crate::DispatchResult::NoResponse),
-                            "direct replay caused reset"
-                        );
-                    }
                     assert!(take(&mut rx).is_none());
-                    assert!(relay_rx.try_recv().is_err(), "replay caused a reset reply");
+                    // V3 snapshots lack the accepted prologue. A replay can
+                    // elicit a challenge, never a reset or a valid response.
+                    let challenge = if direct {
+                        assert!(relay_rx.try_recv().is_err());
+                        match result {
+                            DispatchResult::NoResponse => None,
+                            DispatchResult::Response(bytes) => {
+                                let hdr = veil_proto::codec::decode_header(&bytes).unwrap();
+                                assert_eq!(
+                                    hdr.msg_type,
+                                    veil_proto::family::AppMsg::AppSend as u16
+                                );
+                                let msg = veil_proto::app::AppSendPayload::decode(
+                                    &bytes[veil_proto::header::HEADER_SIZE..],
+                                )
+                                .unwrap();
+                                assert_eq!(msg.app_id, veil_proto::e2e::RATCHET_RESTART_APP_ID);
+                                Some(msg.data.to_vec())
+                            }
+                            _ => panic!("invalid response to replay"),
+                        }
+                    } else {
+                        relay_rx.try_recv().ok().map(|(_, bytes)| {
+                            let fwd =
+                                ForwardPayload::decode(&bytes[veil_proto::header::HEADER_SIZE..])
+                                    .unwrap();
+                            assert_eq!(
+                                fwd.envelope.app_id,
+                                veil_proto::e2e::RATCHET_RESTART_APP_ID
+                            );
+                            fwd.envelope.payload
+                        })
+                    };
+                    if let Some(wire) = challenge {
+                        assert!(restore && certificates && index == 0 && i == 0);
+                        assert!(!alice.runtime.store.accept_restart_challenge(&wire));
+                    }
                 }
             }
             assert_eq!(resets.load(std::sync::atomic::Ordering::Relaxed), 0);

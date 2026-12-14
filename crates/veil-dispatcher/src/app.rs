@@ -160,6 +160,28 @@ impl FrameDispatcher {
         }
     }
 
+    pub(crate) fn handle_restart_challenge(&self, challenge: &[u8]) {
+        use veil_proto::ipc::RatchetDiagnosticStage as Stage;
+        self.app_registry
+            .note_ratchet_stage(Stage::FeedbackArrived, 1);
+        if self
+            .crypto
+            .ratchet
+            .as_ref()
+            .is_some_and(|r| r.store.accept_restart_challenge(challenge))
+        {
+            self.app_registry
+                .note_ratchet_stage(Stage::FeedbackApplied, 1);
+            self.logger.info(
+                "app.ratchet.restart_challenge",
+                "verified challenge for next sealed retry",
+            );
+        } else {
+            self.app_registry
+                .note_ratchet_stage(Stage::FeedbackSuppressed, 1);
+        }
+    }
+
     /// Request bounded certificate verification, never authorize from a claim.
     pub(crate) fn warm_ratchet_sender(&self, sender: [u8; 32], payload: &[u8]) {
         let Some((instance, _)) = veil_e2e::payload_instances(payload) else {
@@ -433,6 +455,10 @@ impl FrameDispatcher {
                     Ok(p) => p,
                     Err(e) => return DispatchResult::Violation(format!("bad AppSend: {e}")),
                 };
+                if payload.app_id == veil_proto::e2e::RATCHET_RESTART_APP_ID {
+                    self.handle_restart_challenge(&payload.data);
+                    return DispatchResult::NoResponse;
+                }
                 // Use the session node_id as src_node_id so the recipient can
                 // reply correctly. That id came from the authenticated OVL1
                 // session this frame arrived on, not from the frame body, so
@@ -636,6 +662,29 @@ impl FrameDispatcher {
                         // holds, never starting over (owner's decision 1a,
                         // 2026-09-23). Rate-limited per peer, see
                         // `unopenable_replied`.
+                        if matches!(e, veil_e2e::RatchetSpliceError::PrologueRefused(_))
+                            && let Some(challenge) =
+                                ratchet.store.restart_challenge(sender, &payload.data)
+                            && self.unopenable_reply_due(sender)
+                        {
+                            self.app_registry.note_ratchet_stage(
+                                veil_proto::ipc::RatchetDiagnosticStage::FeedbackAttempted,
+                                1,
+                            );
+                            let body = AppSendPayload {
+                                src_app_id: [0; 32],
+                                app_id: veil_proto::e2e::RATCHET_RESTART_APP_ID,
+                                endpoint_id: 0,
+                                data: veil_bufpool::pooled_shared_from_vec(challenge),
+                            }
+                            .encode();
+                            return DispatchResult::Response(crate::encode_response(
+                                header,
+                                FrameFamily::App as u8,
+                                AppMsg::AppSend as u16,
+                                &body,
+                            ));
+                        }
                         if ratchet_failure_warrants_reply(&e) && self.unopenable_reply_due(sender) {
                             return DispatchResult::Response(crate::encode_response(
                                 header,

@@ -100,6 +100,8 @@ pub const RATCHET_E2E_MARKER: u8 = 0xE5;
 /// the session itself names the peer. A relay names nobody, so the relayed
 /// reply is signed or a stranger could keep any pair re-keying.
 pub const RATCHET_UNOPENABLE_APP_ID: [u8; 32] = *b"veil.ratchet.unopenable.reply.v1";
+/// Per-frame MAC authenticated restart challenge. Never delivered to an app.
+pub const RATCHET_RESTART_APP_ID: [u8; 32] = *b"veil.ratchet.restart.challenge.1";
 
 /// E2E encryption envelope placed inside `DeliveryEnvelope.payload`.
 ///

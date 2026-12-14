@@ -503,15 +503,13 @@ struct Entry {
     /// has opened yet. Persisted: a replayed prologue after our restart must
     /// meet the same bar as before it.
     ///
-    /// A prologue may unseat a proven conversation only if it was sealed after
-    /// this. A peer that lost its state and started over did so after the last
-    /// thing it sent us; a recording of how it started before did not. Both
-    /// sides of the comparison are the peer's own clock, so ours being wrong
-    /// changes nothing.
+    /// Legacy timestamp fast path. LIVE_PROOF_ONLY disallows calendar-based
+    /// displacement after a clock discontinuity, including after restore.
     peer_sent_at: u64,
     /// When a prologue was last allowed to try unseating this conversation
     /// ([`DISPLACE_TRY_INTERVAL_SECS`]). In memory only.
-    last_displace_try: u64,
+    last_displace_try: Option<std::time::Instant>,
+    recovery: recovery::Recovery,
 }
 
 impl Entry {
@@ -637,10 +635,13 @@ impl Entry {
             ..
         } = *context;
         self.pending_prologue = None;
+        self.recovery = Default::default();
         self.frame_failures = 0;
-        if let Some(t) = sent_at(plaintext, now_unix) {
-            self.peer_sent_at = self.peer_sent_at.max(t);
-        }
+        // An answer counts for routing even with an unusable timestamp.
+        // Never let an out-of-range timestamp become "fresh" on later replay.
+        self.peer_sent_at = self
+            .peer_sent_at
+            .max(sent_at(plaintext, now_unix).unwrap_or(LIVE_PROOF_ONLY));
         if announces_tree(plaintext, now_unix) {
             self.session.note_peer_supports_tree();
         }
@@ -900,12 +901,14 @@ impl Entry {
             frame_failures: 0,
             accepted_prologue,
             peer_sent_at,
-            last_displace_try: 0,
+            last_displace_try: None,
+            recovery: Default::default(),
         })
     }
 }
 
 mod host_publication;
+mod recovery;
 use host_publication::HostPublication;
 pub use host_publication::{HostPublicationError, HostPublicationState};
 
@@ -1517,10 +1520,10 @@ pub const SENT_AT_LEN: usize = 8;
 /// Before this, a stamp is not a stamp but random bytes from an older sender
 /// (2020-09-13).
 const SENT_AT_FLOOR: u64 = 1_600_000_000;
+const LIVE_PROOF_ONLY: u64 = u64::MAX;
 
-/// How far ahead of our clock a peer's may run and still be believed. A week
-/// covers any clock a person leaves wrong; past it the value is read as the
-/// random bytes of an older sender, and an ordinary 64-bit random value lands
+/// Limit for the legacy fast path. Outside it, require a live proof for
+/// replacement. Older senders put random bytes here. A random value lands
 /// inside `[floor, now + week]` with odds of about 1 in 10^11.
 const SENT_AT_MAX_AHEAD_SECS: u64 = 7 * 24 * 60 * 60;
 
@@ -1684,7 +1687,7 @@ fn seal_inner(
         peer_node_id: *peer.node_id,
         peer_instance_id: *peer.instance_id,
     };
-    let ad = associated_data(
+    let mut ad = associated_data(
         &me.local_node_id,
         &me.local_instance_id,
         peer.node_id,
@@ -1785,6 +1788,13 @@ fn seal_inner(
     }
     let (kind, blob) = match g.entries.get_mut(&key) {
         Some(entry) => {
+            let echo = entry
+                .pending_prologue
+                .as_ref()
+                .and_then(|_| entry.recovery.echo());
+            if let Some(n) = echo {
+                recovery::bind(&mut ad, &n);
+            }
             let frame = entry.session.encrypt(plaintext, &ad)?;
             entry.last_used_at = now_unix;
             match &entry.pending_prologue {
@@ -1793,9 +1803,20 @@ fn seal_inner(
                 // responder derives the same root from it and the ratchet's
                 // skipped-key handling covers whichever frames were lost.
                 Some(prologue) => {
-                    let mut blob = prologue.clone();
+                    let mut blob = Vec::new();
+                    if let Some(n) = echo {
+                        blob.extend_from_slice(&n);
+                    }
+                    blob.extend_from_slice(prologue);
                     blob.extend_from_slice(&frame);
-                    (KIND_PROLOGUE, blob)
+                    (
+                        if echo.is_some() {
+                            recovery::CONFIRM
+                        } else {
+                            KIND_PROLOGUE
+                        },
+                        blob,
+                    )
                 }
                 None => (KIND_FRAME, frame),
             }
@@ -1848,12 +1869,20 @@ fn seal_inner(
                     accepted_prologue: None,
                     // Nothing of theirs has opened on it yet.
                     peer_sent_at: 0,
-                    last_displace_try: 0,
+                    last_displace_try: None,
+                    recovery: Default::default(),
                 },
             );
             (KIND_PROLOGUE, blob)
         }
     };
+    if kind != KIND_FRAME {
+        g.entries
+            .get_mut(&key)
+            .unwrap()
+            .recovery
+            .remember(plaintext);
+    }
     g.commit_change(key);
     if fresh {
         let Inner {
@@ -2045,7 +2074,18 @@ fn open_inner(
     if payload[1] != RATCHET_PAYLOAD_V1 {
         return Err(RatchetSpliceError::UnsupportedVersion(payload[1]));
     }
-    let kind = payload[2];
+    let (kind, confirmation, blob) = if payload[2] == recovery::CONFIRM {
+        let (nonce, blob) = payload[HEADER_LEN..]
+            .split_at_checked(16)
+            .ok_or(RatchetSpliceError::Malformed("short restart proof"))?;
+        (
+            KIND_PROLOGUE,
+            Some(<[u8; 16]>::try_from(nonce).unwrap()),
+            blob,
+        )
+    } else {
+        (payload[2], None, &payload[HEADER_LEN..])
+    };
     let mut sender_instance_id = [0u8; 16];
     sender_instance_id.copy_from_slice(&payload[3..19]);
     let mut recipient_instance_id = [0u8; 16];
@@ -2053,19 +2093,21 @@ fn open_inner(
     if recipient_instance_id != me.local_instance_id {
         return Err(RatchetSpliceError::NotForThisDevice);
     }
-    let blob = &payload[HEADER_LEN..];
 
     let key = ConversationKey {
         local_instance_id: me.local_instance_id,
         peer_node_id: *sender_node_id,
         peer_instance_id: sender_instance_id,
     };
-    let ad = associated_data(
+    let mut ad = associated_data(
         sender_node_id,
         &sender_instance_id,
         &me.local_node_id,
         &me.local_instance_id,
     );
+    if let Some(n) = confirmation {
+        recovery::bind(&mut ad, &n);
+    }
     let held_context = HeldOpenContext {
         ad: &ad,
         kind,
@@ -2244,15 +2286,17 @@ fn open_inner(
                         && kind == KIND_PROLOGUE
                         && !is_replay_of_our_own
                         && proves_authorship
-                        && now_unix.saturating_sub(entry.last_displace_try)
-                            >= DISPLACE_TRY_INTERVAL_SECS;
+                        && (entry.recovery.try_once(confirmation, blob)
+                            || entry.last_displace_try.is_none_or(|at| {
+                                at.elapsed().as_secs() >= DISPLACE_TRY_INTERVAL_SECS
+                            }));
                     if may_try {
                         // Not counted yet: a peer that started over is not
                         // evidence of a wedge, and counting it first let its
                         // own restart wedge-drop the conversation and lose the
                         // message that would have let it in. Counted below if
                         // the answer is no.
-                        entry.last_displace_try = now_unix;
+                        entry.last_displace_try = Some(std::time::Instant::now());
                         only_to_ask_fresher = Some(RatchetSpliceError::Ratchet(e));
                     } else {
                         if kind == KIND_FRAME && count_frame_failure(entry) {
@@ -2321,10 +2365,8 @@ fn open_inner(
                 // Ask the store again. Another thread may have opened this
                 // conversation while the agreement above ran unlocked, and the
                 // same rule decides now as decided then: a conversation that is
-                // proven and answered is not overwritten. The message opened
-                // regardless, so it is genuine and still goes up — it is only
-                // the session that is dropped, in favour of the one already
-                // held.
+                // proven and answered is not overwritten without freshness
+                // evidence. A valid ciphertext alone can be a recording.
                 // Displacing an existing entry needs no room — the count does
                 // not move — so the quota is asked only when this would be a
                 // new conversation. A store with nothing droppable left simply
@@ -2355,7 +2397,24 @@ fn open_inner(
                     });
                 }
                 let sealed_at = sent_at(&plaintext, now_unix);
+                // Recheck the live challenge under the store lock after the
+                // expensive agreement. Never admit a recorded proof by time,
+                // or after its conversation was removed or restored.
+                let confirmed = authenticated
+                    && confirmation.is_some()
+                    && g.entries
+                        .get(&key)
+                        .is_some_and(|e| e.recovery.matches(confirmation, blob));
+                if confirmation.is_some() && !confirmed {
+                    if authenticated && let Some(held) = g.entries.get_mut(&key) {
+                        held.recovery.issue(key, payload, blob, &plaintext);
+                    }
+                    return Err(RatchetSpliceError::PrologueRefused(
+                        RatchetError::AuthFailed,
+                    ));
+                }
                 let admit = match g.entries.get(&key) {
+                    Some(_) if confirmed => Some(true),
                     // Replacing one we hold: allowed, and costs no room.
                     Some(e) if displaceable(e) => Some(true),
                     // A peer that started over, after everything it sent here.
@@ -2365,9 +2424,21 @@ fn open_inner(
                     // A conversation we do not have. This one has to fit.
                     None => Some(false),
                 };
-                if admit.is_none()
-                    && let Some(refusal) = only_to_ask_fresher
+                if !confirmed
+                    && authenticated
+                    && let Some(held) = g.entries.get_mut(&key)
+                    && (admit.is_none()
+                        || (held.pending_prologue.is_some()
+                            && held.peer_ik == peer_ik
+                            && held.crossed_receive.is_some()
+                            && !fresher(held, sealed_at)))
                 {
+                    held.recovery.issue(key, payload, blob, &plaintext);
+                }
+                if admit.is_none() {
+                    let refusal = only_to_ask_fresher.unwrap_or(
+                        RatchetSpliceError::PrologueRefused(RatchetError::AuthFailed),
+                    );
                     // Cryptographically valid but older than the held peer
                     // send time, including after restore. A recorded prologue
                     // must neither wedge this chain nor reset the sender's.
@@ -2389,27 +2460,41 @@ fn open_inner(
                         last_used_at: now_unix,
                         frame_failures: 0,
                         accepted_prologue: Some(blob[..PQXDH_PROLOGUE_LEN].to_vec()),
-                        peer_sent_at: sealed_at.unwrap_or(0),
-                        last_displace_try: 0,
+                        // After a confirmed clock discontinuity, only another live
+                        // proof may replace this root, even after persistence.
+                        peer_sent_at: if confirmed {
+                            LIVE_PROOF_ONLY
+                        } else {
+                            sealed_at.unwrap_or(LIVE_PROOF_ONLY)
+                        },
+                        last_displace_try: None,
+                        recovery: Default::default(),
                     };
                     let crossed = g.entries.get(&key).is_some_and(|e| {
                         proves_authorship && e.pending_prologue.is_some() && e.peer_ik == peer_ik
                     });
                     if crossed {
                         let mut held = g.entries.remove(&key).unwrap();
-                        if held.crossed_receive.is_some() && !fresher(&held, sealed_at) {
+                        if !confirmed
+                            && held.crossed_receive.is_some()
+                            && !fresher(&held, sealed_at)
+                        {
                             g.entries.insert(key, held);
                             return Err(RatchetSpliceError::PrologueRefused(
                                 RatchetError::AuthFailed,
                             ));
                         }
+                        // No outstanding offer survives a change of roots.
+                        held.recovery.clear_offer();
                         // Canonical initiator is a device tuple, so it also
                         // works for two devices belonging to the same node.
                         // Do not pin an old unanswered chain beyond the fresh
                         // responder's linear skip limit: that would block a
                         // one-way peer restart rather than heal it.
-                        let keep_local = (me.local_node_id, me.local_instance_id)
-                            < (*sender_node_id, sender_instance_id)
+                        // A live proof supersedes the older unanswered initiation.
+                        let keep_local = !confirmed
+                            && (me.local_node_id, me.local_instance_id)
+                                < (*sender_node_id, sender_instance_id)
                             && held
                                 .session
                                 .send_position()
@@ -2464,6 +2549,12 @@ fn open_inner(
                 }
             }
         }
+    }
+    // A corrupted confirmation must never trigger the legacy reset signal.
+    if confirmation.is_some() {
+        return Err(RatchetSpliceError::PrologueRefused(
+            RatchetError::AuthFailed,
+        ));
     }
     Err(first_err.unwrap_or(RatchetSpliceError::Ratchet(RatchetError::AuthFailed)))
 }
@@ -2985,7 +3076,7 @@ impl RatchetRuntime {
         // exact local instance and sending instance must match uniquely, and
         // open_payload still verifies the tag under that identity's keys.
         if payload[1] != RATCHET_PAYLOAD_V1
-            || !matches!(payload[2], KIND_FRAME | KIND_PROLOGUE)
+            || !matches!(payload[2], KIND_FRAME | KIND_PROLOGUE | recovery::CONFIRM)
             || self.identity()?.local_instance_id != recipient_instance
         {
             return None;
@@ -7371,7 +7462,16 @@ mod tests {
         // message would then get in as a stranger's would, which reads the
         // same from outside and is not the same thing.
         assert_eq!(b.store.len(), 1, "the conversation is still held");
-        // and is let in once the interval has passed.
+        // Simulate elapsed monotonic time independently of the wall clock.
+        b.store
+            .lock()
+            .entries
+            .values_mut()
+            .next()
+            .unwrap()
+            .last_displace_try = Some(
+            std::time::Instant::now() - std::time::Duration::from_secs(DISPLACE_TRY_INTERVAL_SECS),
+        );
         assert_eq!(
             open_at(
                 &b,
@@ -7583,5 +7683,140 @@ mod tests {
             "a tag without a believable stamp is an older sender's random key"
         );
         assert!(!announces_tree(&ack[..10], NOW), "too short to carry it");
+    }
+    #[test]
+    fn confirmed_restart_survives_skew_lost_reply_and_replay() {
+        for skew in [
+            -315360000i64,
+            -31536000,
+            -86400,
+            -3600,
+            -120,
+            0,
+            604801,
+            31536000,
+            315360000,
+        ] {
+            let (a, b) = (device(0x24), device(0x41));
+            let original = seal_at(&a, &b, b"original", NOW);
+            open_at(&b, &a, &original, NOW).unwrap();
+            let _lost = seal_at(&b, &a, b"lost", NOW + 1);
+            let seed = [0x76; DK_SEED_BYTES];
+            let (ek, _) = crate::keypair_from_dk_seed(&seed).unwrap();
+            a.ring
+                .rotate(1, seed, ek, MLKEM_SEED_MIN_OVERLAP_SECS)
+                .unwrap();
+            let t = NOW.saturating_add_signed(skew);
+            let first = seal_at(&a, &b, b"retry", t);
+            let key = b.store.keys()[0];
+            let before = b.store.export(&key).unwrap();
+            assert!(matches!(
+                open_at(&b, &a, &first, NOW),
+                Err(RatchetSpliceError::PrologueRefused(_))
+            ));
+            let challenge = b.store.restart_challenge(a.node_id, &first).unwrap();
+            assert!(b.store.restart_challenge(a.node_id, &first).is_none());
+            assert_eq!(b.store.export(&key).unwrap(), before);
+            let mut bad = challenge.clone();
+            bad[32] ^= 1;
+            assert!(!a.store.accept_restart_challenge(&bad));
+            assert!(a.store.accept_restart_challenge(&challenge));
+            assert!(!a.store.accept_restart_challenge(&challenge));
+            let retry = seal_at(&a, &b, b"retry", t + 1);
+            assert_eq!(retry[2], recovery::CONFIRM);
+            let mut altered = retry.clone();
+            altered[HEADER_LEN] ^= 1;
+            assert!(open_at(&b, &a, &altered, NOW - 3600).is_err());
+            assert_eq!(b.store.export(&key).unwrap(), before);
+            let result = open_at(&b, &a, &retry, NOW - 3600).unwrap();
+            assert!(result.authenticated);
+            assert_eq!(result.plaintext, b"retry");
+            let receipt = seal_at(&b, &a, b"ok", NOW - 3599);
+            assert_eq!(open_at(&a, &b, &receipt, t + 2).unwrap().plaintext, b"ok");
+            restore_device_conversation(&b, NOW + 10);
+            assert!(open_at(&b, &a, &retry, NOW + 11).is_err());
+            assert!(!a.store.accept_restart_challenge(&challenge));
+            let next = seal_at(&a, &b, b"settled", t + 3);
+            assert_eq!(next[2], KIND_FRAME);
+            assert_eq!(
+                open_at(&b, &a, &next, NOW + 12).unwrap().plaintext,
+                b"settled"
+            );
+        }
+    }
+
+    #[test]
+    fn lost_challenge_is_reissued_after_monotonic_interval_and_old_proof_cannot_reset() {
+        let (_old, b) = settled_pair(0x24);
+        let a = device(0x24);
+        let first = seal_at(&a, &b, b"retry", NOW - 3600);
+        assert!(open_at(&b, &a, &first, NOW).is_err());
+        let lost = b.store.restart_challenge(a.node_id, &first).unwrap();
+        let second = seal_at(&a, &b, b"retry", NOW - 3599);
+        assert!(open_at(&b, &a, &second, NOW + 10000).is_err());
+        assert!(b.store.restart_challenge(a.node_id, &second).is_none());
+        let key = b.store.keys()[0];
+        b.store
+            .lock()
+            .entries
+            .get_mut(&key)
+            .unwrap()
+            .last_displace_try = Some(
+            std::time::Instant::now() - std::time::Duration::from_secs(DISPLACE_TRY_INTERVAL_SECS),
+        );
+        assert!(open_at(&b, &a, &second, NOW - 3600).is_err());
+        let again = b.store.restart_challenge(a.node_id, &second).unwrap();
+        assert!(a.store.accept_restart_challenge(&again));
+        assert!(!a.store.accept_restart_challenge(&lost));
+        let proof = seal_at(&a, &b, b"retry", NOW - 3598);
+        restore_device_conversation(&b, NOW);
+        assert!(open_at(&b, &a, &proof, NOW).is_err());
+        let new = b.store.restart_challenge(a.node_id, &proof).unwrap();
+        assert!(a.store.accept_restart_challenge(&new));
+        let current = seal_at(&a, &b, b"retry", NOW - 3597);
+        assert_eq!(open_at(&b, &a, &current, NOW).unwrap().plaintext, b"retry");
+    }
+
+    #[test]
+    fn correcting_a_week_of_skew_does_not_make_an_accepted_prologue_fresh() {
+        let (a, b) = (device(0x24), device(0x41));
+        let future = NOW + 604801;
+        let old = seal_at(&a, &b, b"first", future);
+        assert!(open_at(&b, &a, &old, NOW).unwrap().authenticated);
+        let back = seal_at(&b, &a, b"receipt", NOW);
+        open_at(&a, &b, &back, future).unwrap();
+        restore_device_conversation(&b, future);
+        assert!(open_at(&b, &a, &old, future).is_err());
+        let next = seal_at(&a, &b, b"still live", future + 1);
+        assert_eq!(
+            open_at(&b, &a, &next, future + 1).unwrap().plaintext,
+            b"still live"
+        );
+    }
+
+    #[test]
+    fn confirmed_restart_answers_on_the_new_root_after_crossed_initiations() {
+        let (a, b) = (device(0x24), device(0x41));
+        seal_at(&a, &b, b"lost", NOW);
+        let incoming = seal_at(&b, &a, b"first", NOW + 1);
+        open_at(&a, &b, &incoming, NOW + 1).unwrap();
+        let restarted = device(0x41);
+        let request = seal_at(&restarted, &a, b"restart", NOW - 120);
+        assert!(open_at(&a, &restarted, &request, NOW + 2).is_err());
+        let challenge = a.store.restart_challenge(b.node_id, &request).unwrap();
+        assert!(restarted.store.accept_restart_challenge(&challenge));
+        let proof = seal_at(&restarted, &a, b"restart", NOW - 119);
+        assert!(
+            open_at(&a, &restarted, &proof, NOW + 3)
+                .unwrap()
+                .authenticated
+        );
+        let back = seal_at(&a, &restarted, b"answer", NOW + 4);
+        assert_eq!(back[2], KIND_FRAME);
+        assert_eq!(
+            open_at(&restarted, &a, &back, NOW - 118).unwrap().plaintext,
+            b"answer"
+        );
+        assert!(open_at(&a, &restarted, &proof, NOW + 5).is_err());
     }
 }
