@@ -119,6 +119,30 @@ impl Challenge {
         .then_some(Self(b))
     }
 
+    /// Convert a holder's lease to a *local* verification window. Its absolute
+    /// offset cancels out: only the signed duration can constrain the exchange.
+    /// Anchor before the probe, never at receipt. Round elapsed time outwards
+    /// so network delay, sleep, and fractional seconds cannot extend validity.
+    pub fn verification_window(
+        &self,
+        anchor: PublicationTimeInterval,
+        elapsed: std::time::Duration,
+    ) -> Option<PublicationTimeInterval> {
+        let start = u64::from_be_bytes(self.0[128..136].try_into().ok()?);
+        let end = u64::from_be_bytes(self.0[136..].try_into().ok()?);
+        let span = end.checked_sub(start)?;
+        let upper = elapsed
+            .as_secs()
+            .checked_add(u64::from(elapsed.subsec_nanos() != 0))?;
+        if span != LIFETIME || upper >= span || anchor.earliest_unix > anchor.latest_unix {
+            return None;
+        }
+        Some(PublicationTimeInterval {
+            earliest_unix: anchor.earliest_unix,
+            latest_unix: anchor.latest_unix.checked_add(upper)?,
+        })
+    }
+
     pub fn fingerprint(&self) -> [u8; 32] {
         *blake3::hash(&self.0).as_bytes()
     }

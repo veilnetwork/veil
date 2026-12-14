@@ -84,6 +84,32 @@ fn lease_keys(
     LeaseKeys { kem, relay }
 }
 
+const REFRESH: Duration = Duration::from_secs(1800);
+const RETRY_MIN: Duration = Duration::from_secs(30);
+
+/// Only retain failed targets from the last bounded placement. Recompute
+/// eligibility before retrying so a former holder never receives a probe.
+#[derive(Default)]
+struct Retry {
+    failed: Vec<[u8; 32]>,
+    delay: Duration,
+}
+
+impl Retry {
+    fn record(&mut self, peers: &[[u8; 32]], results: &[Option<()>]) {
+        self.failed = peers
+            .iter()
+            .zip(results)
+            .filter_map(|(peer, result)| result.is_none().then_some(*peer))
+            .collect();
+        self.delay = (self.delay * 2).clamp(RETRY_MIN, Duration::from_secs(600));
+    }
+
+    fn filter(&self, peers: &mut Vec<[u8; 32]>) {
+        peers.retain(|id| self.failed.contains(id));
+    }
+}
+
 impl NodeRuntime {
     pub(super) fn spawn_holder_leases(&self) -> Arc<tokio::sync::Notify> {
         let wake = Arc::new(tokio::sync::Notify::new());
@@ -98,11 +124,19 @@ impl NodeRuntime {
         let logger = self.logger.clone();
         let relay_pk = self.anonymity_x25519_pk();
         let handle = supervised_spawn(self.logger.clone(), "holder_leases", async move {
+            let mut retry = Retry::default();
+            let mut refresh = tokio::time::Instant::now() + REFRESH;
             loop {
-                tokio::select! {
+                let retry_only = tokio::select! {
+                    biased;
                     _=stop.changed()=>break,
-                    _=tokio::time::sleep(Duration::from_secs(1800))=>{},
-                    _=event.notified()=>{},
+                    _=event.notified()=>false,
+                    _=tokio::time::sleep_until(refresh)=>false,
+                    _=tokio::time::sleep(retry.delay.saturating_sub(RETRY_MIN)), if !retry.failed.is_empty()=>true,
+                };
+                if !retry_only {
+                    retry = Retry::default();
+                    refresh = tokio::time::Instant::now() + REFRESH;
                 }
                 // Coalesce bursts and give queued document STOREs a head start.
                 tokio::select! {
@@ -110,29 +144,35 @@ impl NodeRuntime {
                     _=tokio::time::sleep(Duration::from_secs(2))=>{},
                 }
                 let Some(identity) = cell.get() else {
+                    retry.failed.clear();
                     continue;
                 };
                 let key = IdentityDocument::dht_key(identity.node_id());
                 let digest = *blake3::hash(&identity.document.encode()).as_bytes();
-                let peers = crate::identity_local::publisher_dht::replication_targets(
+                let mut peers = crate::identity_local::publisher_dht::replication_targets(
                     &dispatcher.dht,
                     &registry,
                     dispatcher.local_node_id,
                     key,
                 );
+                if retry_only {
+                    retry.filter(&mut peers);
+                }
                 if peers.is_empty() {
+                    retry.failed.clear();
                     continue;
                 }
                 let keys = lease_keys(&dispatcher, &identity, relay_pk);
                 let total = peers.len();
-                let work = futures::future::join_all(peers.into_iter().map(|peer| {
+                let work = futures::future::join_all(peers.iter().copied().map(|peer| {
                     Self::renew_holder(&dispatcher, &registry, &cell, peer, key, digest, &keys)
                 }));
                 let results = tokio::select! {
                     _=stop.changed()=>break,
                     results=work=>results,
                 };
-                let confirmed = results.iter().flatten().count();
+                retry.record(&peers, &results);
+                let confirmed = total - retry.failed.len();
                 logger.debug(
                     "identity.holder_leases",
                     format!("offered={total} confirmed={confirmed}"),
@@ -140,7 +180,7 @@ impl NodeRuntime {
                 // Keep one pending notification across topology churn.
                 tokio::select! {
                     _=stop.changed()=>break,
-                    _=tokio::time::sleep(Duration::from_secs(30))=>{},
+                    _=tokio::time::sleep(RETRY_MIN)=>{},
                 }
             }
         });
@@ -158,7 +198,14 @@ impl NodeRuntime {
         keys: &LeaseKeys,
     ) -> Option<()> {
         let registration = veil_util::rlock!(registry).live_registration(&peer)?;
-        let deadline = tokio::time::Instant::now() + Duration::from_secs(4);
+        // The remote calendar is only a label on this holder's lease. Check
+        // our authorization across the entire local probe/ACK budget. Tokio
+        // timeouts alone can miss sleep on platforms with an awake-only clock.
+        const BUDGET: Duration = Duration::from_secs(4);
+        let elapsed_now = || veil_util::suspend_clock::sample().map(|s| s.including_suspend);
+        let started = elapsed_now()?;
+        let anchor = veil_util::unix_secs_now_u64().into();
+        let deadline = tokio::time::Instant::now() + BUDGET;
         let direct = [peer];
         let response = Self::target_exchange(
             dispatcher,
@@ -186,7 +233,13 @@ impl NodeRuntime {
                 return None;
             }
         }
+        let window = clock.verification_window(anchor, BUDGET)?;
         let proof = identity.sign_replica_keys(&clock, keys)?;
+        if !clock.verify(&identity.document, window, &proof)
+            || elapsed_now()?.checked_sub(started)? >= BUDGET
+        {
+            return None;
+        }
         let document = match missing {
             0 => Vec::new(),
             1 => identity.document.encode(),
@@ -200,7 +253,11 @@ impl NodeRuntime {
         let ack = Self::target_exchange(dispatcher, registry, peer, &direct, grant, deadline)
             .await
             .ok()?;
-        (ack.strip_prefix(ACK)? == clock.fingerprint()).then_some(())
+        (ack.strip_prefix(ACK)? == clock.fingerprint()
+            && elapsed_now()?.checked_sub(started)? < BUDGET
+            && Arc::ptr_eq(&cell.get()?, &identity)
+            && veil_util::rlock!(registry).live_registration(&peer)? == registration)
+            .then_some(())
     }
 }
 
@@ -209,6 +266,27 @@ mod tests {
     use super::*;
     use veil_cfg::NodeRole;
     use veil_dispatcher::make_test_dispatcher;
+
+    #[test]
+    fn only_failed_current_holders_are_retried() {
+        let mut retry = Retry::default();
+        let (a, b, c) = ([1; 32], [2; 32], [3; 32]);
+        retry.record(&[a], &[None]);
+        assert_eq!(retry.delay, RETRY_MIN);
+        let mut live = vec![a];
+        retry.filter(&mut live);
+        assert_eq!(live, [a]);
+        retry.record(&[a, b], &[Some(()), None]);
+        assert_eq!(retry.delay, RETRY_MIN * 2);
+        let mut live = vec![a, b, c];
+        retry.filter(&mut live);
+        assert_eq!(live, [b]);
+        let mut changed = vec![a, c];
+        retry.filter(&mut changed);
+        assert!(changed.is_empty());
+        retry.record(&[b], &[Some(())]);
+        assert!(retry.failed.is_empty());
+    }
 
     #[tokio::test]
     async fn one_live_holder_confirms_while_another_is_silent() {
@@ -282,7 +360,8 @@ mod tests {
             );
         }
         let keys = lease_keys(&client, &sov, Some([0x45; 32]));
-        assert!(keys.kem.is_some() && keys.relay.is_some());
+        assert!(keys.kem.as_ref().unwrap().valid_until_unix > now);
+        assert!(keys.relay.as_ref().unwrap().valid_until_unix > now);
         let renew = |peer| NodeRuntime::renew_holder(&client, &tx, &cell, peer, key, digest, &keys);
         let pump = async {
             for _ in 0..2 {

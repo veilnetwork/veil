@@ -392,7 +392,24 @@ fn each_holder_gets_an_independent_signature_even_with_a_single_clock() {
                 let reported = if i % 2 == 1 { now + delta } else { now - delta };
                 let c = Challenge::issue([i; 32], [9; 32], digest, reported).unwrap();
                 let proof = identity.sign_replica_keys(&c, &keys).unwrap();
-                let verified = c.verify_keys(&doc, now.into(), &proof).unwrap();
+                let window = c
+                    .verification_window(now.into(), std::time::Duration::from_millis(1201))
+                    .unwrap();
+                assert_eq!((window.earliest_unix, window.latest_unix), (now, now + 2));
+                let verified = c.verify_keys(&doc, window, &proof).unwrap();
+                // Replaying the same response does not reset elapsed time.
+                let expired = c
+                    .verification_window(now.into(), std::time::Duration::from_millis(300001))
+                    .unwrap();
+                assert!(!c.verify(&doc, expired, &proof));
+                assert!(
+                    c.verification_window(now.into(), std::time::Duration::from_secs(3600))
+                        .is_none()
+                );
+                assert!(
+                    c.verification_window(u64::MAX.into(), std::time::Duration::from_secs(1))
+                        .is_none()
+                );
                 assert_eq!(verified.kem, keys.kem);
                 assert_eq!(verified.relay, keys.relay);
                 let mut altered = proof.clone();

@@ -137,6 +137,17 @@ impl EpochStore {
         })
     }
 
+    fn confirmed_store(&self) -> Self {
+        Self {
+            dir: self.dir.clone(),
+            key: Zeroizing::new(blake3::derive_key(
+                "veil/confirmed ML-KEM epoch checkpoint/v1",
+                self.key.as_ref(),
+            )),
+            host: self.dir.join("mlkem-confirmed-v1-host").exists(),
+        }
+    }
+
     /// Distinct authentication domain and files. A prior local-clock
     /// checkpoint cannot turn into a confirmed rotation by changing modes.
     pub(super) fn confirmed(
@@ -147,14 +158,7 @@ impl EpochStore {
     ) -> io::Result<Option<SelectedEpoch>> {
         const SAVED: &str = "mlkem-confirmed-v1";
         const PENDING: &str = "mlkem-confirmed-v1-proposal";
-        let store = Self {
-            dir: self.dir.clone(),
-            key: Zeroizing::new(blake3::derive_key(
-                "veil/confirmed ML-KEM epoch checkpoint/v1",
-                self.key.as_ref(),
-            )),
-            host: self.dir.join("mlkem-confirmed-v1-host").exists(),
-        };
+        let store = self.confirmed_store();
         let _lock = store.lock()?;
         let prior = store.read(SAVED)?;
         let boot = store.boot_sample();
@@ -261,12 +265,28 @@ impl EpochStore {
         match self.read(STATE)? {
             Some(record) => Ok(Some(record)),
             None if self.host && self.read(PROPOSAL)?.is_some() => Ok(None),
-            None => self.save(Record::new(
-                rotation_epoch(legacy_unix, period_secs),
-                legacy_unix % period_secs,
-                period_secs,
-                boot,
-            )),
+            None => {
+                if self.host {
+                    // One-way migration. Never treat a local checkpoint as
+                    // witnessed, nor use the wall calendar to replace a bad MAC.
+                    let old = self.confirmed_store();
+                    if let Some(prior) = old.read("mlkem-confirmed-v1-import")? {
+                        let elapsed = prior.elapsed_at(old.boot_sample()).min(prior.period_secs);
+                        let mut record = Record::new(prior.epoch, elapsed, prior.period_secs, boot);
+                        record.follows_initial = prior.follows_initial;
+                        return self.save(record);
+                    }
+                }
+                let mut record = Record::new(
+                    rotation_epoch(legacy_unix, period_secs),
+                    legacy_unix % period_secs,
+                    period_secs,
+                    boot,
+                );
+                record.follows_initial = self.host
+                    && veil_identity::sovereign_flow::initial_mailbox_marker(&self.dir).is_some();
+                self.save(record)
+            }
         }
     }
 
@@ -359,7 +379,10 @@ impl EpochClock {
             || self.record.period_secs != period
             || boot.is_some_and(|sample| sample.marker != self.record.boot)
         {
-            Some(Record::new(self.record.epoch, elapsed_secs, period, boot))
+            Some(Record {
+                follows_initial: self.record.follows_initial,
+                ..Record::new(self.record.epoch, elapsed_secs, period, boot)
+            })
         } else {
             None
         };
@@ -392,6 +415,26 @@ mod tests {
             key: Zeroizing::new([7; 32]),
             host,
         }
+    }
+
+    #[test]
+    fn elapsed_clock_imports_authenticated_epoch_only_after_host_ack() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = store(dir.path(), true);
+        let mut prior = Record::new(17, 33, PERIOD, None);
+        prior.follows_initial = true;
+        let path = dir.path().join("mlkem-confirmed-v1-import");
+        std::fs::write(&path, prior.encode(&store.key)).unwrap();
+        let load = || store.load_or_initialize(PERIOD, 999 * PERIOD, None);
+        assert!(load().is_err());
+        assert!(!dir.path().join(PROPOSAL).exists());
+        std::fs::write(&path, prior.encode(&store.confirmed_store().key)).unwrap();
+        assert!(load().unwrap().is_none());
+        assert!(load().unwrap().is_none());
+        std::fs::rename(dir.path().join(PROPOSAL), dir.path().join(STATE)).unwrap();
+        let restored = load().unwrap().unwrap();
+        assert!(restored == prior);
+        assert!(store.confirmed(PERIOD, None, false).unwrap().is_none());
     }
 
     #[test]

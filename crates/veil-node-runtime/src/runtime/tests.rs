@@ -8788,15 +8788,28 @@ async fn topology_repair_keeps_the_signed_bundle_after_the_old_republish_deadlin
 /// The reader joins after the publisher has gone away.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn one_holder_serves_confirmed_keys_after_witness_outage() {
-    check_one_holder(false).await;
+    check_one_holder(HolderBoot::Outage).await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn one_holder_serves_first_mailbox_without_a_confirmed_epoch() {
-    check_one_holder(true).await;
+    check_one_holder(HolderBoot::Initial).await;
 }
 
-async fn check_one_holder(single: bool) {
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn one_holder_serves_cold_reader_without_any_shared_time_source() {
+    check_one_holder(HolderBoot::Local).await;
+}
+
+enum HolderBoot {
+    Local,
+    Outage,
+    Initial,
+}
+
+async fn check_one_holder(mode: HolderBoot) {
+    let single = matches!(mode, HolderBoot::Initial);
+    let local = matches!(mode, HolderBoot::Local);
     use veil_cfg::{BootstrapPeer, NodeRole};
     use veil_proto::{mlkem_cert::MlKemKeyCert, relay_key::RelayKeyRecord};
     let core_dir = tempfile::tempdir().unwrap();
@@ -8852,7 +8865,7 @@ async fn check_one_holder(single: bool) {
         fs::write(pub_dir.path().join("mlkem-confirmed-v1-empty"), []).unwrap();
     }
 
-    pub_cfg.publication_time = Some(source);
+    pub_cfg.publication_time = (!local).then_some(source);
     veil_cfg::save_config(&pub_path, &pub_cfg).unwrap();
     let mut first = NodeRuntime::start(&pub_path, true).await.unwrap();
     let sov = first.sovereign_identity().unwrap();
@@ -8872,7 +8885,7 @@ async fn check_one_holder(single: bool) {
         fs::remove_file(sample).unwrap();
     }
     let (unavailable, mut failed) = publication_time_fixture([now - 3600, now, now + 3600]).await;
-    pub_cfg.publication_time = Some(unavailable);
+    pub_cfg.publication_time = (!local).then_some(unavailable);
     veil_cfg::save_config(&core_path, &core_cfg).unwrap();
     let mut core = NodeRuntime::start(&core_path, true).await.unwrap();
     let identity = core_cfg.identity.as_ref().unwrap();
@@ -8915,9 +8928,10 @@ async fn check_one_holder(single: bool) {
             .identity
             .publication_time
             .as_ref()
-            .unwrap()
-            .cached_interval()
-            .is_none();
+            .is_none_or(|source| source.cached_interval().is_none());
+    if local {
+        assert!(publisher.identity.publication_time.is_none());
+    }
     publisher.stop().await.unwrap();
     failed.shutdown().await;
     let mut reader = NodeRuntime::start(&reader_path, true).await.unwrap();
@@ -8942,7 +8956,7 @@ async fn check_one_holder(single: bool) {
         "confirmed rotation survived without restoring the calendar"
     );
     assert!(
-        no_portable,
+        local || no_portable,
         "a portable publication would invalidate the outage fixture"
     );
     assert!(first_ready);
