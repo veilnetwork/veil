@@ -1524,6 +1524,23 @@ where
                 }
                 Err(error) => return Err(time_error(error)),
             },
+            // On a cold boot an existing local delegation can be outside
+            // the machine calendar. Only a self-certifying transport ID
+            // with a fresh, session-bound signature may bootstrap storage.
+            // Never install a peer delegation from this exchange.
+            None if session_proof && binding_direct && {
+                let doc = &ctx.sovereign.document;
+                let now = ctx.now_unix_secs;
+                now < doc.issued_at_unix
+                    || now >= doc.valid_until_unix
+                    || doc
+                        .identity_keys
+                        .get(usize::from(ctx.sovereign.sig_key_idx))
+                        .is_some_and(|key| now < key.valid_from_unix || now >= key.valid_until_unix)
+            } =>
+            {
+                (None, true)
+            }
             None => (None, false),
         };
         let now = match &time {

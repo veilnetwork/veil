@@ -126,7 +126,7 @@ impl FrameDispatcher {
                 self.local_node_id,
                 peer,
                 digest,
-                veil_util::unix_secs_now_u64(),
+                veil_identity::certificate_clock::now(),
             )?;
             wlock!(registry).issue_lease_challenge(&peer, clock.fingerprint())?;
             return Some([PROBE, &[u8::from(missing)], clock.bytes()].concat());

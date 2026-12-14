@@ -283,14 +283,25 @@ impl NodeRuntime {
             }
         }
         let proof = identity.sign_replica_keys(&clock, keys)?;
-        let authorization = clock.verified_document_window(
-            &identity.document,
-            &proof,
-            anchor,
-            started,
-            received,
-            BUDGET,
-        )?;
+        let authorization = if dispatcher.crypto.publication_time.is_none() {
+            clock.placement_window(
+                &identity.document,
+                &proof,
+                anchor,
+                started..received,
+                BUDGET,
+                prior.map(|receipt| &receipt.document),
+            )?
+        } else {
+            clock.verified_document_window(
+                &identity.document,
+                &proof,
+                anchor,
+                started,
+                received,
+                BUDGET,
+            )?
+        };
         if elapsed_now()?.checked_sub(started)? >= BUDGET {
             return None;
         }
@@ -371,6 +382,72 @@ mod tests {
             *proof.last_mut().unwrap() ^= 1;
             assert!(window(&proof).is_none());
         }
+    }
+
+    #[test]
+    fn legacy_placement_cold_clock_cannot_grant_portable_rights_or_restart_expiry() {
+        let t = Duration::from_secs;
+        let dir = tempfile::tempdir().unwrap();
+        let seed = veil_util::sensitive_bytes::SensitiveBytesN::<32>::from_bytes([7; 32]);
+        let doc = veil_identity::sovereign_flow::save_standalone_identity_to_dir(
+            dir.path(),
+            &seed,
+            3500,
+            4500,
+        )
+        .unwrap();
+        let identity = SovereignIdentity::load_from_dir(dir.path()).unwrap();
+        let digest = *blake3::hash(&doc.encode()).as_bytes();
+        let sample = |peer, now| Challenge::issue([peer; 32], [2; 32], digest, now).unwrap();
+        let first = sample(1, 4000);
+        let mut proof = identity.sign_replica_lease(&first).unwrap();
+        for local in [1000u64, 315_361_000] {
+            assert!(first.verify_keys(&doc, local.into(), &proof).is_none());
+            let receipt = first
+                .placement_window(&doc, &proof, local, t(0)..t(1), t(4), None)
+                .unwrap();
+            assert!(receipt.valid_at(t(499)));
+            assert!(!receipt.valid_at(t(500)));
+            assert!(!receipt.recheck(&sample(3, 4000), t(2), t(2)));
+            assert!(
+                sample(3, 4000)
+                    .placement_window(&doc, &proof, local, t(0)..t(0), t(4), None)
+                    .is_none()
+            );
+            let again = sample(1, 3900);
+            let fresh = identity.sign_replica_lease(&again).unwrap();
+            let next = again
+                .placement_window(
+                    &doc,
+                    &fresh,
+                    local + 100,
+                    t(100)..t(101),
+                    t(4),
+                    Some(&receipt),
+                )
+                .unwrap();
+            assert!(!next.valid_at(t(500)));
+            assert!(
+                again
+                    .placement_window(&doc, &fresh, local + 500, t(500)..t(501), t(4), Some(&next))
+                    .is_none()
+            );
+        }
+        for at in [3499, 4499, 4500] {
+            let other = sample(1, at);
+            let signed = identity.sign_replica_lease(&other).unwrap();
+            assert!(
+                other
+                    .placement_window(&doc, &signed, 1000, t(0)..t(1), t(4), None)
+                    .is_none()
+            );
+        }
+        *proof.last_mut().unwrap() ^= 1;
+        assert!(
+            first
+                .placement_window(&doc, &proof, 1000, t(0)..t(1), t(4), None)
+                .is_none()
+        );
     }
 
     #[test]

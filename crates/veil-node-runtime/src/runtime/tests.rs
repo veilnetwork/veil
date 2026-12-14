@@ -8806,7 +8806,15 @@ async fn one_holder_opposite_calendar_jumps() {
     check_one_holder(HolderBoot::Skew).await;
 }
 
+#[tokio::test(flavor = "current_thread")]
+async fn one_holder_legacy_document_after_cold_start_with_wrong_date() {
+    for skew in [-315_360_000, 315_360_000] {
+        check_one_holder(HolderBoot::Cold(skew)).await;
+    }
+}
+
 enum HolderBoot {
+    Cold(i64),
     Skew,
     Local,
     Outage,
@@ -8815,7 +8823,8 @@ enum HolderBoot {
 
 async fn check_one_holder(mode: HolderBoot) {
     let single = matches!(mode, HolderBoot::Initial);
-    let local = matches!(mode, HolderBoot::Local | HolderBoot::Skew);
+    let cold = matches!(mode, HolderBoot::Cold(_));
+    let local = cold || matches!(mode, HolderBoot::Local | HolderBoot::Skew);
     let skew = matches!(mode, HolderBoot::Skew);
     use veil_cfg::{BootstrapPeer, NodeRole};
     use veil_identity::certificate_clock::stand_calendar;
@@ -8896,7 +8905,7 @@ async fn check_one_holder(mode: HolderBoot) {
     pub_cfg.publication_time = (!local).then_some(unavailable);
     veil_cfg::save_config(&core_path, &core_cfg).unwrap();
     // Keep the holder on its own executor, outside either client clock.
-    let isolated = skew.then(|| {
+    let isolated = (skew || cold).then(|| {
         tokio::runtime::Builder::new_multi_thread()
             .worker_threads(2)
             .enable_all()
@@ -8932,6 +8941,15 @@ async fn check_one_holder(mode: HolderBoot) {
     if skew {
         stand_calendar(Some(now + 315_360_000));
     }
+    if let HolderBoot::Cold(offset) = mode {
+        veil_identity::certificate_clock::stand_cold_calendar(
+            now.checked_add_signed(offset).unwrap(),
+        );
+        let client_now = veil_identity::certificate_clock::now();
+        assert!(
+            !(sov.document.issued_at_unix..sov.document.valid_until_unix).contains(&client_now)
+        );
+    }
     let mut publisher = NodeRuntime::start(&pub_path, true).await.unwrap();
     let kem_key = MlKemKeyCert::dht_key(&id, &instance);
     let relay_key = RelayKeyRecord::dht_key(&id);
@@ -8960,6 +8978,9 @@ async fn check_one_holder(mode: HolderBoot) {
     }
     publisher.stop().await.unwrap();
     failed.shutdown().await;
+    if cold {
+        assert!(stand_calendar(None) > 1);
+    }
     if skew {
         assert!(stand_calendar(Some(now - 315_360_000)) > 0);
     }
@@ -8980,7 +9001,9 @@ async fn check_one_holder(mode: HolderBoot) {
     .await;
     reader.stop().await.unwrap();
     if let Some(rt) = isolated {
-        assert!(stand_calendar(None) > 0);
+        if skew {
+            assert!(stand_calendar(None) > 0);
+        }
         rt.spawn(async move { core.stop().await })
             .await
             .unwrap()

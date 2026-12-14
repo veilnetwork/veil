@@ -238,6 +238,45 @@ impl Challenge {
         })
     }
 
+    /// A legacy document has no holder ID. When there is no independent
+    /// calendar, ask only whether this exact placement fits the holder's
+    /// interval. The result cannot be used as time evidence for any other
+    /// verifier. The holder still checks everything on its own clock.
+    pub fn placement_window(
+        &self,
+        doc: &IdentityDocument,
+        proof: &[u8],
+        local: u64,
+        exchange: std::ops::Range<Duration>,
+        budget: Duration,
+        previous: Option<&DocumentValidity>,
+    ) -> Option<DocumentValidity> {
+        let sent = exchange.start;
+        let received = exchange.end;
+        let at = self.holder_now();
+        let mut grant = self.verified_document_window(doc, proof, at, sent, received, budget)?;
+        let from = u64::try_from(grant.holder_from).ok()?;
+        let until = u64::try_from(grant.holder_until).ok()?;
+        let mut bounds = HolderValidity::project(at, from, until, local, sent, received)?;
+        // When our own calendar is also inside the signed window, take
+        // the earlier expiry. Never revive or extend a previous receipt
+        // for this holder and document, even across a session reconnect.
+        if (from..until).contains(&local) {
+            bounds.until = bounds.until.min(i128::from(until) * 1_000_000_000);
+        }
+        if let Some(old) = previous.filter(|old| old.binding == grant.binding) {
+            if !old.recheck(self, sent, received) {
+                return None;
+            }
+            let age = received.checked_sub(old.original.received)?;
+            let remaining =
+                old.original.until - old.original.local_at_receive - age.as_nanos() as i128;
+            bounds.until = bounds.until.min(bounds.local_at_receive + remaining);
+        }
+        grant.original = bounds;
+        grant.valid_at(received).then_some(grant)
+    }
+
     /// The authenticated PROBE response carries the holder's issue time.
     /// The certificate being checked may have been issued earlier, but must
     /// name exactly this holder, publisher and document. Never project a

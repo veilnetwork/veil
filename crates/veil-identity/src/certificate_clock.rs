@@ -41,6 +41,14 @@ pub fn stand_calendar(wall: Option<u64>) -> usize {
     })
 }
 
+/// Simulate a fresh process with no earlier trustworthy sample.
+#[cfg(feature = "test-certificate-clock")]
+pub fn stand_cold_calendar(unix: u64) {
+    STAND.with(|slot| {
+        slot.replace(Some((Clock::default(), Duration::from_secs(unix), 0)));
+    });
+}
+
 /// Each process samples only its own calendar. The fallback covers platforms
 /// without a continuous clock and never uses an incoming protocol timestamp.
 pub fn now() -> u64 {
