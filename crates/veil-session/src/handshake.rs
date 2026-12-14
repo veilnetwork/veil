@@ -250,6 +250,9 @@ pub struct OvlHandshakeResult {
     /// the daemon can log "your public address appears to be …" or
     /// auto-populate an `advertise = "..."` URI.
     pub remote_observed_addr: Option<std::net::SocketAddr>,
+    /// Only a completed ticket handshake may inherit an earlier binding.
+    /// A transport-only full handshake carries no sovereign rights.
+    pub resumed: bool,
     /// WHICH DEVICE of `node_id` this resumed session belongs to, as the
     /// resumption ticket named it. `None` on the full-handshake path (where
     /// `validated_sovereign_identity` answers the same question, with proof)
@@ -737,6 +740,7 @@ where
                         // The ticket is what carries the peer's device across
                         // a resumption; the runtime resolves the binding for
                         // exactly this (identity, instance) pair.
+                        resumed: true,
                         resumed_peer_instance_id: Some(ticket.peer_instance_id),
                         authenticated_resume_parent: remote_caps_stated
                             .then_some(ticket.session_id),
@@ -890,6 +894,7 @@ where
                     // responder's to us, so the client half learns nothing
                     // here. The runtime falls back to the peer's binding only
                     // when that peer has exactly one known device.
+                    resumed: true,
                     resumed_peer_instance_id: None,
                     authenticated_resume_parent: None,
                 });
@@ -1947,6 +1952,7 @@ where
         remote_observed_addr,
         // The full path proved the peer's device outright; nothing was
         // inherited from a ticket.
+        resumed: false,
         resumed_peer_instance_id: None,
         authenticated_resume_parent: None,
     })
@@ -3452,6 +3458,7 @@ mod tests {
             "resumed session_id must match on both sides"
         );
 
+        assert!(srv2.resumed && cli2.resumed);
         // ── Step 5: the ticket carried the peer's DEVICE across the resume ──
         // The responder skipped the IdentityProof exchange, so the ticket is
         // the only thing that can name which device of the peer's identity it
@@ -3544,7 +3551,7 @@ mod tests {
         let srv3 = srv3.unwrap();
         let cli3 = cli3.unwrap();
         assert!(
-            srv3.resumed_peer_instance_id.is_none(),
+            !srv3.resumed && srv3.resumed_peer_instance_id.is_none(),
             "a device-less ticket from a known family must not resume"
         );
         assert!(

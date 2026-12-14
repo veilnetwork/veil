@@ -273,6 +273,7 @@ pub fn prepare_peer_handshake_state(
         // Full handshake completed — this binding is both what the session
         // carries and what the cache should learn for future resumptions.
         Some(v) => (Some(v.clone()), Some(v)),
+        None if !r.resumed => (None, None),
         None => {
             // Resumption path — look up the binding an earlier full handshake
             // recorded.  Cached sovereign bindings from the resumption fast
@@ -719,7 +720,20 @@ pub async fn register_connection_session(
         // Tickets skip the device delegation proof. When using witnessed
         // time, re-check that proof on every newly admitted connection.
         let publication_time = runtime.identity.publication_time.as_deref();
-        let allow_fast_resumption = quic_datagrams.is_none() && publication_time.is_none();
+        let sovereign_current = runtime.identity.sovereign_identity.get();
+        let now_unix_secs = veil_identity::certificate_clock::now();
+        let allow_fast_resumption = quic_datagrams.is_none()
+            && publication_time.is_none()
+            && sovereign_current.as_ref().is_none_or(|sov| {
+                let doc = &sov.document;
+                (doc.issued_at_unix..doc.valid_until_unix).contains(&now_unix_secs)
+                    && doc
+                        .identity_keys
+                        .get(usize::from(sov.sig_key_idx))
+                        .is_some_and(|key| {
+                            (key.valid_from_unix..key.valid_until_unix).contains(&now_unix_secs)
+                        })
+            });
         let (resume_ticket, ticket_verifier) = match source {
             SessionSource::Outbound(_) => {
                 let ticket = allow_fast_resumption
@@ -740,10 +754,9 @@ pub async fn register_connection_session(
         // Read the CURRENT document from the shared cell (it advances when
         // the maintenance loop re-issues the delegation at half-validity);
         // the Arc binding keeps it alive for the borrow in the ctx below.
-        let sovereign_current = runtime.identity.sovereign_identity.get();
         let sovereign_ctx = sovereign_current.as_ref().map(|sov| SovereignHandshakeCtx {
             sovereign: sov.as_ref(),
-            now_unix_secs: veil_identity::certificate_clock::now(),
+            now_unix_secs,
             publication_time,
             local_mlkem_dk_seed: None,
         });
