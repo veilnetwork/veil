@@ -143,10 +143,11 @@ impl InitialMessage {
         out
     }
 
-    /// Parse a received prologue.
-    pub fn decode(bytes: &[u8]) -> Result<Self, RatchetError> {
-        if bytes.len() <= PROLOGUE_LEN {
-            return Err(RatchetError::MalformedFrame("prologue truncated"));
+    /// Identify the initiating key in a stored prologue without a frame.
+    /// This does not authenticate a received message.
+    pub fn prologue_initiator(bytes: &[u8]) -> Result<[u8; 32], RatchetError> {
+        if bytes.len() != PROLOGUE_LEN {
+            return Err(RatchetError::MalformedFrame("wrong prologue length"));
         }
         if bytes[..2] != PQXDH_MAGIC {
             return Err(RatchetError::MalformedFrame("bad prologue magic"));
@@ -156,6 +157,15 @@ impl InitialMessage {
         }
         let mut initiator_ik = [0u8; 32];
         initiator_ik.copy_from_slice(&bytes[3..35]);
+        Ok(initiator_ik)
+    }
+
+    /// Parse a received prologue.
+    pub fn decode(bytes: &[u8]) -> Result<Self, RatchetError> {
+        if bytes.len() <= PROLOGUE_LEN {
+            return Err(RatchetError::MalformedFrame("prologue truncated"));
+        }
+        let initiator_ik = Self::prologue_initiator(&bytes[..PROLOGUE_LEN])?;
         let mut initiator_ek = [0u8; 32];
         initiator_ek.copy_from_slice(&bytes[35..67]);
         let mut kem_ct = [0u8; ML_KEM_768_CT_LEN];

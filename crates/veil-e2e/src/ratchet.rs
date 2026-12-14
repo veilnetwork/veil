@@ -605,10 +605,7 @@ impl Entry {
                         // A bare frame means the peer has heard back under
                         // this root. Honour its choice, including an older
                         // peer that cannot arbitrate crossed initiations.
-                        let mut selected = self.crossed_receive.take().unwrap();
-                        std::mem::swap(self, &mut selected);
-                        self.peer_sent_at = self.peer_sent_at.max(selected.peer_sent_at);
-                        self.crossed_receive = Some(selected);
+                        self.select_crossed_root();
                     }
                     return Ok(HeldOpened {
                         plaintext,
@@ -667,6 +664,13 @@ impl Entry {
             None
         };
         (authenticated, device)
+    }
+
+    fn select_crossed_root(&mut self) {
+        let mut selected = self.crossed_receive.take().expect("checked alternate");
+        std::mem::swap(self, &mut selected);
+        self.peer_sent_at = self.peer_sent_at.max(selected.peer_sent_at);
+        self.crossed_receive = Some(selected);
     }
 
     fn recognizes_prologue(&self, blob: &[u8]) -> bool {
@@ -1693,30 +1697,38 @@ fn seal_inner(
         return Err(RatchetSpliceError::HostPublicationClosed);
     }
 
-    // An unanswered initiator root still depends on the exact published
-    // keys used in its prologue. It cannot be resumed with a changed
-    // recipient key, or when its first readable message is now farther
-    // ahead than a fresh recipient can accept. The latter can happen
-    // through durable send-floor recovery even without that many sends.
-    // Never retire a root with inbound evidence or an auxiliary crossed
-    // receive root here. Established conversations continue across rotation.
-    let restart_unanswered = g.entries.get(&key).is_some_and(|entry| {
-        entry.pending_prologue.is_some()
-            && entry.peer_sent_at == 0
-            && entry.crossed_receive.is_none()
-            && (entry.peer_ik != *peer.ratchet_pk
+    // A pending initiation repeats its original PQXDH prologue. A restored
+    // one can name a retired *local* key even when the recipient never
+    // rotated. It may also be beyond the peer's skip window after reserving
+    // send positions. Neither condition changes an answered conversation.
+    let stale_initiation = g.entries.get(&key).is_some_and(|entry| {
+        entry.pending_prologue.as_deref().is_some_and(|prologue| {
+            entry.peer_ik != *peer.ratchet_pk
+                || InitialMessage::prologue_initiator(prologue).ok()
+                    != Some(me.seed_ring.current_ratchet_pk())
                 || entry
                     .session
                     .send_position()
-                    .is_some_and(|position| position.next as usize > veil_ratchet::MAX_SKIP))
+                    .is_some_and(|p| p.next as usize > veil_ratchet::MAX_SKIP)
+        })
     });
-    if restart_unanswered {
-        // Respect the current host owner before changing durable state.
+    if stale_initiation {
         g.host_publication.check(key, None)?;
-        g.entries.remove(&key);
-        g.commit_change(key);
-        // The normal fresh-root path below still requires its own committed
-        // publication floor before any ciphertext is released.
+        let entry = g.entries.get_mut(&key).unwrap();
+        if entry.crossed_receive.as_ref().is_some_and(|other| {
+            other.pending_prologue.is_none()
+                && other.peer_ik == *peer.ratchet_pk
+                && other.ever_proven()
+        }) {
+            // Keep both receive chains and their replay state. The floor
+            // check below must cover the selected chain before publication.
+            entry.select_crossed_root();
+            g.commit_change(key);
+        } else if entry.crossed_receive.is_none() && entry.peer_sent_at == 0 {
+            g.entries.remove(&key);
+            g.commit_change(key);
+            // A new root still needs its own durable publication floor.
+        }
     }
 
     // Settle the conversation against the certificate BEFORE sealing anything
@@ -6820,6 +6832,110 @@ mod tests {
             open_at(&b, &a, &next, NOW + 12).unwrap().plaintext,
             b"still live"
         );
+    }
+
+    #[test]
+    fn restored_unanswered_primary_cannot_strand_a_working_crossed_receiver() {
+        let (a, b) = (device(0x24), device(0x41));
+        seal_at(&a, &b, b"lost on the way", NOW);
+        let incoming = seal_at(&b, &a, b"still reachable", NOW + 1);
+        assert_eq!(
+            open_at(&a, &b, &incoming, NOW + 1).unwrap().plaintext,
+            b"still reachable"
+        );
+        restore_device_conversation(&a, NOW + 2);
+        let key = a.store.keys()[0];
+        let mut position = a.store.send_position(&key).unwrap();
+        position.next = veil_ratchet::MAX_SKIP as u32 + 2;
+        a.store.skip_send_to(&key, position).unwrap();
+        let epoch = a.store.begin_host_publication();
+        let (ek, pk) = (b.ek(), b.ratchet_pk());
+        assert!(matches!(
+            seal(&a.store, &a.me(), keys(&b, &ek, &pk), b"wait", NOW + 3),
+            Err(RatchetSpliceError::HostReservationRequired)
+        ));
+        let mut selected = a.store.send_position(&key).unwrap();
+        assert_ne!(selected.chain, position.chain);
+        assert!(a.store.send_positions(&key).contains(&position));
+        selected.next += 32;
+        a.store
+            .allow_host_publication(epoch, &key, &[selected])
+            .unwrap();
+        let reply = seal_at(&a, &b, b"after restore", NOW + 3);
+        assert_eq!(
+            open_at(&b, &a, &reply, NOW + 3).unwrap().plaintext,
+            b"after restore"
+        );
+        let back = seal_at(&b, &a, b"receipt", NOW + 4);
+        assert_eq!(
+            open_at(&a, &b, &back, NOW + 4).unwrap().plaintext,
+            b"receipt"
+        );
+        assert!(open_at(&a, &b, &incoming, NOW + 5).is_err());
+    }
+
+    #[test]
+    fn restored_pending_prologue_uses_the_current_local_epoch() {
+        let (old, b) = settled_pair(0x24);
+        // Restore a pending initiation from a previous key epoch. The
+        // recipient already knows our current device key and an answered root.
+        let mut a = device(0x76);
+        a.node_id = old.node_id;
+        a.instance_id = old.instance_id;
+        let stale = seal_at(&a, &b, b"lost", NOW + 1);
+        restore_device_conversation(&a, NOW + 2);
+        a.ring = old.ring;
+        assert!(matches!(
+            open_at(&b, &a, &stale, NOW + 3),
+            Err(RatchetSpliceError::PrologueRefused(
+                RatchetError::PqDowngrade
+            ))
+        ));
+        let retry = seal_at(&a, &b, b"retry after rotation", NOW + 4);
+        let opened = open_at(&b, &a, &retry, NOW + 4).unwrap();
+        assert!(opened.authenticated);
+        assert_eq!(opened.plaintext, b"retry after rotation");
+        let back = seal_at(&b, &a, b"receipt", NOW + 5);
+        assert_eq!(
+            open_at(&a, &b, &back, NOW + 5).unwrap().plaintext,
+            b"receipt"
+        );
+        assert!(open_at(&b, &a, &stale, NOW + 30).is_err());
+    }
+
+    #[test]
+    fn one_way_after_local_rotation_answers_on_the_verified_crossed_root() {
+        let (a, b) = (device(0x24), device(0x41));
+        let stale = seal_at(&a, &b, b"lost before rotation", NOW);
+        let seed = [0x76; DK_SEED_BYTES];
+        let (ek, _) = crate::keypair_from_dk_seed(&seed).unwrap();
+        a.ring
+            .rotate(1, seed, ek, MLKEM_SEED_MIN_OVERLAP_SECS)
+            .unwrap();
+        // Both devices initiated. Only B's prologue still names a live key.
+        let inbound = seal_at(&b, &a, b"from desktop", NOW + 1);
+        assert!(matches!(
+            open_at(&b, &a, &stale, NOW + 1),
+            Err(RatchetSpliceError::PrologueRefused(
+                RatchetError::PqDowngrade
+            ))
+        ));
+        assert!(open_at(&a, &b, &inbound, NOW + 1).unwrap().authenticated);
+        restore_device_conversation(&a, NOW + 2);
+        restore_device_conversation(&b, NOW + 2);
+        let key = a.store.keys()[0];
+        let old_position = a.store.send_position(&key).unwrap();
+        let reply = seal_at(&a, &b, b"from phone", NOW + 3);
+        let opened = open_at(&b, &a, &reply, NOW + 3).unwrap();
+        assert_eq!(opened.plaintext, b"from phone");
+        assert!(opened.authenticated);
+        assert_eq!(reply[2], KIND_FRAME);
+        assert!(a.store.send_positions(&key).contains(&old_position));
+        restore_device_conversation(&a, NOW + 4);
+        assert!(open_at(&a, &b, &inbound, NOW + 4).is_err());
+        let receipt = seal_at(&b, &a, b"confirmed", NOW + 5);
+        assert!(open_at(&a, &b, &receipt, NOW + 5).unwrap().authenticated);
+        assert!(open_at(&b, &a, &reply, NOW + 6).is_err());
     }
 
     #[test]
