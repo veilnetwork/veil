@@ -3,6 +3,7 @@
 use crate::mlkem_fanout::{verify_mlkem_cert_in_interval, verify_relay_key_in_interval};
 use crate::{publication_time::PublicationTimeInterval, verify};
 use rand_core::{OsRng, RngCore};
+use std::time::Duration;
 use veil_proto::{
     identity_document::IdentityDocument, mlkem_cert::MlKemKeyCert, relay_key::RelayKeyRecord,
 };
@@ -80,6 +81,52 @@ pub const LIFETIME: u64 = 3600;
 #[derive(Clone, Debug)]
 pub struct Challenge([u8; CHALLENGE_LEN]);
 
+/// A single holder's certificate projected onto the client's elapsed clock.
+/// Signed offsets allow the beginning to fall before local boot or Unix zero.
+/// This cannot be turned into shared publication-time evidence.
+#[derive(Debug)]
+pub struct HolderValidity {
+    received: Duration,
+    local_at_receive: i128,
+    from: i128,
+    until: i128,
+}
+
+impl HolderValidity {
+    fn project(
+        holder_now: u64,
+        valid_from: u64,
+        valid_until: u64,
+        local_at_send: u64,
+        sent: Duration,
+        received: Duration,
+    ) -> Option<Self> {
+        // The signed sample was made somewhere between send and receipt.
+        // Use the latest possible start and earliest possible expiry.
+        let transit = i128::try_from(received.checked_sub(sent)?.as_nanos()).ok()?;
+        let ns = |s: u64| i128::from(s) * 1_000_000_000;
+        let local_at_receive = ns(local_at_send) + transit;
+        let from = local_at_receive + ns(valid_from) - ns(holder_now);
+        let until = ns(local_at_send) + ns(valid_until) - ns(holder_now);
+        (from < until).then_some(Self {
+            received,
+            local_at_receive,
+            from,
+            until,
+        })
+    }
+
+    /// The caller checks the signature and session separately. The expiry
+    /// boundary is exclusive. No later calendar reading can move the bounds.
+    pub fn valid_at(&self, elapsed_now: Duration) -> bool {
+        let Some(age) = elapsed_now.checked_sub(self.received) else {
+            return false;
+        };
+        let now = self.local_at_receive + age.as_nanos() as i128;
+        self.from <= now && now < self.until
+    }
+}
+
 impl Challenge {
     pub fn issue(
         holder: [u8; 32],
@@ -117,6 +164,31 @@ impl Challenge {
             && &b[64..96] == digest
             && from.checked_add(LIFETIME) == Some(until))
         .then_some(Self(b))
+    }
+
+    /// The authenticated PROBE response carries the holder's issue time.
+    /// The certificate being checked may have been issued earlier, but must
+    /// name exactly this holder, publisher and document. Never project a
+    /// portable credential using an arbitrary DHT replica's clock.
+    pub fn local_validity(
+        &self,
+        certificate: &Challenge,
+        local_at_send: u64,
+        sent: Duration,
+        received: Duration,
+    ) -> Option<HolderValidity> {
+        if self.0[..96] != certificate.0[..96] {
+            return None;
+        }
+        let timestamp = |b: &[u8]| u64::from_be_bytes(b.try_into().unwrap());
+        HolderValidity::project(
+            timestamp(&self.0[128..136]),
+            timestamp(&certificate.0[128..136]),
+            timestamp(&certificate.0[136..]),
+            local_at_send,
+            sent,
+            received,
+        )
     }
 
     /// Convert a holder's lease to a *local* verification window. Its absolute
@@ -203,5 +275,62 @@ impl Challenge {
         proof: &[u8],
     ) -> bool {
         self.verify_keys(doc, time, proof).is_some()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    fn t(seconds: u64) -> Duration {
+        Duration::from_secs(seconds)
+    }
+
+    #[test]
+    fn both_bounds_shift_and_elapsed_time_survives_wall_clock_changes() {
+        let projected = HolderValidity::project(4000, 3500, 4500, 1000, t(7), t(7)).unwrap();
+        assert_eq!(
+            (projected.from, projected.until),
+            (500_000_000_000, 1_500_000_000_000)
+        );
+        assert!(projected.valid_at(t(7)));
+        assert!(projected.valid_at(t(506)));
+        assert!(!projected.valid_at(t(507)));
+        assert!(!projected.valid_at(t(6)));
+        let ahead = HolderValidity::project(1000, 500, 1500, 4000, t(0), t(0)).unwrap();
+        assert_eq!(
+            (ahead.from, ahead.until),
+            (3_500_000_000_000, 4_500_000_000_000)
+        );
+    }
+
+    #[test]
+    fn future_expired_and_delayed_windows_are_conservative() {
+        let future = HolderValidity::project(4000, 4001, 4010, 1000, t(5), t(7)).unwrap();
+        assert!(!future.valid_at(t(7)));
+        assert!(future.valid_at(t(8)));
+        assert!(!future.valid_at(t(15)));
+        assert!(
+            !HolderValidity::project(4501, 3500, 4500, 1000, t(0), t(0))
+                .unwrap()
+                .valid_at(t(0))
+        );
+        assert!(HolderValidity::project(4000, 4500, 3500, 1000, t(0), t(0)).is_none());
+        assert!(HolderValidity::project(4000, 3500, 4500, 1000, t(5), t(4)).is_none());
+        let near_zero = HolderValidity::project(u64::MAX - 2, 1, u64::MAX, 1, t(0), t(0)).unwrap();
+        assert!(near_zero.valid_at(t(1)));
+        assert!(!near_zero.valid_at(t(2)));
+    }
+
+    #[test]
+    fn existing_grant_uses_its_own_holders_sample_only() {
+        let grant = Challenge::issue([1; 32], [2; 32], [3; 32], 3500).unwrap();
+        let sample = Challenge::issue([1; 32], [2; 32], [3; 32], 4000).unwrap();
+        let valid = sample.local_validity(&grant, 1000, t(0), t(1)).unwrap();
+        assert!(valid.valid_at(t(3099)));
+        assert!(!valid.valid_at(t(3100)));
+        for (h, p, d) in [(9, 2, 3), (1, 9, 3), (1, 2, 9)] {
+            let other = Challenge::issue([h; 32], [p; 32], [d; 32], 4000).unwrap();
+            assert!(other.local_validity(&grant, 1000, t(0), t(1)).is_none());
+        }
     }
 }

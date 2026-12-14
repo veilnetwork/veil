@@ -4,7 +4,7 @@ use super::{NodeRuntime, identity_state::SovereignIdentityCell, lock_tasks, supe
 use std::sync::{Arc, RwLock};
 use std::time::Duration;
 use veil_dispatcher::FrameDispatcher;
-use veil_identity::replica_lease::{ACK, Challenge, GRANT, LeaseKeys, PROBE};
+use veil_identity::replica_lease::{ACK, Challenge, GRANT, HolderValidity, LeaseKeys, PROBE};
 use veil_identity::sovereign::SovereignIdentity;
 use veil_proto::identity_document::IdentityDocument;
 use veil_proto::{mlkem_cert::MlKemKeyCert, relay_key::RelayKeyRecord};
@@ -87,6 +87,31 @@ fn lease_keys(
 const REFRESH: Duration = Duration::from_secs(1800);
 const RETRY_MIN: Duration = Duration::from_secs(30);
 
+/// Keep only the last authenticated receipt for each current placement.
+/// A later clock report can invalidate it early but cannot extend it.
+struct Receipt {
+    certificate: Challenge,
+    validity: HolderValidity,
+    registration: u64,
+}
+
+impl Receipt {
+    fn still_valid(
+        &self,
+        sample: &Challenge,
+        registration: u64,
+        anchor: u64,
+        sent: Duration,
+        received: Duration,
+    ) -> bool {
+        self.registration == registration
+            && self.validity.valid_at(received)
+            && sample
+                .local_validity(&self.certificate, anchor, sent, received)
+                .is_some_and(|window| window.valid_at(received))
+    }
+}
+
 /// Only retain failed targets from the last bounded placement. Recompute
 /// eligibility before retrying so a former holder never receives a probe.
 #[derive(Default)]
@@ -96,7 +121,7 @@ struct Retry {
 }
 
 impl Retry {
-    fn record(&mut self, peers: &[[u8; 32]], results: &[Option<()>]) {
+    fn record<T>(&mut self, peers: &[[u8; 32]], results: &[Option<T>]) {
         self.failed = peers
             .iter()
             .zip(results)
@@ -125,6 +150,7 @@ impl NodeRuntime {
         let relay_pk = self.anonymity_x25519_pk();
         let handle = supervised_spawn(self.logger.clone(), "holder_leases", async move {
             let mut retry = Retry::default();
+            let mut receipts = std::collections::HashMap::new();
             let mut refresh = tokio::time::Instant::now() + REFRESH;
             loop {
                 let retry_only = tokio::select! {
@@ -155,6 +181,7 @@ impl NodeRuntime {
                     dispatcher.local_node_id,
                     key,
                 );
+                receipts.retain(|peer, _| peers.contains(peer));
                 if retry_only {
                     retry.filter(&mut peers);
                 }
@@ -165,13 +192,26 @@ impl NodeRuntime {
                 let keys = lease_keys(&dispatcher, &identity, relay_pk);
                 let total = peers.len();
                 let work = futures::future::join_all(peers.iter().copied().map(|peer| {
-                    Self::renew_holder(&dispatcher, &registry, &cell, peer, key, digest, &keys)
+                    Self::renew_holder(
+                        &dispatcher,
+                        &registry,
+                        &cell,
+                        peer,
+                        (key, digest),
+                        &keys,
+                        receipts.get(&peer),
+                    )
                 }));
                 let results = tokio::select! {
                     _=stop.changed()=>break,
                     results=work=>results,
                 };
                 retry.record(&peers, &results);
+                for (peer, result) in peers.into_iter().zip(results) {
+                    if let Some(receipt) = result {
+                        receipts.insert(peer, receipt);
+                    }
+                }
                 let confirmed = total - retry.failed.len();
                 logger.debug(
                     "identity.holder_leases",
@@ -193,10 +233,10 @@ impl NodeRuntime {
         registry: &RwLock<SessionTxRegistry>,
         cell: &SovereignIdentityCell,
         peer: [u8; 32],
-        key: [u8; 32],
-        digest: [u8; 32],
+        (key, digest): ([u8; 32], [u8; 32]),
         keys: &LeaseKeys,
-    ) -> Option<()> {
+        prior: Option<&Receipt>,
+    ) -> Option<Receipt> {
         let registration = veil_util::rlock!(registry).live_registration(&peer)?;
         // The remote calendar is only a label on this holder's lease. Check
         // our authorization across the entire local probe/ACK budget. Tokio
@@ -204,7 +244,7 @@ impl NodeRuntime {
         const BUDGET: Duration = Duration::from_secs(4);
         let elapsed_now = || veil_util::suspend_clock::sample().map(|s| s.including_suspend);
         let started = elapsed_now()?;
-        let anchor = veil_util::unix_secs_now_u64().into();
+        let anchor = veil_util::unix_secs_now_u64();
         let deadline = tokio::time::Instant::now() + BUDGET;
         let direct = [peer];
         let response = Self::target_exchange(
@@ -218,7 +258,12 @@ impl NodeRuntime {
         .await
         .ok()?;
         let (&missing, raw) = response.strip_prefix(PROBE)?.split_first()?;
+        let received = elapsed_now()?;
         let clock = Challenge::parse(raw, &peer, &dispatcher.local_node_id, &digest)?;
+        let validity = clock.local_validity(&clock, anchor, started, received)?;
+        if !validity.valid_at(received) {
+            return None;
+        }
         if veil_util::rlock!(registry).live_registration(&peer)? != registration {
             return None;
         }
@@ -233,18 +278,29 @@ impl NodeRuntime {
                 return None;
             }
         }
-        let window = clock.verification_window(anchor, BUDGET)?;
+        let window = clock.verification_window(anchor.into(), BUDGET)?;
         let proof = identity.sign_replica_keys(&clock, keys)?;
         if !clock.verify(&identity.document, window, &proof)
             || elapsed_now()?.checked_sub(started)? >= BUDGET
         {
             return None;
         }
-        let document = match missing {
-            0 => Vec::new(),
-            1 => identity.document.encode(),
-            _ => return None,
+        // A stale receipt triggers a full repair when it fits. A large
+        // document already present can still be referenced by signed digest.
+        if missing > 1 {
+            return None;
+        }
+        let stale = prior
+            .is_some_and(|old| !old.still_valid(&clock, registration, anchor, started, received));
+        let mut document = if missing == 1 || stale {
+            identity.document.encode()
+        } else {
+            Vec::new()
         };
+        let overhead = GRANT.len() + key.len() + clock.bytes().len() + 2 + proof.len();
+        if missing == 0 && overhead + document.len() > veil_proto::budget::MAX_DHT_VALUE_BYTES {
+            document.clear();
+        }
         let len = u16::try_from(document.len()).ok()?.to_be_bytes();
         let grant = [GRANT, &key, clock.bytes(), &len, &document, &proof].concat();
         if grant.len() > veil_proto::budget::MAX_DHT_VALUE_BYTES {
@@ -253,11 +309,17 @@ impl NodeRuntime {
         let ack = Self::target_exchange(dispatcher, registry, peer, &direct, grant, deadline)
             .await
             .ok()?;
+        let confirmed = elapsed_now()?;
         (ack.strip_prefix(ACK)? == clock.fingerprint()
-            && elapsed_now()?.checked_sub(started)? < BUDGET
+            && validity.valid_at(confirmed)
+            && confirmed.checked_sub(started)? < BUDGET
             && Arc::ptr_eq(&cell.get()?, &identity)
             && veil_util::rlock!(registry).live_registration(&peer)? == registration)
-            .then_some(())
+            .then_some(Receipt {
+                certificate: clock,
+                validity,
+                registration,
+            })
     }
 }
 
@@ -268,10 +330,28 @@ mod tests {
     use veil_dispatcher::make_test_dispatcher;
 
     #[test]
+    fn new_sample_cannot_resurrect_a_previous_receipt() {
+        let t = Duration::from_secs;
+        let sample = |now| Challenge::issue([1; 32], [2; 32], [3; 32], now).unwrap();
+        let certificate = sample(3500);
+        let receipt = Receipt {
+            validity: certificate
+                .local_validity(&certificate, 500, t(0), t(0))
+                .unwrap(),
+            certificate,
+            registration: 9,
+        };
+        assert!(receipt.still_valid(&sample(4000), 9, 1000, t(500), t(500)));
+        assert!(!receipt.still_valid(&sample(4000), 10, 1000, t(500), t(500)));
+        assert!(!receipt.still_valid(&sample(3501), 9, 501, t(3601), t(3601)));
+        assert!(!receipt.still_valid(&sample(7100), 9, 1000, t(500), t(500)));
+    }
+
+    #[test]
     fn only_failed_current_holders_are_retried() {
         let mut retry = Retry::default();
         let (a, b, c) = ([1; 32], [2; 32], [3; 32]);
-        retry.record(&[a], &[None]);
+        retry.record(&[a], &[None::<()>]);
         assert_eq!(retry.delay, RETRY_MIN);
         let mut live = vec![a];
         retry.filter(&mut live);
@@ -362,7 +442,8 @@ mod tests {
         let keys = lease_keys(&client, &sov, Some([0x45; 32]));
         assert!(keys.kem.as_ref().unwrap().valid_until_unix > now);
         assert!(keys.relay.as_ref().unwrap().valid_until_unix > now);
-        let renew = |peer| NodeRuntime::renew_holder(&client, &tx, &cell, peer, key, digest, &keys);
+        let renew =
+            |peer| NodeRuntime::renew_holder(&client, &tx, &cell, peer, (key, digest), &keys, None);
         let pump = async {
             for _ in 0..2 {
                 let (_, frame) = rx.recv().await.unwrap();
@@ -380,7 +461,7 @@ mod tests {
         tokio::select! {
             biased;
             _ = renew(silent), if existing => panic!("silent peer completed first"),
-            result = async { tokio::join!(renew(server.local_node_id),pump) } => assert_eq!(result.0,Some(())),
+            result = async { tokio::join!(renew(server.local_node_id),pump) } => assert!(result.0.is_some()),
             _ = tokio::time::sleep(Duration::from_secs(3)) => panic!("no signed acknowledgement"),
         }
         assert!(server.dht.get_local_with_meta(&key).unwrap().1.elapsed() < Duration::from_secs(5));
