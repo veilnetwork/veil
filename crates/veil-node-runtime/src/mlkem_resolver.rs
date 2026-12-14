@@ -185,10 +185,7 @@ pub enum ResolveStage {
 /// gave before any of this existed: a broken clock must not turn into a
 /// refusal to talk to anybody.
 fn unix_now() -> u64 {
-    std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|d| d.as_secs())
-        .unwrap_or(0)
+    veil_identity::certificate_clock::now()
 }
 
 pub(crate) async fn current_certificate_time(

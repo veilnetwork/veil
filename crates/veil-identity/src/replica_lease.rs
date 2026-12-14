@@ -127,6 +127,36 @@ impl HolderValidity {
     }
 }
 
+/// Projection of the signed identity and device windows for one placement.
+/// This is created by the publisher, after checking the master signatures.
+/// The verifier's original elapsed deadline remains a hard upper bound.
+#[derive(Debug)]
+pub struct DocumentValidity {
+    binding: [u8; 96],
+    holder_from: i128,
+    holder_until: i128,
+    original: HolderValidity,
+}
+
+impl DocumentValidity {
+    pub fn valid_at(&self, elapsed: Duration) -> bool {
+        self.original.valid_at(elapsed)
+    }
+
+    pub fn recheck(&self, sample: &Challenge, sent: Duration, received: Duration) -> bool {
+        if self.binding != sample.0[..96] || !self.valid_at(received) {
+            return false;
+        }
+        let Some(delay) = received.checked_sub(sent) else {
+            return false;
+        };
+        let observed = i128::from(sample.holder_now());
+        self.holder_from <= observed
+            && observed + i128::from(delay.as_secs()) + i128::from(delay.subsec_nanos() != 0)
+                < self.holder_until
+    }
+}
+
 impl Challenge {
     pub fn issue(
         holder: [u8; 32],
@@ -164,6 +194,48 @@ impl Challenge {
             && &b[64..96] == digest
             && from.checked_add(LIFETIME) == Some(until))
         .then_some(Self(b))
+    }
+
+    fn holder_now(&self) -> u64 {
+        u64::from_be_bytes(self.0[128..136].try_into().unwrap())
+    }
+
+    /// Translate the intersection of the document, document signer and
+    /// publishing device validity periods into this holder's coordinates.
+    /// No offset from the holder is applied to an unverified document.
+    pub fn verified_document_window(
+        &self,
+        doc: &IdentityDocument,
+        proof: &[u8],
+        anchor: u64,
+        sent: Duration,
+        received: Duration,
+        budget: Duration,
+    ) -> Option<DocumentValidity> {
+        if received.checked_sub(sent)? >= budget {
+            return None;
+        }
+        let window = self.verification_window(anchor.into(), budget)?;
+        self.verify_keys(doc, window, proof)?;
+        let idx = u16::from_be_bytes(proof.get(..2)?.try_into().ok()?);
+        let mut from = doc.issued_at_unix;
+        let mut until = doc.valid_until_unix;
+        for signer in [doc.sig_key_idx, idx] {
+            let device = doc.identity_keys.get(usize::from(signer))?;
+            from = from.max(device.valid_from_unix);
+            until = until.min(device.valid_until_unix);
+        }
+        if from > anchor || window.latest_unix >= until {
+            return None;
+        }
+        let offset = i128::from(self.holder_now()) - i128::from(anchor);
+        let original = HolderValidity::project(anchor, from, until, anchor, sent, sent)?;
+        Some(DocumentValidity {
+            binding: self.0[..96].try_into().ok()?,
+            holder_from: i128::from(from) + offset,
+            holder_until: i128::from(until) + offset,
+            original,
+        })
     }
 
     /// The authenticated PROBE response carries the holder's issue time.

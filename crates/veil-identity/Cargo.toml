@@ -6,6 +6,8 @@ description = "Sovereign identity for the Veil network — master seed (BIP39 mn
 license = "MIT OR Apache-2.0"
 
 [features]
+# Only for the runtime's isolated calendar-jump fixture.
+test-certificate-clock = []
 # Mirrors `veil-proto`'s test-only PoW difficulty knob so downstream
 # crates can run `cargo test -p veil-identity --features test-low-difficulty`
 # without timing out on the production-tier name-claim difficulty.

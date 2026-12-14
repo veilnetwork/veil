@@ -8801,7 +8801,13 @@ async fn one_holder_serves_cold_reader_without_any_shared_time_source() {
     check_one_holder(HolderBoot::Local).await;
 }
 
+#[tokio::test(flavor = "current_thread")]
+async fn one_holder_opposite_calendar_jumps() {
+    check_one_holder(HolderBoot::Skew).await;
+}
+
 enum HolderBoot {
+    Skew,
     Local,
     Outage,
     Initial,
@@ -8809,8 +8815,10 @@ enum HolderBoot {
 
 async fn check_one_holder(mode: HolderBoot) {
     let single = matches!(mode, HolderBoot::Initial);
-    let local = matches!(mode, HolderBoot::Local);
+    let local = matches!(mode, HolderBoot::Local | HolderBoot::Skew);
+    let skew = matches!(mode, HolderBoot::Skew);
     use veil_cfg::{BootstrapPeer, NodeRole};
+    use veil_identity::certificate_clock::stand_calendar;
     use veil_proto::{mlkem_cert::MlKemKeyCert, relay_key::RelayKeyRecord};
     let core_dir = tempfile::tempdir().unwrap();
     let pub_dir = tempfile::tempdir().unwrap();
@@ -8887,7 +8895,22 @@ async fn check_one_holder(mode: HolderBoot) {
     let (unavailable, mut failed) = publication_time_fixture([now - 3600, now, now + 3600]).await;
     pub_cfg.publication_time = (!local).then_some(unavailable);
     veil_cfg::save_config(&core_path, &core_cfg).unwrap();
-    let mut core = NodeRuntime::start(&core_path, true).await.unwrap();
+    // Keep the holder on its own executor, outside either client clock.
+    let isolated = skew.then(|| {
+        tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .enable_all()
+            .build()
+            .unwrap()
+    });
+    let mut core = if let Some(rt) = &isolated {
+        rt.spawn(async move { NodeRuntime::start(core_path, true).await })
+            .await
+            .unwrap()
+            .unwrap()
+    } else {
+        NodeRuntime::start(&core_path, true).await.unwrap()
+    };
     let identity = core_cfg.identity.as_ref().unwrap();
     let addr = core
         .listens()
@@ -8906,6 +8929,9 @@ async fn check_one_holder(mode: HolderBoot) {
     reader_cfg.bootstrap_peers = vec![seed];
     veil_cfg::save_config(&pub_path, &pub_cfg).unwrap();
     veil_cfg::save_config(&reader_path, &reader_cfg).unwrap();
+    if skew {
+        stand_calendar(Some(now + 315_360_000));
+    }
     let mut publisher = NodeRuntime::start(&pub_path, true).await.unwrap();
     let kem_key = MlKemKeyCert::dht_key(&id, &instance);
     let relay_key = RelayKeyRecord::dht_key(&id);
@@ -8934,6 +8960,9 @@ async fn check_one_holder(mode: HolderBoot) {
     }
     publisher.stop().await.unwrap();
     failed.shutdown().await;
+    if skew {
+        assert!(stand_calendar(Some(now - 315_360_000)) > 0);
+    }
     let mut reader = NodeRuntime::start(&reader_path, true).await.unwrap();
     let resolved = timeout(Duration::from_secs(12), async {
         while !reader
@@ -8950,7 +8979,16 @@ async fn check_one_holder(mode: HolderBoot) {
     })
     .await;
     reader.stop().await.unwrap();
-    core.stop().await.unwrap();
+    if let Some(rt) = isolated {
+        assert!(stand_calendar(None) > 0);
+        rt.spawn(async move { core.stop().await })
+            .await
+            .unwrap()
+            .unwrap();
+        rt.shutdown_background();
+    } else {
+        core.stop().await.unwrap();
+    }
     assert!(
         restored,
         "confirmed rotation survived without restoring the calendar"

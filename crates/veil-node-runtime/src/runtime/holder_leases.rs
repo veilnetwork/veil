@@ -4,7 +4,9 @@ use super::{NodeRuntime, identity_state::SovereignIdentityCell, lock_tasks, supe
 use std::sync::{Arc, RwLock};
 use std::time::Duration;
 use veil_dispatcher::FrameDispatcher;
-use veil_identity::replica_lease::{ACK, Challenge, GRANT, HolderValidity, LeaseKeys, PROBE};
+use veil_identity::replica_lease::{
+    ACK, Challenge, DocumentValidity, GRANT, HolderValidity, LeaseKeys, PROBE,
+};
 use veil_identity::sovereign::SovereignIdentity;
 use veil_proto::identity_document::IdentityDocument;
 use veil_proto::{mlkem_cert::MlKemKeyCert, relay_key::RelayKeyRecord};
@@ -92,6 +94,7 @@ const RETRY_MIN: Duration = Duration::from_secs(30);
 struct Receipt {
     certificate: Challenge,
     validity: HolderValidity,
+    document: DocumentValidity,
     registration: u64,
 }
 
@@ -106,6 +109,7 @@ impl Receipt {
     ) -> bool {
         self.registration == registration
             && self.validity.valid_at(received)
+            && self.document.recheck(sample, sent, received)
             && sample
                 .local_validity(&self.certificate, anchor, sent, received)
                 .is_some_and(|window| window.valid_at(received))
@@ -244,7 +248,7 @@ impl NodeRuntime {
         const BUDGET: Duration = Duration::from_secs(4);
         let elapsed_now = || veil_util::suspend_clock::sample().map(|s| s.including_suspend);
         let started = elapsed_now()?;
-        let anchor = veil_util::unix_secs_now_u64();
+        let anchor = veil_identity::certificate_clock::now();
         let deadline = tokio::time::Instant::now() + BUDGET;
         let direct = [peer];
         let response = Self::target_exchange(
@@ -278,11 +282,16 @@ impl NodeRuntime {
                 return None;
             }
         }
-        let window = clock.verification_window(anchor.into(), BUDGET)?;
         let proof = identity.sign_replica_keys(&clock, keys)?;
-        if !clock.verify(&identity.document, window, &proof)
-            || elapsed_now()?.checked_sub(started)? >= BUDGET
-        {
+        let authorization = clock.verified_document_window(
+            &identity.document,
+            &proof,
+            anchor,
+            started,
+            received,
+            BUDGET,
+        )?;
+        if elapsed_now()?.checked_sub(started)? >= BUDGET {
             return None;
         }
         // A stale receipt triggers a full repair when it fits. A large
@@ -312,11 +321,13 @@ impl NodeRuntime {
         let confirmed = elapsed_now()?;
         (ack.strip_prefix(ACK)? == clock.fingerprint()
             && validity.valid_at(confirmed)
+            && authorization.valid_at(confirmed)
             && confirmed.checked_sub(started)? < BUDGET
             && Arc::ptr_eq(&cell.get()?, &identity)
             && veil_util::rlock!(registry).live_registration(&peer)? == registration)
             .then_some(Receipt {
                 certificate: clock,
+                document: authorization,
                 validity,
                 registration,
             })
@@ -330,11 +341,60 @@ mod tests {
     use veil_dispatcher::make_test_dispatcher;
 
     #[test]
+    fn one_holder_two_publisher_calendars_and_independent_deadlines() {
+        let t = Duration::from_secs;
+        for (client, now) in [(2, 1000u64), (3, 315361000)] {
+            let dir = tempfile::tempdir().unwrap();
+            let seed = veil_util::sensitive_bytes::SensitiveBytesN::<32>::from_bytes([client; 32]);
+            veil_identity::sovereign_flow::save_standalone_identity_to_dir(
+                dir.path(),
+                &seed,
+                now - 500,
+                now + 500,
+            )
+            .unwrap();
+            let identity = SovereignIdentity::load_from_dir(dir.path()).unwrap();
+            let digest = *blake3::hash(&identity.document.encode()).as_bytes();
+            let sample =
+                |holder, at| Challenge::issue([holder; 32], [client; 32], digest, at).unwrap();
+            let challenge = sample(1, 4000);
+            let mut proof = identity.sign_replica_lease(&challenge).unwrap();
+            let window = |proof: &[u8]| {
+                challenge.verified_document_window(&identity.document, proof, now, t(0), t(0), t(4))
+            };
+            let doc = window(&proof).unwrap();
+            assert!(doc.recheck(&sample(1, 4499), t(499), t(499)));
+            assert!(!doc.recheck(&sample(1, 4500), t(499), t(499)));
+            assert!(!doc.recheck(&sample(1, 4000), t(500), t(500)));
+            assert!(!doc.recheck(&sample(4, 4000), t(1), t(1)));
+            assert!(!doc.recheck(&sample(1, 3499), t(1), t(1)));
+            *proof.last_mut().unwrap() ^= 1;
+            assert!(window(&proof).is_none());
+        }
+    }
+
+    #[test]
     fn new_sample_cannot_resurrect_a_previous_receipt() {
         let t = Duration::from_secs;
-        let sample = |now| Challenge::issue([1; 32], [2; 32], [3; 32], now).unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let seed = veil_util::sensitive_bytes::SensitiveBytesN::<32>::from_bytes([0x42; 32]);
+        veil_identity::sovereign_flow::save_standalone_identity_to_dir(
+            dir.path(),
+            &seed,
+            400,
+            9000,
+        )
+        .unwrap();
+        let identity = SovereignIdentity::load_from_dir(dir.path()).unwrap();
+        let digest = *blake3::hash(&identity.document.encode()).as_bytes();
+        let sample = |now| Challenge::issue([1; 32], [2; 32], digest, now).unwrap();
         let certificate = sample(3500);
+        let proof = identity.sign_replica_lease(&certificate).unwrap();
+        let document = certificate
+            .verified_document_window(&identity.document, &proof, 500, t(0), t(0), t(4))
+            .unwrap();
         let receipt = Receipt {
+            document,
             validity: certificate
                 .local_validity(&certificate, 500, t(0), t(0))
                 .unwrap(),

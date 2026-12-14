@@ -220,7 +220,8 @@ impl FrameDispatcher {
                 AppMsg::AppSend | AppMsg::AppSendChunk | AppMsg::AppRtData | AppMsg::AppOpen
             )
         {
-            let Some(time) = self.receive_certificate_time(veil_util::unix_secs_now_u64()) else {
+            let Some(time) = self.receive_certificate_time(veil_identity::certificate_clock::now())
+            else {
                 return DispatchResult::NoResponse;
             };
             let instance = self.session_registry.as_deref().and_then(|reg| {
@@ -484,7 +485,7 @@ impl FrameDispatcher {
                     );
                     return DispatchResult::NoResponse;
                 };
-                let now_unix = veil_util::unix_secs_now_u64();
+                let now_unix = veil_identity::certificate_clock::now();
                 let Some(time) = self.receive_certificate_time(now_unix) else {
                     return DispatchResult::NoResponse;
                 };

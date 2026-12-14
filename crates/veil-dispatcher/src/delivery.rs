@@ -1216,7 +1216,8 @@ impl FrameDispatcher {
                 .note_ratchet_stage(Stage::FeedbackSignUnavailable, 1);
             return;
         };
-        let Some(time) = self.receive_certificate_time(veil_util::unix_secs_now_u64()) else {
+        let Some(time) = self.receive_certificate_time(veil_identity::certificate_clock::now())
+        else {
             self.app_registry
                 .note_ratchet_stage(Stage::FeedbackSignUnavailable, 1);
             return;
@@ -1866,7 +1867,7 @@ impl FrameDispatcher {
     ) -> Result<std::time::Duration, DispatchResult> {
         use veil_proto::ipc::DeliveryDiagnosticStage as Stage;
         let time = self
-            .receive_certificate_time(veil_util::unix_secs_now_u64())
+            .receive_certificate_time(veil_identity::certificate_clock::now())
             .ok_or(DispatchResult::NoResponse)?;
         let lifetime = EnvelopeLifetime::from_wire_time(
             created_at,
@@ -1925,7 +1926,8 @@ impl FrameDispatcher {
         let content_id = envelope.content_id;
         let first_byte = envelope.payload.first().copied();
         let authorization_time = if first_byte == Some(veil_proto::RATCHET_E2E_MARKER) {
-            let Some(time) = self.receive_certificate_time(veil_util::unix_secs_now_u64()) else {
+            let Some(time) = self.receive_certificate_time(veil_identity::certificate_clock::now())
+            else {
                 // Leave both the content ID and the receive chain eligible for
                 // retransmission once the configured time quorum is available.
                 self.app_registry

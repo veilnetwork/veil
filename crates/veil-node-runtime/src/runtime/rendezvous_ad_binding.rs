@@ -51,7 +51,7 @@ pub(crate) fn peer_ad_binding_ok(
         return true;
     }
     use veil_proto::identity_document::IdentityDocument;
-    let now = veil_util::unix_secs_now_u64();
+    let now = veil_identity::certificate_clock::now();
     if let Some(doc) = dht
         .get_local(&IdentityDocument::dht_key(&ad.receiver_node_id))
         .and_then(|bytes| IdentityDocument::decode(&bytes).ok())

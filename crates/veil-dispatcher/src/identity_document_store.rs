@@ -45,7 +45,8 @@ impl FrameDispatcher {
         }
         // The DHT retains bytes by local elapsed age. Authority to use
         // those bytes follows the same policy as live packet verification.
-        let Some(time) = self.receive_certificate_time(veil_util::unix_secs_now_u64()) else {
+        let Some(time) = self.receive_certificate_time(veil_identity::certificate_clock::now())
+        else {
             return false;
         };
         let Ok(incoming) = IdentityDocument::decode(&value) else {
@@ -149,7 +150,7 @@ impl FrameDispatcher {
         )?;
         let age_ms = wlock!(registry).consume_lease_challenge(&peer, clock.fingerprint())?;
         let doc = IdentityDocument::decode(&bytes).ok()?;
-        let local = veil_util::unix_secs_now_u64();
+        let local = veil_identity::certificate_clock::now();
         // An offline witness set cannot promote a replica to live authority.
         // A holder can still serve the bytes on its own clock in an empty slot.
         let evidence = match &self.crypto.publication_time {

@@ -233,10 +233,7 @@ pub unsafe extern "C" fn veil_identity_document_authorizes(
     if doc.node_id != *node_id {
         return VERIFY_INVALID;
     }
-    let now = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|d| d.as_secs())
-        .unwrap_or(0);
+    let now = veil_identity::certificate_clock::now();
     // Master binding, validity window and every device certificate, in the one
     // audited place that knows all three.
     if veil_identity::verify::verify_identity_document(&doc, now).is_err() {
@@ -259,6 +256,12 @@ pub unsafe extern "C" fn veil_identity_document_authorizes(
     } else {
         VERIFY_INVALID
     }
+}
+
+/// Local time used for portable certificate checks, in Unix seconds.
+#[unsafe(no_mangle)]
+pub extern "C" fn veil_local_certificate_unix() -> u64 {
+    veil_identity::certificate_clock::now()
 }
 
 /// Read the calendar bounds of this device's locally held, signed document.
@@ -433,7 +436,10 @@ unsafe fn identity_document_device_revoked(
         return SIGN_ERR;
     }
     let verified = if check_current_time {
-        veil_identity::verify::verify_identity_document(&doc, veil_util::unix_secs_now_u64())
+        veil_identity::verify::verify_identity_document(
+            &doc,
+            veil_identity::certificate_clock::now(),
+        )
     } else {
         veil_identity::verify::verify_identity_document_bindings(&doc)
     };
@@ -534,10 +540,7 @@ mod tests {
     fn standalone_document() -> (Vec<u8>, [u8; 32], [u8; 32]) {
         let dir = tempfile::tempdir().expect("tempdir");
         let seed = veil_util::sensitive_bytes::SensitiveBytesN::<32>::from_bytes([0x5Cu8; 32]);
-        let now = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map(|d| d.as_secs())
-            .unwrap_or(0);
+        let now = veil_identity::certificate_clock::now();
         veil_identity::sovereign_flow::save_standalone_identity_to_dir(
             dir.path(),
             &seed,

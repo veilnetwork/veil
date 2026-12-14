@@ -546,7 +546,9 @@ pub(super) async fn resolve_fresh_rendezvous_ads(
             .collect();
         documents.sort_by_key(|doc| std::cmp::Reverse(doc.issued_at_unix));
         for doc in documents {
-            if let Some(time) = authorization.certificate_interval(veil_util::unix_secs_now_u64()) {
+            if let Some(time) =
+                authorization.certificate_interval(veil_identity::certificate_clock::now())
+            {
                 authorization.observe(&doc, time);
             }
         }
@@ -558,7 +560,8 @@ pub(super) async fn resolve_fresh_rendezvous_ads(
             .as_deref()
             .and_then(|b| IdentityDocument::decode(b).ok())
             && doc.node_id == receiver_id
-            && let Some(time) = authorization.certificate_interval(veil_util::unix_secs_now_u64())
+            && let Some(time) =
+                authorization.certificate_interval(veil_identity::certificate_clock::now())
         {
             authorization.observe(&doc, time);
         }
@@ -566,7 +569,7 @@ pub(super) async fn resolve_fresh_rendezvous_ads(
             let bytes = current.encode();
             if snapshot.as_ref() != Some(&bytes)
                 && authorization
-                    .certificate_interval(veil_util::unix_secs_now_u64())
+                    .certificate_interval(veil_identity::certificate_clock::now())
                     .is_some_and(|time| {
                         veil_identity::verify::verify_identity_document_in_interval(&current, time)
                             .is_ok()
@@ -682,7 +685,7 @@ async fn lookup_receiver_documents(
             IdentityDocument::decode(bytes).is_ok_and(|doc| {
                 doc.node_id == receiver_id
                     && authorization
-                        .certificate_interval(veil_util::unix_secs_now_u64())
+                        .certificate_interval(veil_identity::certificate_clock::now())
                         .is_some_and(|time| {
                             veil_identity::verify::verify_identity_document_in_interval(&doc, time)
                                 .is_ok()

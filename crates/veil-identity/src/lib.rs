@@ -32,6 +32,7 @@
 //! [`pair_transport`] — pair-session transport adapter.
 
 pub mod auth_deliver;
+pub mod certificate_clock;
 pub mod error;
 pub mod freshness;
 pub mod identity_policy;

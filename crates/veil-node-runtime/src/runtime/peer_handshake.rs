@@ -743,10 +743,7 @@ pub async fn register_connection_session(
         let sovereign_current = runtime.identity.sovereign_identity.get();
         let sovereign_ctx = sovereign_current.as_ref().map(|sov| SovereignHandshakeCtx {
             sovereign: sov.as_ref(),
-            now_unix_secs: std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .map(|d| d.as_secs())
-                .unwrap_or(0),
+            now_unix_secs: veil_identity::certificate_clock::now(),
             publication_time,
             local_mlkem_dk_seed: None,
         });

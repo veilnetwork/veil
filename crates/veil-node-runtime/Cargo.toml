@@ -108,6 +108,7 @@ x25519-dalek = { version = "3", features = ["getrandom", "static_secrets"] }
 zeroize = "1"
 
 [dev-dependencies]
+veil-identity = { path = "../veil-identity", features = ["test-certificate-clock"] }
 tokio = { version = "1.42", features = ["test-util"] }
 
 [lints]

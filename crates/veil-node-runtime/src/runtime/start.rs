@@ -676,7 +676,7 @@ impl NodeRuntime {
                     Some(source) => source
                         .cached_interval()
                         .map_or(0, |time| time.earliest_unix),
-                    None => veil_util::unix_secs_now_u64(),
+                    None => veil_identity::certificate_clock::now(),
                 },
             ));
         // The device Diffie-Hellman half of the same certificates, kept apart

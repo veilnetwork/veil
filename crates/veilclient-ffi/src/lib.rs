@@ -6518,10 +6518,7 @@ unsafe fn restore_from_phrase_inner(
         }
     };
 
-    let now_unix = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|d| d.as_secs())
-        .unwrap_or(0);
+    let now_unix = veil_identity::certificate_clock::now();
 
     let opts = veil_identity::sovereign_flow::RestoreIdentityOptions {
         veil_dir: std::path::PathBuf::from(dir_str),
@@ -6893,10 +6890,7 @@ pub unsafe extern "C" fn veil_provision_identity_from_certificate_zeroize(
         }
     };
 
-    let now_unix = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|d| d.as_secs())
-        .unwrap_or(0);
+    let now_unix = veil_identity::certificate_clock::now();
 
     match veil_identity::sovereign_flow::restore_identity(
         veil_identity::sovereign_flow::RestoreIdentityOptions {
@@ -7117,10 +7111,7 @@ pub unsafe extern "C" fn veil_reissue_device_delegation_zeroize(
         Some(unsafe { std::slice::from_raw_parts(device_pubkey, device_pubkey_len) }.to_vec())
     };
 
-    let now_unix = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|d| d.as_secs())
-        .unwrap_or(0);
+    let now_unix = veil_identity::certificate_clock::now();
 
     match veil_identity::sovereign_flow::reissue_device_delegation(
         veil_identity::sovereign_flow::ReissueDelegationOptions {
@@ -7674,10 +7665,7 @@ unsafe fn delegate_device_ffi(
             VEIL_DEFAULT_RESTORE_VALIDITY_SECS,
         )
     } else {
-        options.now_unix = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map(|d| d.as_secs())
-            .unwrap_or(0);
+        options.now_unix = veil_identity::certificate_clock::now();
         options.valid_until_unix = options.now_unix + VEIL_DEFAULT_RESTORE_VALIDITY_SECS;
         veil_identity::sovereign_flow::delegate_device(options)
     };
@@ -7850,10 +7838,7 @@ pub unsafe extern "C" fn veil_delegate_device_from_config_zeroize(
         unsafe { std::slice::from_raw_parts(device_pubkey, device_pubkey_len) }.to_vec()
     };
 
-    let now_unix = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|d| d.as_secs())
-        .unwrap_or(0);
+    let now_unix = veil_identity::certificate_clock::now();
 
     match veil_identity::sovereign_flow::delegate_device(
         veil_identity::sovereign_flow::DelegateDeviceOptions {
@@ -7947,10 +7932,7 @@ pub unsafe extern "C" fn veil_adopt_identity_document_from_config_zeroize(
         Err(rc) => return rc,
     };
 
-    let now_unix = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|d| d.as_secs())
-        .unwrap_or(0);
+    let now_unix = veil_identity::certificate_clock::now();
 
     match veil_identity::sovereign_flow::adopt_identity_document(
         std::path::Path::new(dir_str),
@@ -8046,10 +8028,7 @@ pub unsafe extern "C" fn veil_adopt_identity_document_named_zeroize(
         veil_util::sensitive_bytes::SensitiveBytesN::new();
     own_sk.as_mut_slice().copy_from_slice(device_sk.as_ref());
 
-    let now_unix = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|d| d.as_secs())
-        .unwrap_or(0);
+    let now_unix = veil_identity::certificate_clock::now();
 
     match veil_identity::sovereign_flow::adopt_named_identity_document(
         std::path::Path::new(dir_str),
@@ -8351,10 +8330,7 @@ unsafe fn revoke_identity_device_ffi(
             dir, master, &id, &time,
         )
     } else {
-        let now_unix = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map(|d| d.as_secs())
-            .unwrap_or(0);
+        let now_unix = veil_identity::certificate_clock::now();
         veil_identity::sovereign_flow::revoke_identity_device(dir, master, &id, now_unix)
     };
     match result {
@@ -8549,10 +8525,7 @@ pub unsafe extern "C" fn veil_adopt_identity_document_from_master_zeroize(
         std::ptr::copy_nonoverlapping(master_sk as *const u8, key.as_mut_ptr(), 32);
     }
     let incoming = unsafe { std::slice::from_raw_parts(document, document_len) };
-    let now_unix = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|d| d.as_secs())
-        .unwrap_or(0);
+    let now_unix = veil_identity::certificate_clock::now();
 
     match veil_identity::sovereign_flow::adopt_identity_document(
         std::path::Path::new(dir_str),
@@ -8834,10 +8807,7 @@ pub unsafe extern "C" fn veil_restore_identity_from_phrase_zeroize_with_password
         }
     };
 
-    let now_unix = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|d| d.as_secs())
-        .unwrap_or(0);
+    let now_unix = veil_identity::certificate_clock::now();
 
     let opts = veil_identity::sovereign_flow::RestoreIdentityOptions {
         veil_dir: std::path::PathBuf::from(dir_str),

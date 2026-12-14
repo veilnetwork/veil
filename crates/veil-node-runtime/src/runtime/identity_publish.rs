@@ -191,7 +191,7 @@ pub(super) async fn publish_delegated_keys(
             }
             interval.earliest_unix
         }
-        None => veil_util::unix_secs_now_u64(),
+        None => veil_identity::certificate_clock::now(),
     };
     let until = from.saturating_add(KEY_LIFETIME_SECS);
     let relay_record = keys

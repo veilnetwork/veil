@@ -3316,6 +3316,11 @@ int veil_identity_document_authorizes(const uint8_t *doc_ptr,
 
 #if defined(VEIL_FFI_NODE_EMBEDDED)
 /**
+ * Local time used for portable certificate checks, in Unix seconds.
+ */
+uint64_t veil_local_certificate_unix(void);
+
+/**
  * Read the calendar bounds of this device's locally held, signed document.
  * This is diagnostic metadata only, never an authorization verdict. It
  * intersects the document, its signer and the named physical device, using
