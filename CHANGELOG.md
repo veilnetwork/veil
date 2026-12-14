@@ -2,6 +2,12 @@
 
 ## Unreleased
 
+## v0.12.8 — 2026-12-14
+
+- Synchronize the isolated filesystem test fixture with the released
+  veil-util version. This restores locked builds for downstream tests.
+  Runtime behaviour is unchanged from 0.12.7.
+
 ## v0.12.7 — 2026-12-14
 
 - Allow an existing device to publish its signed document and mailbox keys
