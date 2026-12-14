@@ -2459,7 +2459,11 @@ async fn applied_publication_time_is_used_at_the_live_listener() {
 
     let remote_dir = tempfile::tempdir().unwrap();
     let local_now = veil_util::unix_secs_now_u64();
-    let witnessed_now = local_now - 2 * 86_400;
+    // The listener's seven-day delegation must be valid on both clocks.
+    // The peer is two days ahead and has a fresh one-hour delegation.
+    // Only the listener needs witnesses to admit it. Using local_now on
+    // the peer would instead exercise transport-only cold boot.
+    let witnessed_now = local_now + 2 * 86_400;
     create_identity(CreateIdentityOptions {
         veil_dir: remote_dir.path().to_path_buf(),
         save_encrypted_with_password: None,
@@ -2540,7 +2544,7 @@ async fn applied_publication_time_is_used_at_the_live_listener() {
                 None,
                 Some(SovereignHandshakeCtx {
                     sovereign: &remote,
-                    now_unix_secs: local_now,
+                    now_unix_secs: witnessed_now,
                     publication_time: None,
                     local_mlkem_dk_seed: None,
                 }),
