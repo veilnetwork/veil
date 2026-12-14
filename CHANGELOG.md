@@ -2,6 +2,17 @@
 
 ## Unreleased
 
+## v0.12.7 — 2026-12-14
+
+- Allow an existing device to publish its signed document and mailbox keys
+  through a single storage peer after a cold start with an incorrect date.
+- Scope each grant to the selected holder, publishing device and document.
+  Measure expiry using elapsed time and keep the original deadline on refresh.
+- Verify session signatures during transport bootstrap without granting
+  identity rights or inheriting a cached delegation from an earlier connection.
+- Expose the local certificate clock to embedded clients so their diagnostics
+  use the same time reference as the native verifier.
+
 ## v0.12.6 — 2026-12-14
 
 - Build the isolated filesystem test library with the same portable locking
