@@ -31,7 +31,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     // With --negative the proxy first runs two rejected handshakes
     // and one valid handshake with a corrupted encrypted reply.
     let reject = std::env::args().any(|arg| arg == "--negative");
-    for attempt in 0..if reject { 6 } else { 1 } {
+    for attempt in 0..if reject { 8 } else { 1 } {
         let mut stream =
             tokio::time::timeout(std::time::Duration::from_secs(30), listener.accept())
                 .await??
@@ -68,29 +68,54 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             ControlMsg, FrameFamily, FrameHeader, HEADER_SIZE, codec::frame_aad, decode_header,
             encode_header,
         };
-        let mut header = [0; HEADER_SIZE];
-        stream.read_exact(&mut header).await?;
-        let h = decode_header(&header)?;
-        assert_eq!(
-            (h.family, h.msg_type),
-            (FrameFamily::Control as u8, ControlMsg::Keepalive as u16)
-        );
-        assert!(h.body_len <= 112);
-        let mut body = vec![0; h.body_len as usize];
-        stream.read_exact(&mut body).await?;
         let mut rx = SessionCipher::new(&result.session_keys.rx_key, true);
-        let ping = rx.open(&body, &frame_aad(&h)).unwrap();
-        assert!((1..=96).contains(&ping.len()));
-        let mut ack = FrameHeader::new(FrameFamily::Control as u8, ControlMsg::KeepaliveAck as u16);
-        let mut pad = [0; 16];
-        OsRng.fill_bytes(&mut pad);
-        ack.body_len = (pad.len() + AEAD_OVERHEAD) as u32;
         let mut tx = SessionCipher::new(&result.session_keys.tx_key, true);
-        let reply = tx.seal(&pad, &frame_aad(&ack)).unwrap();
-        stream.write_all(&encode_header(&ack)).await?;
-        stream.write_all(&reply).await?;
-        stream.flush().await?;
+        let persistent = attempt >= 6;
+        for round in 0..if persistent { 3 } else { 1 } {
+            let mut header = [0; HEADER_SIZE];
+            tokio::time::timeout(
+                std::time::Duration::from_secs(30),
+                stream.read_exact(&mut header),
+            )
+            .await??;
+            let h = decode_header(&header)?;
+            let expected = if round == 1 {
+                ControlMsg::KeepaliveAck
+            } else {
+                ControlMsg::Keepalive
+            };
+            assert_eq!(
+                (h.family, h.msg_type),
+                (FrameFamily::Control as u8, expected as u16)
+            );
+            assert!(h.body_len <= 112);
+            let mut body = vec![0; h.body_len as usize];
+            stream.read_exact(&mut body).await?;
+            let ping = rx.open(&body, &frame_aad(&h)).unwrap();
+            assert!((1..=96).contains(&ping.len()));
+            if round == 1 {
+                continue;
+            }
+            let mut output = Vec::new();
+            for msg in [ControlMsg::KeepaliveAck, ControlMsg::Keepalive] {
+                let mut ack = FrameHeader::new(FrameFamily::Control as u8, msg as u16);
+                let mut pad = [0; 16];
+                OsRng.fill_bytes(&mut pad);
+                ack.body_len = (pad.len() + AEAD_OVERHEAD) as u32;
+                let reply = tx.seal(&pad, &frame_aad(&ack)).unwrap();
+                output.extend(encode_header(&ack));
+                output.extend(reply);
+                if !persistent || round == 2 {
+                    break;
+                }
+            }
+            stream.write_all(&output).await?;
+            stream.flush().await?;
+        }
         println!("confirmed");
+        if attempt == 6 {
+            continue;
+        }
         let _ = tokio::time::timeout(std::time::Duration::from_secs(3), stream.read_u8()).await;
     }
     Ok(())
