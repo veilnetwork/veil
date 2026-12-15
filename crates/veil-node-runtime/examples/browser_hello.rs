@@ -27,11 +27,21 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         nonce: "test".into(),
         node_id: id.parse()?,
     };
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)?
+        .as_secs();
+    let secret = veil_util::sensitive_bytes::SensitiveBytesN::from_bytes(seed);
+    let doc = veil_identity::sovereign_flow::build_standalone_identity_document(
+        &secret,
+        now - 30,
+        now + 3600,
+    )?;
+    let sovereign = veil_identity::sovereign::SovereignIdentity::from_parts(doc, &secret, 0)?;
     println!("ready {id}");
     // With --negative the proxy first runs two rejected handshakes
     // and one valid handshake with a corrupted encrypted reply.
     let reject = std::env::args().any(|arg| arg == "--negative");
-    for attempt in 0..if reject { 8 } else { 1 } {
+    for attempt in 0..if reject { 13 } else { 1 } {
         let mut stream =
             tokio::time::timeout(std::time::Duration::from_secs(30), listener.accept())
                 .await??
@@ -47,7 +57,14 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             None,
             None,
             None,
-            None,
+            (attempt >= 8 && attempt != 11).then_some(
+                veil_session::handshake::SovereignHandshakeCtx {
+                    sovereign: &sovereign,
+                    now_unix_secs: now,
+                    publication_time: None,
+                    local_mlkem_dk_seed: None,
+                },
+            ),
             &[],
             false,
             true,
@@ -56,7 +73,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             None,
         )
         .await;
-        if reject && attempt < 2 {
+        if reject && (attempt < 2 || (9..12).contains(&attempt)) {
             assert!(result.is_err());
             continue;
         }
@@ -70,7 +87,20 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         };
         let mut rx = SessionCipher::new(&result.session_keys.rx_key, true);
         let mut tx = SessionCipher::new(&result.session_keys.tx_key, true);
-        let persistent = attempt >= 6;
+        if attempt >= 8 {
+            let verified = result
+                .validated_sovereign_identity
+                .as_ref()
+                .expect("browser proof");
+            assert_eq!(verified.node_id, result.remote_identity_payload.node_id);
+            assert_eq!(
+                verified.active_identity_pubkey,
+                result.remote_identity_payload.public_key
+            );
+            assert_ne!(verified.master_pubkey, verified.active_identity_pubkey);
+            println!("identity {}", blake3::Hash::from(verified.node_id).to_hex());
+        }
+        let persistent = (6..8).contains(&attempt);
         for round in 0..if persistent { 3 } else { 1 } {
             let mut header = [0; HEADER_SIZE];
             tokio::time::timeout(

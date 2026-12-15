@@ -156,6 +156,17 @@ pub struct IdentityProof {
     pub ephemeral_sig: Vec<u8>,
 }
 
+/// Bind an OVL1 identity proof to both directional ephemeral keys.
+pub fn session_identity_proof_challenge(
+    sender_ephemeral_key: &[u8; 32],
+    recipient_ephemeral_key: &[u8; 32],
+) -> [u8; 32] {
+    let mut challenge = blake3::Hasher::new_derive_key("veil/ovl1/session-identity-proof/v1");
+    challenge.update(sender_ephemeral_key);
+    challenge.update(recipient_ephemeral_key);
+    *challenge.finalize().as_bytes()
+}
+
 impl IdentityProof {
     pub fn encode(&self) -> Vec<u8> {
         let mut out = Vec::with_capacity(self.encoded_len());

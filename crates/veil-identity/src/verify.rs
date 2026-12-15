@@ -916,15 +916,7 @@ fn verify_legacy_proof_frame(
 }
 
 /// Directional challenge for a negotiated session-bound identity proof.
-pub fn session_identity_proof_challenge(
-    sender_ephemeral_key: &[u8; 32],
-    recipient_ephemeral_key: &[u8; 32],
-) -> [u8; 32] {
-    let mut challenge = blake3::Hasher::new_derive_key("veil/ovl1/session-identity-proof/v1");
-    challenge.update(sender_ephemeral_key);
-    challenge.update(recipient_ephemeral_key);
-    *challenge.finalize().as_bytes()
-}
+pub use veil_proto::identity_proof::session_identity_proof_challenge;
 
 /// Verify the proof for this handshake's key pair. The receiving node still
 /// checks the signed device delegation against its own protocol calendar.
