@@ -200,8 +200,12 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                     );
                     let mut packet = ForwardPayload::decode(&plain)?;
                     assert_eq!(packet.envelope.sender_node_id, *peer);
-                    let dest = clients[1 - from].1;
-                    assert_eq!(packet.envelope.recipient.node_id, dest);
+                    let dest = clients[1 - from].0;
+                    let instance = clients[1 - from].1[..16].try_into().unwrap();
+                    assert_eq!(
+                        packet.envelope.recipient,
+                        veil_proto::recipient::Recipient::specific(dest, instance)
+                    );
                     assert_eq!(packet.next_hop_node_id, *sovereign.node_id());
                     packet.next_hop_node_id = dest;
                     packet.relay_hops += 1;
