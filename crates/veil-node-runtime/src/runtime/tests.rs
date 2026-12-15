@@ -2459,7 +2459,11 @@ async fn applied_publication_time_is_used_at_the_live_listener() {
 
     let remote_dir = tempfile::tempdir().unwrap();
     let local_now = veil_util::unix_secs_now_u64();
-    let witnessed_now = local_now - 2 * 86_400;
+    // The listener's seven-day delegation must be valid on both clocks.
+    // The peer is two days ahead and has a fresh one-hour delegation.
+    // Only the listener needs witnesses to admit it. Using local_now on
+    // the peer would instead exercise transport-only cold boot.
+    let witnessed_now = local_now + 2 * 86_400;
     create_identity(CreateIdentityOptions {
         veil_dir: remote_dir.path().to_path_buf(),
         save_encrypted_with_password: None,
@@ -2492,17 +2496,6 @@ async fn applied_publication_time_is_used_at_the_live_listener() {
     let local_dir = tempfile::tempdir().unwrap();
     let path = local_dir.path().join("config.toml");
     veil_cfg::save_config(&path, &config).unwrap();
-    // Only the remote proof should depend on the applied clock. A listener
-    // created at local_now would itself be two days too new for the witnesses.
-    let key = super::load_signing_key(&config).unwrap();
-    let seed = veil_util::sensitive_bytes::SensitiveBytesN::from_bytes(key.to_bytes());
-    veil_cfg::sovereign_flow::save_standalone_identity_to_dir(
-        local_dir.path(),
-        &seed,
-        witnessed_now - 60,
-        witnessed_now - 60 + veil_proto::identity_document::DELEGATION_VALIDITY_SECS,
-    )
-    .unwrap();
     let runtime = Arc::new(tokio::sync::Mutex::new(
         NodeRuntime::start(&path, true).await.unwrap(),
     ));
@@ -2551,8 +2544,6 @@ async fn applied_publication_time_is_used_at_the_live_listener() {
                 None,
                 Some(SovereignHandshakeCtx {
                     sovereign: &remote,
-                    // The peer has a valid local delegation. With the listener's
-                    // skewed clock it would deliberately request transport only.
                     now_unix_secs: witnessed_now,
                     publication_time: None,
                     local_mlkem_dk_seed: None,
