@@ -43,7 +43,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let reject = std::env::args().any(|arg| arg == "--negative");
     let mut clients = Vec::new();
     let relay = veil_dispatcher::make_test_dispatcher(NodeRole::Core);
-    for attempt in 0..if reject { 15 } else { 1 } {
+    for attempt in 0..if reject { 18 } else { 1 } {
         let mut stream =
             tokio::time::timeout(std::time::Duration::from_secs(30), listener.accept())
                 .await??
@@ -153,13 +153,22 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 .as_ref()
                 .unwrap()
                 .active_device_id;
+            if matches!(attempt, 15 | 17) {
+                clients.clear();
+            }
             clients.push((peer, device, stream, rx, tx));
             // Two isolated browsers. Each publishes and looks up the other
             // via a shared native dispatcher. Only rewrap the transport layer.
-            let order: &[usize] = if attempt == 13 {
+            let order: &[usize] = if attempt == 17 {
+                &[0; 3]
+            } else if attempt == 15 {
+                &[]
+            } else if attempt == 16 {
+                &[0, 0, 0, 1, 1, 1, 0, 1, 1, 0]
+            } else if attempt == 13 {
                 &[0; 6]
             } else {
-                &[1, 1, 1, 1, 1, 1, 0, 0, 0, 1, 1, 1, 0, 1, 0, 1]
+                &[1, 1, 1, 1, 1, 1, 0, 0, 0, 1, 1, 1, 0, 1, 0, 1, 1, 0]
             };
             for &from in order {
                 let (peer, _, stream, rx, _) = &mut clients[from];
@@ -205,7 +214,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 stream.write_all(&encrypted).await?;
                 stream.flush().await?;
             }
-            if attempt == 14 {
+            if matches!(attempt, 14 | 16 | 17) {
                 println!("relayed");
                 for (_, _, stream, _, _) in &mut clients {
                     let _ =
