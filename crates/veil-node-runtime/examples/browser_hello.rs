@@ -37,6 +37,33 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         now + 3600,
     )?;
     let sovereign = veil_identity::sovereign::SovereignIdentity::from_parts(doc, &secret, 0)?;
+    {
+        use ed25519_dalek::Signer;
+        use veil_nostr::{
+            event::{KIND_APP_DATA, hex_lower, sign},
+            rendezvous::{identity_from_seed, keyed_label},
+        };
+        use veil_util::discovery_network::DiscoveryNetworkName;
+        let label = format!(
+            "{}.wss.v1",
+            keyed_label(DiscoveryNetworkName::TESTNET, "ключ")
+        );
+        let url = "wss://bound.trycloudflare.com/ws";
+        let signed = format!("veil.wss.v1\n{label}\n{now}\n{url}");
+        let sig = ed25519_dalek::SigningKey::from_bytes(&seed).sign(signed.as_bytes());
+        let advert = sign(
+            &identity_from_seed(&seed, 0),
+            now as i64,
+            KIND_APP_DATA,
+            vec![
+                vec!["d".into(), label],
+                vec!["expiration".into(), (now + 300).to_string()],
+                vec!["veil".into(), hex_lower(&pk), hex_lower(&sig.to_bytes())],
+            ],
+            url,
+        );
+        println!("advert {}", serde_json::to_string(&advert)?);
+    }
     println!("ready {id}");
     // With --negative the proxy first runs two rejected handshakes
     // and one valid handshake with a corrupted encrypted reply.

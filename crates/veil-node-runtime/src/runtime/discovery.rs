@@ -197,6 +197,29 @@ where
     (tried, taken)
 }
 
+// Nostr authenticates a rotating pseudonym. Bind the endpoint separately
+// to the bootstrap's transport key before any client reveals its device ID.
+fn browser_binding(
+    public: &str,
+    secret: &str,
+    label: &str,
+    now: u64,
+    url: &str,
+) -> Option<Vec<String>> {
+    use base64::{Engine as _, engine::general_purpose::STANDARD};
+    use veil_nostr::event::hex_lower;
+    let pk: [u8; 32] = STANDARD.decode(public).ok()?.try_into().ok()?;
+    let message = format!("veil.wss.v1\n{label}\n{now}\n{url}");
+    let sig = veil_crypto::sign_message(
+        veil_cfg::SignatureAlgorithm::Ed25519,
+        public,
+        secret,
+        message.as_bytes(),
+    )
+    .ok()?;
+    Some(vec!["veil".into(), hex_lower(&pk), hex_lower(&sig)])
+}
+
 async fn browser_endpoint(path: &std::path::Path) -> Option<String> {
     use tokio::io::AsyncReadExt;
     let metadata = tokio::fs::symlink_metadata(path).await.ok()?;
@@ -567,6 +590,7 @@ impl NodeRuntime {
         let live_sessions = Arc::clone(&self.live_sessions);
         let dial_scheme = rendezvous_dial_scheme(config);
         let secret = self.identity.local_identity.private_key.clone();
+        let browser_algo = self.identity.local_identity.algo;
 
         let logger = self.logger.clone();
         let access = self.access();
@@ -609,8 +633,10 @@ impl NodeRuntime {
                         }
                         let label = format!("{}.wss.v1", veil_nostr::rendezvous::keyed_label(name, &rendezvous.key));
                         let key = identity_from_seed(secret.as_bytes(), epoch_of(now));
+                        if browser_algo != veil_cfg::SignatureAlgorithm::Ed25519 { continue; }
+                        let Some(binding) = browser_binding(&my_pubkey, &secret, &label, now, &url) else { continue };
                         let event = sign(&key, now as i64, KIND_APP_DATA,
-                            vec![vec!["d".into(), label], vec!["expiration".into(), (now + 300).to_string()]], &url);
+                            vec![vec!["d".into(), label], vec!["expiration".into(), (now + 300).to_string()], binding], &url);
                         let mut pending = FuturesUnordered::new();
                         for &relay in PUBLIC_RELAYS {
                             pending.push(publish(&ctx, relay, &event, DEFAULT_TIMEOUT));
@@ -1319,6 +1345,28 @@ impl NodeRuntime {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn browser_advertisement_is_bound_to_the_transport_key() {
+        use base64::{Engine as _, engine::general_purpose::STANDARD};
+        let key = ed25519_dalek::SigningKey::from_bytes(&[17; 32]);
+        let pk = STANDARD.encode(key.verifying_key().as_bytes());
+        let tag = super::browser_binding(
+            &pk,
+            &STANDARD.encode(key.to_bytes()),
+            "test.wss.v1",
+            42,
+            "wss://seed.trycloudflare.com/ws",
+        )
+        .unwrap();
+        assert_eq!(
+            tag[1],
+            veil_nostr::event::hex_lower(key.verifying_key().as_bytes())
+        );
+        use ed25519_dalek::Signer;
+        let expected = key.sign(b"veil.wss.v1\ntest.wss.v1\n42\nwss://seed.trycloudflare.com/ws");
+        assert_eq!(tag[2], veil_nostr::event::hex_lower(&expected.to_bytes()));
+    }
+
     #[tokio::test]
     async fn only_fresh_browser_tunnel_files_are_published() {
         let dir = tempfile::tempdir().unwrap();
