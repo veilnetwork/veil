@@ -95,12 +95,17 @@ impl PeerMlKemKey {
     }
 }
 
+#[cfg(not(target_arch = "wasm32"))]
+use std::time::Instant;
+#[cfg(target_arch = "wasm32")]
+use web_time::Instant;
+
 /// Cached peer ML-KEM-768 encapsulation keys: `peer_id → (key, cached_at)`.
 ///
 /// The `cached_at` timestamp is used for TTL-based eviction in the maintenance
 /// loop (see `IpcConfig::e2e_key_ttl_secs`); the key's own signed window is
 /// checked at every read (see [`PeerMlKemKey::usable_at`]).
-pub type PeerMlKemCache = std::collections::HashMap<[u8; 32], (PeerMlKemKey, std::time::Instant)>;
+pub type PeerMlKemCache = std::collections::HashMap<[u8; 32], (PeerMlKemKey, crate::Instant)>;
 
 type DK768 = DecapsulationKey<MlKem768>;
 

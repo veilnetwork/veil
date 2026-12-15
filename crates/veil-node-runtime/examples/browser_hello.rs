@@ -150,6 +150,18 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             let dispatcher = make_test_dispatcher(NodeRole::Core);
             let peer = result.remote_identity_payload.node_id;
             let mut document = None;
+            let mut remote = None;
+            let mut dk = [0; 64];
+            OsRng.fill_bytes(&mut dk);
+            let me = veil_e2e::RatchetIdentity {
+                local_node_id: *sovereign.node_id(),
+                local_instance_id: sovereign.active_instance_id(),
+                seed_ring: Arc::new(veil_e2e::MlKemSeedRing::new(
+                    0,
+                    dk,
+                    veil_e2e::keypair_from_dk_seed(&dk)?.0,
+                )),
+            };
             let mut messages = Vec::new();
             for _ in 0..3 {
                 messages.extend([DiscoveryMsg::Store, DiscoveryMsg::FindValue]);
@@ -220,6 +232,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                             veil_crypto::x3dh::PreparedEncapsulator::from_bytes(
                                 &verified.mlkem_pubkey,
                             )?;
+                            remote = Some(verified);
                         }
                         _ => unreachable!(),
                     }
@@ -256,10 +269,10 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                         plain = FindValueResponse::Value(reg.encode()).encode();
                     } else if matches!(index, 11 | 14) {
                         use veil_proto::discovery::{FindValuePayload, FindValueResponse};
-                        let (ek, _dk) = veil_crypto::x3dh::generate_prekey();
+                        let ek = me.seed_ring.current_ek();
                         let mut cert = sovereign.sign_mlkem_cert(
-                            ek,
-                            veil_crypto::kex::generate_ephemeral().public_key,
+                            ek.to_vec(),
+                            me.seed_ring.current_ratchet_pk(),
                             now - 10,
                             now + 1800,
                             1,
@@ -303,6 +316,100 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                     let encrypted = tx.seal(&plain, &frame_aad(&reply)).unwrap();
                     stream.write_all(&encode_header(&reply)).await?;
                     stream.write_all(&encrypted).await?;
+                    stream.flush().await?;
+                }
+            }
+            if attempt == 12 {
+                use veil_e2e::ratchet::{self, PeerDeviceKeys, PeerRatchetKeys, RatchetStore};
+                use veil_proto::{
+                    delivery::ForwardPayload, family::DeliveryMsg, recipient::Recipient,
+                };
+                let cert = remote.unwrap();
+                let mut devices = PeerDeviceKeys::default();
+                devices.remember_verified_device(
+                    cert.instance_id,
+                    cert.ratchet_x25519_pubkey,
+                    cert.valid_from_unix..=cert.valid_until_unix,
+                    cert.device_id,
+                );
+                let store = RatchetStore::new();
+                let app = |id| veil_app::address::app_id(id, "xveil", "inbox");
+                for n in 0..2 {
+                    let mut header = [0; HEADER_SIZE];
+                    tokio::time::timeout(
+                        std::time::Duration::from_secs(8),
+                        stream.read_exact(&mut header),
+                    )
+                    .await??;
+                    let h = decode_header(&header)?;
+                    assert_eq!(
+                        (h.family, h.msg_type),
+                        (FrameFamily::Delivery as u8, DeliveryMsg::Forward as u16)
+                    );
+                    assert!(h.body_len < 16384);
+                    let mut body = vec![0; h.body_len as usize];
+                    stream.read_exact(&mut body).await?;
+                    let mut forward =
+                        ForwardPayload::decode(&rx.open(&body, &frame_aad(&h)).unwrap())?;
+                    let env = &mut forward.envelope;
+                    assert_eq!(
+                        env.recipient,
+                        Recipient::specific(me.local_node_id, me.local_instance_id)
+                    );
+                    assert_eq!(
+                        (
+                            env.sender_node_id,
+                            env.src_app_id,
+                            env.app_id,
+                            env.endpoint_id
+                        ),
+                        (peer, app(&peer), app(&me.local_node_id), 0)
+                    );
+                    let now = veil_util::unix_secs_now_u64();
+                    let opened =
+                        ratchet::open(&store, &me, &peer, &env.payload, Some(&devices), now)
+                            .unwrap();
+                    assert!(opened.authenticated);
+                    let msg: serde_json::Value = serde_json::from_slice(&opened.plaintext)?;
+                    let answer = if n == 0 {
+                        assert_eq!(msg["t"], 0);
+                        assert_eq!(msg["cr"].as_str().unwrap().len(), 36);
+                        assert_eq!(
+                            msg["fid"],
+                            format!("request:{}", msg["i"].as_str().unwrap())
+                        );
+                        serde_json::json!({"t":1,"b":"","cr":msg["cr"]})
+                    } else {
+                        assert_eq!(msg["t"], 2);
+                        assert_eq!(msg["b"], "Привет из браузера");
+                        serde_json::json!({"t":2,"b":"Ответ из Veil","i":"ff123456-0000-4000-8000-0123456789ab"})
+                    };
+                    let keys = PeerRatchetKeys {
+                        node_id: &peer,
+                        instance_id: &cert.instance_id,
+                        mlkem_ek: &cert.mlkem_pubkey,
+                        ratchet_pk: &cert.ratchet_x25519_pubkey,
+                        authorized_until_unix: cert.valid_until_unix,
+                    };
+                    env.payload =
+                        ratchet::seal(&store, &me, keys, &serde_json::to_vec(&answer)?, now)
+                            .unwrap()
+                            .0;
+                    env.sender_node_id = me.local_node_id;
+                    env.recipient = Recipient::specific(cert.device_id.unwrap(), cert.instance_id);
+                    forward.next_hop_node_id = peer;
+                    std::mem::swap(&mut env.app_id, &mut env.src_app_id);
+                    OsRng.fill_bytes(&mut env.content_id);
+                    let original = forward.encode();
+                    let mut damaged = forward.clone();
+                    *damaged.envelope.payload.last_mut().unwrap() ^= 1;
+                    for plain in [damaged.encode(), original.clone(), original] {
+                        let mut reply = FrameHeader::new(h.family, h.msg_type);
+                        reply.body_len = (plain.len() + AEAD_OVERHEAD) as u32;
+                        let encrypted = tx.seal(&plain, &frame_aad(&reply)).unwrap();
+                        stream.write_all(&encode_header(&reply)).await?;
+                        stream.write_all(&encrypted).await?;
+                    }
                     stream.flush().await?;
                 }
             }

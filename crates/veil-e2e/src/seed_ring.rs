@@ -31,8 +31,9 @@
 //! been bitten by before. So [`MlKemSeedRing::rotate`] REFUSES an overlap under
 //! [`MLKEM_SEED_MIN_OVERLAP_SECS`] rather than accepting it and losing mail.
 
+use crate::Instant;
 use std::sync::RwLock;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use veil_util::sensitive_bytes::SensitiveBytesN;
 use zeroize::Zeroizing;

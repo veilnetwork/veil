@@ -508,7 +508,7 @@ struct Entry {
     peer_sent_at: u64,
     /// When a prologue was last allowed to try unseating this conversation
     /// ([`DISPLACE_TRY_INTERVAL_SECS`]). In memory only.
-    last_displace_try: Option<std::time::Instant>,
+    last_displace_try: Option<crate::Instant>,
     recovery: recovery::Recovery,
 }
 
@@ -2296,7 +2296,7 @@ fn open_inner(
                         // own restart wedge-drop the conversation and lose the
                         // message that would have let it in. Counted below if
                         // the answer is no.
-                        entry.last_displace_try = Some(std::time::Instant::now());
+                        entry.last_displace_try = Some(crate::Instant::now());
                         only_to_ask_fresher = Some(RatchetSpliceError::Ratchet(e));
                     } else {
                         if kind == KIND_FRAME && count_frame_failure(entry) {
@@ -7470,7 +7470,7 @@ mod tests {
             .next()
             .unwrap()
             .last_displace_try = Some(
-            std::time::Instant::now() - std::time::Duration::from_secs(DISPLACE_TRY_INTERVAL_SECS),
+            crate::Instant::now() - std::time::Duration::from_secs(DISPLACE_TRY_INTERVAL_SECS),
         );
         assert_eq!(
             open_at(
@@ -7762,7 +7762,7 @@ mod tests {
             .get_mut(&key)
             .unwrap()
             .last_displace_try = Some(
-            std::time::Instant::now() - std::time::Duration::from_secs(DISPLACE_TRY_INTERVAL_SECS),
+            crate::Instant::now() - std::time::Duration::from_secs(DISPLACE_TRY_INTERVAL_SECS),
         );
         assert!(open_at(&b, &a, &second, NOW - 3600).is_err());
         let again = b.store.restart_challenge(a.node_id, &second).unwrap();

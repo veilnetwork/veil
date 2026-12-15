@@ -3,7 +3,8 @@
 //! ACK key. Only the sender still holding that pending initiation can bind
 //! the nonce into the AEAD of a subsequent frame. Nothing here resets a root.
 use super::*;
-use std::time::{Duration, Instant};
+use crate::Instant;
+use std::time::Duration;
 
 pub(super) const CONFIRM: u8 = 2;
 const TTL: Duration = Duration::from_secs(120);
