@@ -197,6 +197,34 @@ where
     (tried, taken)
 }
 
+async fn browser_endpoint(path: &std::path::Path) -> Option<String> {
+    use tokio::io::AsyncReadExt;
+    let metadata = tokio::fs::symlink_metadata(path).await.ok()?;
+    if !metadata.is_file() || metadata.modified().ok()?.elapsed().ok()?.as_secs() > 60 {
+        return None;
+    }
+    let mut url = String::new();
+    tokio::fs::File::open(path)
+        .await
+        .ok()?
+        .take(160)
+        .read_to_string(&mut url)
+        .await
+        .ok()?;
+    let url = url.trim();
+    let host = url
+        .strip_prefix("wss://")?
+        .strip_suffix(".trycloudflare.com/ws")?;
+    (!host.is_empty()
+        && host.len() <= 63
+        && !host.starts_with('-')
+        && !host.ends_with('-')
+        && host
+            .bytes()
+            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-'))
+    .then(|| url.to_owned())
+}
+
 impl NodeRuntime {
     pub fn spawn_mainline_discovery_task(&mut self, config: &veil_cfg::Config) {
         if !config
@@ -556,10 +584,45 @@ impl NodeRuntime {
                 return;
             };
 
+            // Keep the native discovery cadence unchanged. Only bootstrap operators
+            // explicitly running a tunnel publisher need the extra timer.
+            let endpoint_file = std::env::var_os("VEIL_WSS_ENDPOINT_FILE")
+                .filter(|_| announce_self)
+                .map(std::path::PathBuf::from);
+            let mut check = tokio::time::interval(std::time::Duration::from_secs(10));
+            check.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+            let mut last: Option<(String, tokio::time::Instant)> = None;
             let mut ticker = tokio::time::interval(RENDEZVOUS_INTERVAL);
             ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
             loop {
                 tokio::select! {
+                    _ = check.tick(), if endpoint_file.is_some() => {
+                        let Some(path) = endpoint_file.as_ref() else { continue };
+                        let now = std::time::SystemTime::now()
+                            .duration_since(std::time::UNIX_EPOCH).unwrap_or_default().as_secs();
+                        if !announce_schedule.announcing_at(now, &access.local_node_id) {
+                            continue;
+                        }
+                        let Some(url) = browser_endpoint(path).await else { continue };
+                        if last.as_ref().is_some_and(|(previous, at)| previous == &url && at.elapsed().as_secs() < 120) {
+                            continue;
+                        }
+                        let label = format!("{}.wss.v1", veil_nostr::rendezvous::keyed_label(name, &rendezvous.key));
+                        let key = identity_from_seed(secret.as_bytes(), epoch_of(now));
+                        let event = sign(&key, now as i64, KIND_APP_DATA,
+                            vec![vec!["d".into(), label], vec!["expiration".into(), (now + 300).to_string()]], &url);
+                        let mut pending = FuturesUnordered::new();
+                        for &relay in PUBLIC_RELAYS {
+                            pending.push(publish(&ctx, relay, &event, DEFAULT_TIMEOUT));
+                        }
+                        let mut accepted = 0;
+                        while let Some(result) = pending.next().await {
+                            if result.is_ok() { accepted += 1; }
+                        }
+                        logger.info("nostr.browser", format!("WSS announcement accepted by {accepted} relays"));
+                        last = Some((url, tokio::time::Instant::now()));
+                        continue;
+                    }
                     _ = ticker.tick() => {}
                     _ = economy.changed(), if peer_target.is_some() => {
                         if *economy.borrow_and_update() { continue; }
@@ -1256,6 +1319,31 @@ impl NodeRuntime {
 
 #[cfg(test)]
 mod tests {
+    #[tokio::test]
+    async fn only_fresh_browser_tunnel_files_are_published() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("wss");
+        for bad in [
+            "ws://localhost/ws",
+            "wss://bad.trycloudflare.com.evil/ws",
+            "wss://x@seed.trycloudflare.com/ws",
+            "wss://seed.trycloudflare.com/admin",
+        ] {
+            std::fs::write(&file, bad).unwrap();
+            assert!(super::browser_endpoint(&file).await.is_none());
+        }
+        let url = "wss://seed-1.trycloudflare.com/ws";
+        std::fs::write(&file, url).unwrap();
+        assert_eq!(super::browser_endpoint(&file).await.as_deref(), Some(url));
+        std::fs::File::options()
+            .write(true)
+            .open(&file)
+            .unwrap()
+            .set_modified(std::time::UNIX_EPOCH + std::time::Duration::from_secs(1234567890))
+            .unwrap();
+        assert!(super::browser_endpoint(&file).await.is_none());
+    }
+
     use super::{
         MAX_RENDEZVOUS_ATTEMPTS, MAX_RENDEZVOUS_PEERS, RENDEZVOUS_INTERVAL,
         dial_remembered_concurrently, mobile_fallback_target_met, next_failing_passes,
