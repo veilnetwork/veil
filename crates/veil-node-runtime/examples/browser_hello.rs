@@ -142,6 +142,62 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             stream.write_all(&output).await?;
             stream.flush().await?;
         }
+        if reject && matches!(attempt, 8 | 12) {
+            use veil_dispatcher::{DispatchResult, make_test_dispatcher};
+            use veil_proto::{
+                discovery::StorePayload, family::DiscoveryMsg, identity_document::IdentityDocument,
+            };
+            let dispatcher = make_test_dispatcher(NodeRole::Core);
+            let peer = result.remote_identity_payload.node_id;
+            for expected in [DiscoveryMsg::Store, DiscoveryMsg::FindValue] {
+                let mut header = [0; HEADER_SIZE];
+                tokio::time::timeout(
+                    std::time::Duration::from_secs(8),
+                    stream.read_exact(&mut header),
+                )
+                .await??;
+                let h = decode_header(&header)?;
+                assert_eq!(
+                    (h.family, h.msg_type),
+                    (FrameFamily::Discovery as u8, expected as u16)
+                );
+                assert!(h.body_len < 8192);
+                let mut body = vec![0; h.body_len as usize];
+                stream.read_exact(&mut body).await?;
+                let plain = rx.open(&body, &frame_aad(&h)).unwrap();
+                if h.msg_type == DiscoveryMsg::Store as u16 {
+                    let store = StorePayload::decode(&plain)?;
+                    let doc = IdentityDocument::decode(&store.value)?;
+                    assert_eq!(doc.node_id, peer);
+                    assert_eq!(store.key, IdentityDocument::dht_key(&peer));
+                    veil_identity::verify::verify_identity_document(
+                        &doc,
+                        veil_util::unix_secs_now_u64(),
+                    )
+                    .unwrap();
+                    // Simulate a soft dropped write in the first signed session.
+                    if attempt == 12 {
+                        assert!(matches!(
+                            dispatcher.dispatch(&h, &plain, peer),
+                            DispatchResult::NoResponse
+                        ));
+                    }
+                } else {
+                    assert_ne!(h.request_id, 0);
+                    let DispatchResult::Response(response) = dispatcher.dispatch(&h, &plain, peer)
+                    else {
+                        panic!("no discovery response")
+                    };
+                    let mut reply = decode_header(&response[..HEADER_SIZE])?;
+                    let plain = &response[HEADER_SIZE..];
+                    reply.body_len = (plain.len() + AEAD_OVERHEAD) as u32;
+                    let encrypted = tx.seal(plain, &frame_aad(&reply)).unwrap();
+                    stream.write_all(&encode_header(&reply)).await?;
+                    stream.write_all(&encrypted).await?;
+                    stream.flush().await?;
+                }
+            }
+        }
         println!("confirmed");
         if attempt == 6 {
             continue;
