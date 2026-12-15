@@ -102,6 +102,27 @@ const OKM_LEN_DIVISIBLE: () = assert!(
 const _: () = OKM_LEN_VALID;
 const _: () = OKM_LEN_DIVISIBLE;
 
+/// OVL1 confirmation bound to both direction transcripts and node IDs.
+pub fn compute_confirm_mac(
+    shared_secret: &[u8; 32],
+    local_node_id: [u8; 32],
+    remote_node_id: [u8; 32],
+    transcript_hash: &[u8; 32],
+) -> [u8; 32] {
+    let (small, large) = if local_node_id <= remote_node_id {
+        (local_node_id, remote_node_id)
+    } else {
+        (remote_node_id, local_node_id)
+    };
+    let mut mac_hasher = blake3::Hasher::new();
+    mac_hasher.update(b"ovl1-session-confirm-v2");
+    mac_hasher.update(shared_secret);
+    mac_hasher.update(&small);
+    mac_hasher.update(&large);
+    mac_hasher.update(transcript_hash);
+    *mac_hasher.finalize().as_bytes()
+}
+
 /// Derive `SessionKeys` from the X25519 shared secret and the two node IDs.
 ///
 /// `local_node_id` and `remote_node_id` are the 32-byte BLAKE3 node IDs from

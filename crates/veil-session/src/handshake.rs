@@ -1166,25 +1166,7 @@ pub fn verify_hello_matches_identity(
 /// domain separation: a peer that still computes the v1 MAC will
 /// produce a different value, fail comparison, and the handshake
 /// aborts cleanly rather than silently diverging.
-pub fn compute_confirm_mac(
-    shared_secret: &[u8; 32],
-    local_node_id: [u8; 32],
-    remote_node_id: [u8; 32],
-    transcript_hash: &[u8; 32],
-) -> [u8; 32] {
-    let (small, large) = if local_node_id <= remote_node_id {
-        (local_node_id, remote_node_id)
-    } else {
-        (remote_node_id, local_node_id)
-    };
-    let mut mac_hasher = blake3::Hasher::new();
-    mac_hasher.update(b"ovl1-session-confirm-v2");
-    mac_hasher.update(shared_secret);
-    mac_hasher.update(&small);
-    mac_hasher.update(&large);
-    mac_hasher.update(transcript_hash);
-    *mac_hasher.finalize().as_bytes()
-}
+pub use veil_crypto::session_kdf::compute_confirm_mac;
 
 /// sign ephemeral pubkey with long-term identity key. Returns
 /// an empty Vec on any signing error (the far side will then reject the
