@@ -638,9 +638,15 @@ impl NodeRuntime {
                             vec![vec!["d".to_owned(), label.clone()]],
                             &content,
                         );
-                        for relay in PUBLIC_RELAYS {
+                        let pending = FuturesUnordered::new();
+                        for &relay in PUBLIC_RELAYS {
+                            let request = publish(&ctx, relay, &event, DEFAULT_TIMEOUT);
+                            pending.push(async move { (relay, request.await) });
+                        }
+                        let mut pending = pending;
+                        while let Some((relay, result)) = pending.next().await {
                             offered += 1;
-                            match publish(&ctx, relay, &event, DEFAULT_TIMEOUT).await {
+                            match result {
                                 Ok(()) => stored += 1,
                                 Err(e) => {
                                     logger.debug("nostr.publish_failed", format!("{relay}: {e}"))
@@ -666,16 +672,23 @@ impl NodeRuntime {
                 // the draw has to run over the whole rendezvous, not over
                 // whichever relay answered first.
                 let mut candidates: Vec<String> = Vec::new();
-                for relay in PUBLIC_RELAYS {
-                    let answers = query_labels(
+                // The relay set is fixed locally. One socket per relay, no
+                // detached tasks. Drain results as they arrive, but keep the
+                // random draw below independent of response latency.
+                let pending = FuturesUnordered::new();
+                for &relay in PUBLIC_RELAYS {
+                    let request = query_labels(
                         &ctx,
                         relay,
                         KIND_APP_DATA,
                         &labels,
                         MAX_RENDEZVOUS_PEERS * 4,
                         DEFAULT_TIMEOUT,
-                    )
-                    .await;
+                    );
+                    pending.push(async move { (relay, request.await) });
+                }
+                let mut pending = pending;
+                while let Some((relay, answers)) = pending.next().await {
                     for answer in answers {
                         let events = match answer {
                             Ok(events) => events,

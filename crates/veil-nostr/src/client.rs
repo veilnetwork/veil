@@ -212,7 +212,8 @@ pub async fn query(
 }
 
 /// Query each label with its own limit and subscription, sharing the TLS
-/// connection for one relay. The returned results follow the label order.
+/// connection and one timeout budget for the entire relay. Completed labels
+/// survive a later timeout. The returned results follow the label order.
 pub async fn query_labels(
     ctx: &TransportContext,
     url: &str,
@@ -239,7 +240,13 @@ where
     let mut socket = None;
     let mut results = Vec::with_capacity(labels.len());
     let cap = limit.min(MAX_EVENTS);
+    let started = tokio::time::Instant::now();
     for (index, label) in labels.iter().enumerate() {
+        let remaining = timeout.saturating_sub(started.elapsed());
+        if remaining.is_zero() {
+            results.push(Err(RelayError::Timeout));
+            continue;
+        }
         let sub = format!("veil-{index}");
         let label = label.as_ref();
         let work = async {
@@ -266,7 +273,7 @@ where
             result
         };
         results.push(
-            tokio::time::timeout(timeout, work)
+            tokio::time::timeout(remaining, work)
                 .await
                 .unwrap_or(Err(RelayError::Timeout)),
         );
@@ -458,6 +465,30 @@ mod tests {
     #[tokio::test]
     async fn a_relay_that_disconnects_after_the_first_label_is_reopened() {
         check_label_queries(true).await;
+    }
+
+    #[tokio::test]
+    async fn unreachable_relay_spends_only_one_connect_budget_across_labels() {
+        let mut attempts = 0;
+        let results = query_labels_with::<tokio::io::DuplexStream, _>(
+            "unresponsive relay",
+            crate::event::KIND_APP_DATA,
+            &["stable", "today", "yesterday"],
+            1,
+            Duration::from_millis(20),
+            || {
+                attempts += 1;
+                std::future::pending()
+            },
+        )
+        .await;
+        assert_eq!(attempts, 1);
+        assert_eq!(results.len(), 3);
+        assert!(
+            results
+                .iter()
+                .all(|result| matches!(result, Err(RelayError::Timeout)))
+        );
     }
 
     async fn check_label_queries(disconnect_first: bool) {
