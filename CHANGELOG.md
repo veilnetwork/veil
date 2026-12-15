@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+## v0.12.10 — 2026-12-16
+
+- Bound discovery time across Nostr relays and rendezvous labels so a slow relay cannot stall the search.
+
 ## v0.12.9 — 2026-12-14
 
 - Recover one-way conversations after device key rotation or restoration
