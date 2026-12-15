@@ -41,7 +41,9 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     // With --negative the proxy first runs two rejected handshakes
     // and one valid handshake with a corrupted encrypted reply.
     let reject = std::env::args().any(|arg| arg == "--negative");
-    for attempt in 0..if reject { 13 } else { 1 } {
+    let mut clients = Vec::new();
+    let relay = veil_dispatcher::make_test_dispatcher(NodeRole::Core);
+    for attempt in 0..if reject { 15 } else { 1 } {
         let mut stream =
             tokio::time::timeout(std::time::Duration::from_secs(30), listener.accept())
                 .await??
@@ -141,6 +143,77 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             }
             stream.write_all(&output).await?;
             stream.flush().await?;
+        }
+        if attempt >= 13 {
+            use veil_dispatcher::DispatchResult;
+            use veil_proto::{delivery::ForwardPayload, family::DeliveryMsg};
+            let peer = result.remote_identity_payload.node_id;
+            let device = result
+                .validated_sovereign_identity
+                .as_ref()
+                .unwrap()
+                .active_device_id;
+            clients.push((peer, device, stream, rx, tx));
+            // Two isolated browsers. Each publishes and looks up the other
+            // via a shared native dispatcher. Only rewrap the transport layer.
+            let order: &[usize] = if attempt == 13 {
+                &[0; 6]
+            } else {
+                &[1, 1, 1, 1, 1, 1, 0, 0, 0, 1, 1, 1, 0, 1, 0, 1]
+            };
+            for &from in order {
+                let (peer, _, stream, rx, _) = &mut clients[from];
+                let mut header = [0; HEADER_SIZE];
+                tokio::time::timeout(
+                    std::time::Duration::from_secs(12),
+                    stream.read_exact(&mut header),
+                )
+                .await??;
+                let h = decode_header(&header)?;
+                assert!(h.body_len < 16384);
+                let mut body = vec![0; h.body_len as usize];
+                stream.read_exact(&mut body).await?;
+                let plain = rx.open(&body, &frame_aad(&h)).unwrap();
+                let (to, mut out, data) = if h.family == FrameFamily::Discovery as u8 {
+                    match relay.dispatch(&h, &plain, *peer) {
+                        DispatchResult::Response(response) => (
+                            from,
+                            decode_header(&response[..HEADER_SIZE])?,
+                            response[HEADER_SIZE..].to_vec(),
+                        ),
+                        DispatchResult::NoResponse => continue,
+                        _ => panic!("invalid discovery frame"),
+                    }
+                } else {
+                    assert_eq!(
+                        (h.family, h.msg_type),
+                        (FrameFamily::Delivery as u8, DeliveryMsg::Forward as u16)
+                    );
+                    let mut packet = ForwardPayload::decode(&plain)?;
+                    assert_eq!(packet.envelope.sender_node_id, *peer);
+                    let dest = clients[1 - from].1;
+                    assert_eq!(packet.envelope.recipient.node_id, dest);
+                    assert_eq!(packet.next_hop_node_id, *sovereign.node_id());
+                    packet.next_hop_node_id = dest;
+                    packet.relay_hops += 1;
+                    (1 - from, h, packet.encode())
+                };
+                let (_, _, stream, _, tx) = &mut clients[to];
+                out.body_len = (data.len() + AEAD_OVERHEAD) as u32;
+                let encrypted = tx.seal(&data, &frame_aad(&out)).unwrap();
+                stream.write_all(&encode_header(&out)).await?;
+                stream.write_all(&encrypted).await?;
+                stream.flush().await?;
+            }
+            if attempt == 14 {
+                println!("relayed");
+                for (_, _, stream, _, _) in &mut clients {
+                    let _ =
+                        tokio::time::timeout(std::time::Duration::from_secs(3), stream.read_u8())
+                            .await;
+                }
+            }
+            continue;
         }
         if reject && matches!(attempt, 8 | 12) {
             use veil_dispatcher::{DispatchResult, make_test_dispatcher};
