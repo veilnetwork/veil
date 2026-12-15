@@ -15,30 +15,31 @@ test-low-difficulty = ["veil-crypto/test-low-difficulty", "veil-proto/test-low-d
 
 [dependencies]
 veil-crypto = { path = "../veil-crypto" }
-veil-dht = { path = "../veil-dht" }
-veil-error = { path = "../veil-error" }
 veil-proto = { path = "../veil-proto" }
 veil-types = { path = "../veil-types" }
 veil-util = { path = "../veil-util" }
+blake3 = "1.5"
+ed25519-dalek = "3"
+rand_core = { version = "0.6", features = ["getrandom"] }
+chacha20poly1305 = "0.10"
+zeroize = "1"
+thiserror = "2.0"
 
+[target.'cfg(not(target_arch = "wasm32"))'.dependencies]
+veil-dht = { path = "../veil-dht" }
+veil-error = { path = "../veil-error" }
 argon2 = "0.5"
 async-trait = "0.1"
 base64 = "0.22"
 bip39 = { version = "2", default-features = false, features = ["std"] }
-blake3 = "1.5"
-chacha20poly1305 = "0.10"
-ed25519-dalek = "3"
 ipnet = { version = "2.12", features = ["serde"] }
 log = "0.4"
 pqcrypto-falcon = { package = "veil-falcon-bindings", path = "../../third_party/pqcrypto-falcon", default-features = false, features = ["std"] }
 pqcrypto-traits = "0.3"
-rand_core = { version = "0.6", features = ["getrandom"] }
 serde = { version = "1.0", features = ["derive"] }
 subtle = "2"
-thiserror = "2.0"
 tokio = { version = "1.42", features = ["sync", "rt", "macros", "time", "io-util", "net"] }
 x25519-dalek = { version = "3", features = ["getrandom", "static_secrets"] }
-zeroize = "1"
 
 [target.'cfg(unix)'.dependencies]
 libc = "0.2"

@@ -30,12 +30,16 @@
 //! through [`verify_identity_document`].
 
 use ed25519_dalek::{Signature as EdSignature, Verifier as _, VerifyingKey as EdVerifyingKey};
+#[cfg(not(target_arch = "wasm32"))]
+use veil_proto::identity_document::ALGO_FALCON512;
+#[cfg(not(target_arch = "wasm32"))]
 use pqcrypto_falcon::falcon512;
+#[cfg(not(target_arch = "wasm32"))]
 use pqcrypto_traits::sign::{DetachedSignature as _, PublicKey as _};
 
 use veil_crypto::identity::compute_node_id;
 use veil_proto::identity_document::{
-    ALGO_ED25519, ALGO_FALCON512, CERTIFY_CONTEXT, DOC_SIG_CONTEXT, IdentityDocument, IdentityKey,
+    ALGO_ED25519, CERTIFY_CONTEXT, DOC_SIG_CONTEXT, IdentityDocument, IdentityKey,
 };
 use veil_proto::identity_proof::IdentityProof;
 
@@ -486,6 +490,7 @@ pub(crate) fn verify_sig_raw(
             vk.verify(message, &sig)
                 .map_err(|_| VerifyError::DocumentSigInvalid) // remapped by caller
         }
+        #[cfg(not(target_arch = "wasm32"))]
         ALGO_FALCON512 => {
             let pk = falcon512::PublicKey::from_bytes(public_key).map_err(|e| {
                 VerifyError::InvalidPubkey {
@@ -503,6 +508,7 @@ pub(crate) fn verify_sig_raw(
             falcon512::verify_detached_signature(&sig, message, &pk)
                 .map_err(|_| VerifyError::DocumentSigInvalid)
         }
+        #[cfg(not(target_arch = "wasm32"))]
         veil_proto::identity_document::ALGO_ED25519_FALCON512_HYBRID => {
             // hybrid IdentityDocument verify — delegate to
             // the canonical hybrid verify in `veil-crypto` via the
@@ -520,6 +526,7 @@ pub(crate) fn verify_sig_raw(
             )
             .map_err(|_| VerifyError::DocumentSigInvalid)
         }
+        #[cfg(not(target_arch = "wasm32"))]
         veil_proto::identity_document::ALGO_ED25519_FALCON1024_HYBRID => {
             // Phase 10 follow-up: Falcon-1024 hybrid IdentityDocument
             // verify.  Same delegation pattern as the 512-hybrid arm
@@ -798,6 +805,7 @@ fn verify_proof_sig(
             vk.verify(message, &sig)
                 .map_err(|_| ProofVerifyError::EphemeralSigInvalid)
         }
+        #[cfg(not(target_arch = "wasm32"))]
         ALGO_FALCON512 => {
             let pk = falcon512::PublicKey::from_bytes(public_key).map_err(|e| {
                 ProofVerifyError::InvalidPubkey {
@@ -815,6 +823,7 @@ fn verify_proof_sig(
             falcon512::verify_detached_signature(&sig, message, &pk)
                 .map_err(|_| ProofVerifyError::EphemeralSigInvalid)
         }
+        #[cfg(not(target_arch = "wasm32"))]
         veil_proto::identity_document::ALGO_ED25519_FALCON512_HYBRID => {
             // hybrid IdentityProof verify — same delegation
             // pattern as `verify_sig_raw` above; both must verify.
@@ -828,6 +837,7 @@ fn verify_proof_sig(
             )
             .map_err(|_| ProofVerifyError::EphemeralSigInvalid)
         }
+        #[cfg(not(target_arch = "wasm32"))]
         veil_proto::identity_document::ALGO_ED25519_FALCON1024_HYBRID => {
             // Phase 10 follow-up: Falcon-1024 hybrid IdentityProof
             // verify.  Same delegation pattern as the 512-hybrid arm.

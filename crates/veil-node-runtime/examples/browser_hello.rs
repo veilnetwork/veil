@@ -149,7 +149,11 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             };
             let dispatcher = make_test_dispatcher(NodeRole::Core);
             let peer = result.remote_identity_payload.node_id;
-            for expected in [DiscoveryMsg::Store, DiscoveryMsg::FindValue] {
+            let mut messages = vec![DiscoveryMsg::Store, DiscoveryMsg::FindValue];
+            if attempt == 12 {
+                messages.extend((0..6).map(|_| DiscoveryMsg::FindValue));
+            }
+            for (index, expected) in messages.into_iter().enumerate() {
                 let mut header = [0; HEADER_SIZE];
                 tokio::time::timeout(
                     std::time::Duration::from_secs(8),
@@ -189,9 +193,34 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                         panic!("no discovery response")
                     };
                     let mut reply = decode_header(&response[..HEADER_SIZE])?;
-                    let plain = &response[HEADER_SIZE..];
+                    let rx_body = plain;
+                    let mut plain = response[HEADER_SIZE..].to_vec();
+                    if index >= 2 {
+                        use veil_proto::discovery::{FindValuePayload, FindValueResponse};
+                        let requested = FindValuePayload::decode(&rx_body)?;
+                        let mut contact =
+                            veil_identity::sovereign_flow::build_standalone_identity_document(
+                                &secret,
+                                now - 120,
+                                if index == 4 { now - 60 } else { now + 3600 },
+                            )?;
+                        if index == 3 {
+                            contact.document_sig[0] ^= 1;
+                        }
+                        if index == 6 {
+                            contact.master_algo = veil_proto::identity_document::ALGO_FALCON512;
+                        }
+                        if index != 5 {
+                            assert_eq!(requested.key, IdentityDocument::dht_key(&contact.node_id));
+                        } else {
+                            assert_ne!(requested.key, IdentityDocument::dht_key(&contact.node_id));
+                        }
+                        if index != 2 {
+                            plain = FindValueResponse::Value(contact.encode()).encode();
+                        }
+                    }
                     reply.body_len = (plain.len() + AEAD_OVERHEAD) as u32;
-                    let encrypted = tx.seal(plain, &frame_aad(&reply)).unwrap();
+                    let encrypted = tx.seal(&plain, &frame_aad(&reply)).unwrap();
                     stream.write_all(&encode_header(&reply)).await?;
                     stream.write_all(&encrypted).await?;
                     stream.flush().await?;

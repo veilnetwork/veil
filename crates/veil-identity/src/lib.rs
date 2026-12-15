@@ -31,42 +31,72 @@
 //! [`pair_runtime`] — pair-with-other-device orchestration.
 //! [`pair_transport`] — pair-session transport adapter.
 
+#[cfg(not(target_arch = "wasm32"))]
 pub mod auth_deliver;
+#[cfg(not(target_arch = "wasm32"))]
 pub mod certificate_clock;
+#[cfg(not(target_arch = "wasm32"))]
 pub mod error;
+#[cfg(not(target_arch = "wasm32"))]
 pub mod freshness;
+#[cfg(not(target_arch = "wasm32"))]
 pub mod identity_policy;
+#[cfg(not(target_arch = "wasm32"))]
 pub mod instance;
+#[cfg(not(target_arch = "wasm32"))]
 pub mod mailbox_seal;
+#[cfg(not(target_arch = "wasm32"))]
 pub mod master_file;
+#[cfg(not(target_arch = "wasm32"))]
 pub mod master_qr;
+#[cfg(not(target_arch = "wasm32"))]
 pub mod master_seed;
+#[cfg(not(target_arch = "wasm32"))]
 pub mod migration;
 pub mod mlkem_fanout;
+#[cfg(not(target_arch = "wasm32"))]
 pub mod network_access;
+#[cfg(not(target_arch = "wasm32"))]
 pub mod network_ban;
+#[cfg(not(target_arch = "wasm32"))]
 pub mod network_cert;
+#[cfg(not(target_arch = "wasm32"))]
 pub mod network_policy;
 #[cfg(unix)]
+#[cfg(not(target_arch = "wasm32"))]
 pub mod network_policy_store;
+#[cfg(not(target_arch = "wasm32"))]
 pub mod network_recovery;
+#[cfg(not(target_arch = "wasm32"))]
 pub mod pair_runtime;
+#[cfg(not(target_arch = "wasm32"))]
 pub mod pair_transport;
 pub mod publication_time;
+#[cfg(not(target_arch = "wasm32"))]
 mod publication_time_checkpoint;
+#[cfg(not(target_arch = "wasm32"))]
 pub mod publication_time_transport;
+#[cfg(not(target_arch = "wasm32"))]
 pub mod publish;
+#[cfg(not(target_arch = "wasm32"))]
 pub mod replica_lease;
+#[cfg(not(target_arch = "wasm32"))]
 pub mod resolver;
+#[cfg(not(target_arch = "wasm32"))]
 pub mod signing_key;
+#[cfg(not(target_arch = "wasm32"))]
 pub mod sovereign;
+#[cfg(not(target_arch = "wasm32"))]
 pub mod sovereign_bundle;
+#[cfg(not(target_arch = "wasm32"))]
 pub mod sovereign_flow;
 pub mod verify;
 
+#[cfg(not(target_arch = "wasm32"))]
 pub use error::{IdentityError, IdentityResult};
 
 #[cfg(test)]
+#[cfg(not(target_arch = "wasm32"))]
 mod integration_tests;
 
 #[cfg(test)]

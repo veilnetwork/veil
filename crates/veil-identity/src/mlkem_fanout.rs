@@ -42,7 +42,11 @@ use chacha20poly1305::{
     aead::{Aead, KeyInit, Payload},
 };
 use ed25519_dalek::{Signature as EdSignature, Verifier as _, VerifyingKey as EdVerifyingKey};
+#[cfg(not(target_arch = "wasm32"))]
+use veil_proto::identity_document::ALGO_FALCON512;
+#[cfg(not(target_arch = "wasm32"))]
 use pqcrypto_falcon::falcon512;
+#[cfg(not(target_arch = "wasm32"))]
 use pqcrypto_traits::sign::{DetachedSignature as _, PublicKey as _};
 use rand_core::{OsRng, RngCore};
 use zeroize::Zeroizing;
@@ -51,7 +55,7 @@ use veil_crypto::x3dh::{
     ML_KEM_768_DK_SEED_LEN, SenderEncapsulation, X3dhError, recipient_decapsulate,
     sender_encapsulate,
 };
-use veil_proto::identity_document::{ALGO_ED25519, ALGO_FALCON512, IdentityDocument};
+use veil_proto::identity_document::{ALGO_ED25519, IdentityDocument};
 use veil_proto::mlkem_cert::MlKemKeyCert;
 use veil_proto::prekey_bundle::ALGO_ML_KEM_768;
 use veil_proto::relay_key::{RELAY_KEM_ALGO_X25519, RelayKeyRecord, X25519_PK_LEN};
@@ -378,6 +382,7 @@ fn verify_subkey_sig(
             let sig = EdSignature::from_slice(signature).map_err(|_| SubkeySigErr::Bad)?;
             vk.verify(message, &sig).map_err(|_| SubkeySigErr::Bad)
         }
+        #[cfg(not(target_arch = "wasm32"))]
         ALGO_FALCON512 => {
             let pk = falcon512::PublicKey::from_bytes(pubkey).map_err(|_| SubkeySigErr::Bad)?;
             let sig = falcon512::DetachedSignature::from_bytes(signature)
@@ -388,6 +393,7 @@ fn verify_subkey_sig(
         // signing its per-instance ML-KEM cert) — delegate to the canonical
         // hybrid verify in `veil-crypto` (both component signatures
         // required), matching `verify::verify_sig_raw`.
+        #[cfg(not(target_arch = "wasm32"))]
         veil_proto::identity_document::ALGO_ED25519_FALCON512_HYBRID => {
             use base64::Engine as _;
             let pk_b64 = base64::engine::general_purpose::STANDARD.encode(pubkey);
@@ -399,6 +405,7 @@ fn verify_subkey_sig(
             )
             .map_err(|_| SubkeySigErr::Bad)
         }
+        #[cfg(not(target_arch = "wasm32"))]
         veil_proto::identity_document::ALGO_ED25519_FALCON1024_HYBRID => {
             use base64::Engine as _;
             let pk_b64 = base64::engine::general_purpose::STANDARD.encode(pubkey);
