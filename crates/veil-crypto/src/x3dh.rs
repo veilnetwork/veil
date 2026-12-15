@@ -354,6 +354,11 @@ impl PreparedDecapsulator {
         })
     }
 
+    /// Public ML-KEM key corresponding to this decapsulation seed.
+    pub fn encapsulation_key_bytes(&self) -> Vec<u8> {
+        self.inner.encapsulation_key().to_bytes().as_slice().to_vec()
+    }
+
     /// Run a decapsulation against the cached DK. Same output shape
     /// as [`mlkem_decapsulate_raw`].
     pub fn decapsulate(&self, kem_ciphertext: &[u8]) -> Result<Zeroizing<Vec<u8>>, X3dhError> {

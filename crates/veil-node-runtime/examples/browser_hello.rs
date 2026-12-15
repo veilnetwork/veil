@@ -149,11 +149,15 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             };
             let dispatcher = make_test_dispatcher(NodeRole::Core);
             let peer = result.remote_identity_payload.node_id;
-            let mut messages = vec![DiscoveryMsg::Store, DiscoveryMsg::FindValue];
-            if attempt == 12 {
-                messages.extend((0..6).map(|_| DiscoveryMsg::FindValue));
+            let mut document = None;
+            let mut messages = Vec::new();
+            for _ in 0..3 {
+                messages.extend([DiscoveryMsg::Store, DiscoveryMsg::FindValue]);
             }
-            for (index, expected) in messages.into_iter().enumerate() {
+            if attempt == 12 {
+                messages.extend((0..13).map(|_| DiscoveryMsg::FindValue));
+            }
+            for (frame_index, expected) in messages.into_iter().enumerate() {
                 let mut header = [0; HEADER_SIZE];
                 tokio::time::timeout(
                     std::time::Duration::from_secs(8),
@@ -171,16 +175,56 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 let plain = rx.open(&body, &frame_aad(&h)).unwrap();
                 if h.msg_type == DiscoveryMsg::Store as u16 {
                     let store = StorePayload::decode(&plain)?;
-                    let doc = IdentityDocument::decode(&store.value)?;
-                    assert_eq!(doc.node_id, peer);
-                    assert_eq!(store.key, IdentityDocument::dht_key(&peer));
-                    veil_identity::verify::verify_identity_document(
-                        &doc,
-                        veil_util::unix_secs_now_u64(),
-                    )
-                    .unwrap();
-                    // Simulate a soft dropped write in the first signed session.
-                    if attempt == 12 {
+                    match frame_index {
+                        0 => {
+                            let doc = IdentityDocument::decode(&store.value)?;
+                            assert_eq!(doc.node_id, peer);
+                            assert_eq!(store.key, IdentityDocument::dht_key(&peer));
+                            veil_identity::verify::verify_identity_document(
+                                &doc,
+                                veil_util::unix_secs_now_u64(),
+                            )
+                            .unwrap();
+                            document = Some(doc);
+                        }
+                        2 => {
+                            use veil_proto::instance_registry::{
+                                INSTANCE_REGISTRY_SIG_CONTEXT, InstanceRegistry,
+                            };
+                            let reg = InstanceRegistry::decode(&store.value)?;
+                            assert_eq!(reg.node_id, peer);
+                            assert_eq!(store.key, InstanceRegistry::dht_key(&peer));
+                            assert_eq!(reg.instances.len(), 1);
+                            let key = &document.as_ref().unwrap().identity_keys[0];
+                            assert_eq!(reg.instances[0].instance_id, key.device_id[..16]);
+                            let mut msg = INSTANCE_REGISTRY_SIG_CONTEXT.to_vec();
+                            msg.extend(reg.canonical_signing_bytes());
+                            ed25519_dalek::VerifyingKey::from_bytes(
+                                key.pubkey.as_slice().try_into().unwrap(),
+                            )?
+                            .verify_strict(
+                                &msg,
+                                &ed25519_dalek::Signature::from_slice(&reg.sig)?,
+                            )?;
+                        }
+                        4 => {
+                            use veil_proto::mlkem_cert::MlKemKeyCert;
+                            let cert = MlKemKeyCert::decode(&store.value)?;
+                            assert_eq!(store.key, MlKemKeyCert::dht_key(&peer, &cert.instance_id));
+                            let verified = veil_identity::mlkem_fanout::verify_mlkem_cert(
+                                &cert,
+                                document.as_ref().unwrap(),
+                                veil_util::unix_secs_now_u64(),
+                            )?;
+                            assert_eq!(verified.instance_id, verified.device_id.unwrap()[..16]);
+                            veil_crypto::x3dh::PreparedEncapsulator::from_bytes(
+                                &verified.mlkem_pubkey,
+                            )?;
+                        }
+                        _ => unreachable!(),
+                    }
+                    // Drop just the last write. Document readback alone must not confirm the batch.
+                    if attempt == 12 || frame_index < 4 {
                         assert!(matches!(
                             dispatcher.dispatch(&h, &plain, peer),
                             DispatchResult::NoResponse
@@ -195,7 +239,43 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                     let mut reply = decode_header(&response[..HEADER_SIZE])?;
                     let rx_body = plain;
                     let mut plain = response[HEADER_SIZE..].to_vec();
-                    if index >= 2 {
+                    let index = frame_index.saturating_sub(4);
+                    if matches!(index, 8 | 10 | 13) {
+                        use veil_proto::discovery::{FindValuePayload, FindValueResponse};
+                        let mut reg = sovereign.build_and_sign_registry(
+                            sovereign.registry_version(),
+                            sovereign.all_instance_entries(),
+                        );
+                        assert_eq!(
+                            FindValuePayload::decode(&rx_body)?.key,
+                            veil_proto::instance_registry::InstanceRegistry::dht_key(&reg.node_id)
+                        );
+                        if index == 8 {
+                            reg.sig[0] ^= 1;
+                        }
+                        plain = FindValueResponse::Value(reg.encode()).encode();
+                    } else if matches!(index, 11 | 14) {
+                        use veil_proto::discovery::{FindValuePayload, FindValueResponse};
+                        let (ek, _dk) = veil_crypto::x3dh::generate_prekey();
+                        let mut cert = sovereign.sign_mlkem_cert(
+                            ek,
+                            veil_crypto::kex::generate_ephemeral().public_key,
+                            now - 10,
+                            now + 1800,
+                            1,
+                        )?;
+                        assert_eq!(
+                            FindValuePayload::decode(&rx_body)?.key,
+                            veil_proto::mlkem_cert::MlKemKeyCert::dht_key(
+                                &cert.node_id,
+                                &cert.instance_id
+                            )
+                        );
+                        if index == 11 {
+                            cert.sig[0] ^= 1;
+                        }
+                        plain = FindValueResponse::Value(cert.encode()).encode();
+                    } else if index >= 2 {
                         use veil_proto::discovery::{FindValuePayload, FindValueResponse};
                         let requested = FindValuePayload::decode(&rx_body)?;
                         let mut contact =
