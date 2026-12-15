@@ -43,12 +43,12 @@ use chacha20poly1305::{
 };
 use ed25519_dalek::{Signature as EdSignature, Verifier as _, VerifyingKey as EdVerifyingKey};
 #[cfg(not(target_arch = "wasm32"))]
-use veil_proto::identity_document::ALGO_FALCON512;
-#[cfg(not(target_arch = "wasm32"))]
 use pqcrypto_falcon::falcon512;
 #[cfg(not(target_arch = "wasm32"))]
 use pqcrypto_traits::sign::{DetachedSignature as _, PublicKey as _};
 use rand_core::{OsRng, RngCore};
+#[cfg(not(target_arch = "wasm32"))]
+use veil_proto::identity_document::ALGO_FALCON512;
 use zeroize::Zeroizing;
 
 use veil_crypto::x3dh::{
@@ -388,6 +388,12 @@ fn verify_subkey_sig(
             let sig = falcon512::DetachedSignature::from_bytes(signature)
                 .map_err(|_| SubkeySigErr::Bad)?;
             falcon512::verify_detached_signature(&sig, message, &pk).map_err(|_| SubkeySigErr::Bad)
+        }
+        #[cfg(target_arch = "wasm32")]
+        veil_proto::identity_document::ALGO_ED25519_FALCON512_HYBRID
+        | veil_proto::identity_document::ALGO_ED25519_FALCON1024_HYBRID => {
+            crate::verify::verify_sig_raw(algo, pubkey, message, signature)
+                .map_err(|_| SubkeySigErr::Bad)
         }
         // Hybrid-signed ML-KEM subkey certs must verify too (a hybrid identity
         // signing its per-instance ML-KEM cert) — delegate to the canonical

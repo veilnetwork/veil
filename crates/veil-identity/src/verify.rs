@@ -31,11 +31,11 @@
 
 use ed25519_dalek::{Signature as EdSignature, Verifier as _, VerifyingKey as EdVerifyingKey};
 #[cfg(not(target_arch = "wasm32"))]
-use veil_proto::identity_document::ALGO_FALCON512;
-#[cfg(not(target_arch = "wasm32"))]
 use pqcrypto_falcon::falcon512;
 #[cfg(not(target_arch = "wasm32"))]
 use pqcrypto_traits::sign::{DetachedSignature as _, PublicKey as _};
+#[cfg(not(target_arch = "wasm32"))]
+use veil_proto::identity_document::ALGO_FALCON512;
 
 use veil_crypto::identity::compute_node_id;
 use veil_proto::identity_document::{
@@ -459,7 +459,7 @@ fn verify_identity_key_cert(doc: &IdentityDocument, key: &IdentityKey) -> Result
     verify_sig_raw(doc.master_algo, &doc.master_pubkey, &msg, &key.master_sig)
 }
 
-pub(crate) fn verify_sig_raw(
+pub fn verify_sig_raw(
     algo: u8,
     public_key: &[u8],
     message: &[u8],
@@ -489,6 +489,12 @@ pub(crate) fn verify_sig_raw(
             })?;
             vk.verify(message, &sig)
                 .map_err(|_| VerifyError::DocumentSigInvalid) // remapped by caller
+        }
+        #[cfg(target_arch = "wasm32")]
+        veil_proto::identity_document::ALGO_ED25519_FALCON512_HYBRID
+        | veil_proto::identity_document::ALGO_ED25519_FALCON1024_HYBRID => {
+            verify_web_hybrid(algo, public_key, message, signature)
+                .ok_or(VerifyError::DocumentSigInvalid)
         }
         #[cfg(not(target_arch = "wasm32"))]
         ALGO_FALCON512 => {
@@ -804,6 +810,12 @@ fn verify_proof_sig(
             })?;
             vk.verify(message, &sig)
                 .map_err(|_| ProofVerifyError::EphemeralSigInvalid)
+        }
+        #[cfg(target_arch = "wasm32")]
+        veil_proto::identity_document::ALGO_ED25519_FALCON512_HYBRID
+        | veil_proto::identity_document::ALGO_ED25519_FALCON1024_HYBRID => {
+            verify_web_hybrid(algo, public_key, message, signature)
+                .ok_or(ProofVerifyError::EphemeralSigInvalid)
         }
         #[cfg(not(target_arch = "wasm32"))]
         ALGO_FALCON512 => {
@@ -1552,5 +1564,54 @@ mod tests {
             matches!(err, ProofVerifyError::MasterCertInvalid),
             "{err:?}"
         );
+    }
+}
+
+// Verify the exact native detached signature layout. Do not accept the
+// Ed25519 prefix alone, or infer the Falcon parameter set from untrusted bytes.
+#[cfg(any(test, target_arch = "wasm32"))]
+fn verify_web_hybrid(algo: u8, pk: &[u8], msg: &[u8], sig: &[u8]) -> Option<()> {
+    use falcon::falcon::{FALCON_SIG_COMPRESSED, falcon_tmpsize_verify, falcon_verify};
+    use veil_proto::identity_document::*;
+    let (logn, pk_len, cap) = match algo {
+        ALGO_ED25519_FALCON512_HYBRID => (9, 897, 752),
+        ALGO_ED25519_FALCON1024_HYBRID => (10, 1793, 1462),
+        _ => return None,
+    };
+    if pk.len() != 32 + pk_len
+        || pk[32] != logn as u8
+        || sig.len() < 66 + 42
+        || sig.len() > 66 + cap
+        || sig[66] != 0x30 + logn as u8
+        || usize::from(u16::from_le_bytes([sig[64], sig[65]])) != sig.len() - 66
+    {
+        return None;
+    }
+    verify_sig_raw(ALGO_ED25519, &pk[..32], msg, &sig[..64]).ok()?;
+    let mut tmp = vec![0; falcon_tmpsize_verify(logn)];
+    (falcon_verify(&sig[66..], FALCON_SIG_COMPRESSED, &pk[32..], msg, &mut tmp) == 0).then_some(())
+}
+
+#[test]
+fn web_verifier_requires_both_native_signatures() {
+    use base64::{Engine as _, engine::general_purpose::STANDARD};
+    use veil_proto::identity_document::*;
+    use veil_types::SignatureAlgorithm::*;
+    for (algo, tag) in [
+        (Ed25519Falcon512Hybrid, ALGO_ED25519_FALCON512_HYBRID),
+        (Ed25519Falcon1024Hybrid, ALGO_ED25519_FALCON1024_HYBRID),
+    ] {
+        let keys = veil_crypto::generate_keypair(algo);
+        let msg = b"web verification";
+        let pk = STANDARD.decode(&keys.public_key).unwrap();
+        let sig =
+            veil_crypto::sign_message(algo, &keys.public_key, &keys.private_key, msg).unwrap();
+        assert!(verify_web_hybrid(tag, &pk, msg, &sig).is_some());
+        for pos in [0, 64, 66, 68, sig.len() - 2] {
+            let mut corrupted = sig.clone();
+            corrupted[pos] ^= 1;
+            assert!(verify_web_hybrid(tag, &pk, msg, &corrupted).is_none());
+        }
+        assert!(verify_web_hybrid(tag, &pk, msg, &sig[..64]).is_none());
     }
 }

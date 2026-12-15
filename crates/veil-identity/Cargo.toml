@@ -45,6 +45,7 @@ x25519-dalek = { version = "3", features = ["getrandom", "static_secrets"] }
 libc = "0.2"
 
 [dev-dependencies]
+falcon-rs = { version = "=0.3.1", default-features = false }
 tempfile = "3"
 # Enable the test-low-difficulty feature for our own #[cfg(test)] runs
 # so resolver / sovereign tests don't have to wait for production-tier
@@ -54,3 +55,7 @@ veil-proto = { path = "../veil-proto", features = ["test-low-difficulty"] }
 
 [lints]
 workspace = true
+
+[target.'cfg(target_arch = "wasm32")'.dependencies]
+# Round 3 wire format, matching the native PQClean signatures.
+falcon-rs = { version = "=0.3.1", default-features = false }

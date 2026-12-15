@@ -94,7 +94,10 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 .validated_sovereign_identity
                 .as_ref()
                 .expect("browser proof");
-            assert_eq!(verified.node_id, result.remote_identity_payload.node_id);
+            assert_eq!(
+                verified.active_device_id,
+                result.remote_identity_payload.node_id
+            );
             assert_eq!(
                 verified.active_identity_pubkey,
                 result.remote_identity_payload.public_key
@@ -147,7 +150,11 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         if attempt >= 13 {
             use veil_dispatcher::DispatchResult;
             use veil_proto::{delivery::ForwardPayload, family::DeliveryMsg};
-            let peer = result.remote_identity_payload.node_id;
+            let peer = result
+                .validated_sovereign_identity
+                .as_ref()
+                .unwrap()
+                .node_id;
             let device = result
                 .validated_sovereign_identity
                 .as_ref()
@@ -168,7 +175,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             } else if attempt == 13 {
                 &[0; 6]
             } else {
-                &[1, 1, 1, 1, 1, 1, 0, 0, 0, 1, 1, 1, 0, 1, 0, 1, 1, 0]
+                &[1, 1, 1, 1, 1, 1, 0, 0, 0, 1, 1, 1, 0, 1, 1, 0, 0, 1, 1, 0]
             };
             for &from in order {
                 let (peer, _, stream, rx, _) = &mut clients[from];
@@ -200,7 +207,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                     );
                     let mut packet = ForwardPayload::decode(&plain)?;
                     assert_eq!(packet.envelope.sender_node_id, *peer);
-                    let dest = clients[1 - from].0;
+                    let dest = clients[1 - from].1;
                     let instance = clients[1 - from].1[..16].try_into().unwrap();
                     assert_eq!(
                         packet.envelope.recipient,
@@ -234,7 +241,11 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 discovery::StorePayload, family::DiscoveryMsg, identity_document::IdentityDocument,
             };
             let dispatcher = make_test_dispatcher(NodeRole::Core);
-            let peer = result.remote_identity_payload.node_id;
+            let peer = result
+                .validated_sovereign_identity
+                .as_ref()
+                .unwrap()
+                .node_id;
             let mut document = None;
             let mut remote = None;
             let mut dk = [0; 64];
