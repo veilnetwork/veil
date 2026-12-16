@@ -59,3 +59,4 @@ workspace = true
 [target.'cfg(target_arch = "wasm32")'.dependencies]
 # Round 3 wire format, matching the native PQClean signatures.
 falcon-rs = { version = "=0.3.1", default-features = false }
+web-time = "1"

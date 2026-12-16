@@ -31,7 +31,6 @@
 //! [`pair_runtime`] — pair-with-other-device orchestration.
 //! [`pair_transport`] — pair-session transport adapter.
 
-#[cfg(not(target_arch = "wasm32"))]
 pub mod auth_deliver;
 #[cfg(not(target_arch = "wasm32"))]
 pub mod certificate_clock;
@@ -43,7 +42,6 @@ pub mod freshness;
 pub mod identity_policy;
 #[cfg(not(target_arch = "wasm32"))]
 pub mod instance;
-#[cfg(not(target_arch = "wasm32"))]
 pub mod mailbox_seal;
 #[cfg(not(target_arch = "wasm32"))]
 pub mod master_file;

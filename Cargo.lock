@@ -4949,6 +4949,7 @@ dependencies = [
  "veil-proto",
  "veil-types",
  "veil-util",
+ "web-time",
  "x25519-dalek",
  "zeroize",
 ]

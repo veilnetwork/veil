@@ -16,12 +16,18 @@
 //! Anti-replay (the per-sender `nonce` window) is the caller's responsibility —
 //! it is stateful and lives at the dispatcher final-hop (next brick).
 
+#[cfg(not(target_arch = "wasm32"))]
 use base64::Engine as _;
+#[cfg(not(target_arch = "wasm32"))]
 use std::time::{Duration, Instant};
+#[cfg(not(target_arch = "wasm32"))]
 use veil_crypto::verify_message;
 use veil_proto::AuthAppDeliver;
 use veil_proto::identity_document::{ALGO_ED25519, ALGO_FALCON512, IdentityDocument};
+#[cfg(not(target_arch = "wasm32"))]
 use veil_types::SignatureAlgorithm;
+#[cfg(target_arch = "wasm32")]
+use web_time::{Duration, Instant};
 
 /// Default freshness window for an authenticated delivery (seconds). Bounds the
 /// per-sender replay-cache the recipient must keep, and the clock-skew tolerance.
@@ -456,24 +462,40 @@ pub fn verify_auth_deliver_in_interval(
     if !time.is_covered_by(subkey.valid_from_unix, subkey.valid_until_unix) {
         return Err(AuthDeliverError::SubkeyNotValid);
     }
-    let algo = match subkey.algo {
-        ALGO_ED25519 => SignatureAlgorithm::Ed25519,
-        ALGO_FALCON512 => SignatureAlgorithm::Falcon512,
-        other => return Err(AuthDeliverError::UnsupportedAlgo(other)),
-    };
-    // `verify_message` takes a base64 pubkey (same encoding as IdentityConfig).
-    let pk_b64 = base64::engine::general_purpose::STANDARD.encode(&subkey.pubkey);
-    // Recipient binding: `dst_node_id` is not on the wire — reconstruct it as
-    // OUR node_id. A message actually signed for a DIFFERENT recipient yields
-    // different signing bytes here → BadSignature (this replaces the old
-    // explicit WrongRecipient check, now enforced cryptographically).
-    verify_message(
-        algo,
-        &pk_b64,
-        &p.signing_bytes_with_dst(self_node_id),
-        &p.signature,
-    )
-    .map_err(|_| AuthDeliverError::BadSignature)?;
+    #[cfg(target_arch = "wasm32")]
+    {
+        if !matches!(subkey.algo, ALGO_ED25519 | ALGO_FALCON512) {
+            return Err(AuthDeliverError::UnsupportedAlgo(subkey.algo));
+        }
+        crate::verify::verify_sig_raw(
+            subkey.algo,
+            &subkey.pubkey,
+            &p.signing_bytes_with_dst(self_node_id),
+            &p.signature,
+        )
+        .map_err(|_| AuthDeliverError::BadSignature)?;
+    }
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        let algo = match subkey.algo {
+            ALGO_ED25519 => SignatureAlgorithm::Ed25519,
+            ALGO_FALCON512 => SignatureAlgorithm::Falcon512,
+            other => return Err(AuthDeliverError::UnsupportedAlgo(other)),
+        };
+        // `verify_message` takes a base64 pubkey (same encoding as IdentityConfig).
+        let pk_b64 = base64::engine::general_purpose::STANDARD.encode(&subkey.pubkey);
+        // Recipient binding: `dst_node_id` is not on the wire — reconstruct it as
+        // OUR node_id. A message actually signed for a DIFFERENT recipient yields
+        // different signing bytes here → BadSignature (this replaces the old
+        // explicit WrongRecipient check, now enforced cryptographically).
+        verify_message(
+            algo,
+            &pk_b64,
+            &p.signing_bytes_with_dst(self_node_id),
+            &p.signature,
+        )
+        .map_err(|_| AuthDeliverError::BadSignature)?;
+    }
     Ok(subkey.device_id)
 }
 
