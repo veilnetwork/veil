@@ -2,6 +2,11 @@
 
 ## Unreleased
 
+## v0.12.11 — 2026-12-16
+
+- Publish opt-in browser WSS endpoints through Nostr from a supervised tunnel's verified address file, bound to the node's transport signing key so a rotating Quick Tunnel name stays tied to one seed identity.
+- Verify native hybrid identities, authenticated mailbox envelopes and device routing from WebAssembly, and share Ed25519 verification, ML-KEM fanout and session identity challenge with the browser build.
+
 ## v0.12.10 — 2026-12-16
 
 - Bound discovery time across Nostr relays and rendezvous labels so a slow relay cannot stall the search.
