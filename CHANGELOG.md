@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+## v0.12.12 — 2026-12-20
+
+- Allow signed browser seed advertisements for direct WSS endpoints on public IPv4 addresses with TLS on port 443. Local and special-use ranges remain excluded.
+
 ## v0.12.11 — 2026-12-16
 
 - Publish opt-in browser WSS endpoints through Nostr from a supervised tunnel's verified address file, bound to the node's transport signing key so a rotating Quick Tunnel name stays tied to one seed identity.

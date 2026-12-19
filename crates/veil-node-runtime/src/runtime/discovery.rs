@@ -235,9 +235,27 @@ async fn browser_endpoint(path: &std::path::Path) -> Option<String> {
         .await
         .ok()?;
     let url = url.trim();
-    let host = url
-        .strip_prefix("wss://")?
-        .strip_suffix(".trycloudflare.com/ws")?;
+    let authority = url.strip_prefix("wss://")?.strip_suffix("/ws")?;
+    if let Ok(ip) = authority.parse::<std::net::Ipv4Addr>() {
+        // Match the browser's canonical public IPv4 subset. No userinfo,
+        // alternate numeric notation, explicit port or local network.
+        let [a, b, c, _] = ip.octets();
+        let excluded = matches!(
+            (a, b, c),
+            (0 | 10 | 127 | 224..=255, _, _)
+                | (100, 64..=127, _)
+                | (169, 254, _)
+                | (172, 16..=31, _)
+                | (192, 0, 0 | 2)
+                | (192, 88, 99)
+                | (192, 168, _)
+                | (198, 18 | 19, _)
+                | (198, 51, 100)
+                | (203, 0, 113)
+        );
+        return (!excluded && ip.to_string() == authority).then(|| url.to_owned());
+    }
+    let host = authority.strip_suffix(".trycloudflare.com")?;
     (!host.is_empty()
         && host.len() <= 63
         && !host.starts_with('-')
@@ -1373,6 +1391,16 @@ mod tests {
         let file = dir.path().join("wss");
         for bad in [
             "ws://localhost/ws",
+            "wss://127.0.0.1/ws",
+            "wss://10.0.0.2/ws",
+            "wss://100.64.1.1/ws",
+            "wss://169.254.169.254/ws",
+            "wss://192.168.10.1/ws",
+            "wss://192.0.2.1/ws",
+            "wss://224.0.0.1/ws",
+            "wss://1.2.3.4:443/ws",
+            "wss://1.2.3.4/ws?x",
+            "wss://1.2.3.04/ws",
             "wss://bad.trycloudflare.com.evil/ws",
             "wss://x@seed.trycloudflare.com/ws",
             "wss://seed.trycloudflare.com/admin",
@@ -1380,6 +1408,12 @@ mod tests {
             std::fs::write(&file, bad).unwrap();
             assert!(super::browser_endpoint(&file).await.is_none());
         }
+        let direct = "wss://1.2.3.4/ws";
+        std::fs::write(&file, direct).unwrap();
+        assert_eq!(
+            super::browser_endpoint(&file).await.as_deref(),
+            Some(direct)
+        );
         let url = "wss://seed-1.trycloudflare.com/ws";
         std::fs::write(&file, url).unwrap();
         assert_eq!(super::browser_endpoint(&file).await.as_deref(), Some(url));
