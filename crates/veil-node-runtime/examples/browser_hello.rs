@@ -46,7 +46,10 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         use veil_util::discovery_network::DiscoveryNetworkName;
         let label = format!(
             "{}.wss.v1",
-            keyed_label(DiscoveryNetworkName::TESTNET, "ключ")
+            keyed_label(
+                DiscoveryNetworkName::TESTNET,
+                include_str!("fixtures/browser-network-key.txt").trim_end()
+            )
         );
         let url = "wss://bound.trycloudflare.com/ws";
         let signed = format!("veil.wss.v1\n{label}\n{now}\n{url}");
@@ -505,8 +508,11 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                         serde_json::json!({"t":1,"b":"","cr":msg["cr"]})
                     } else {
                         assert_eq!(msg["t"], 2);
-                        assert_eq!(msg["b"], "Привет из браузера");
-                        serde_json::json!({"t":2,"b":"Ответ из Veil","i":"ff123456-0000-4000-8000-0123456789ab"})
+                        assert_eq!(
+                            msg["b"],
+                            include_str!("fixtures/browser-request.txt").trim_end()
+                        );
+                        serde_json::json!({"t":2,"b":include_str!("fixtures/browser-reply.txt").trim_end(),"i":"ff123456-0000-4000-8000-0123456789ab"})
                     };
                     let keys = PeerRatchetKeys {
                         node_id: &peer,

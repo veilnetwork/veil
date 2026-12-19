@@ -3,7 +3,13 @@ use veil_util::discovery_network::DiscoveryNetworkName;
 
 fn main() {
     let name = DiscoveryNetworkName::TESTNET;
-    let d = format!("{}.wss.v1", keyed_label(name, "ключ"));
+    let d = format!(
+        "{}.wss.v1",
+        keyed_label(
+            name,
+            include_str!("fixtures/browser-network-key.txt").trim_end()
+        )
+    );
     let e = sign(
         &identity_from_seed(&[7; 32], 0),
         1700000000,
