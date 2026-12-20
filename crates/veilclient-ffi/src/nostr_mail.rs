@@ -42,11 +42,18 @@ fn wrap(label: &[u8], blob: &[u8], created: i64) -> Option<Event> {
     let mut seed = Zeroizing::new([0u8; 32]);
     OsRng.try_fill_bytes(seed.as_mut()).ok()?;
     let key = identity_from_seed(seed.as_ref(), 0);
+    // A public, signed index for subdividing a saturated timestamp.
+    // Reuse a byte already visible in the disposable event author.
+    let mut fields = tags(label, created)?;
+    fields.push(vec![
+        "b".into(),
+        hex_lower(&key.verifying_key().to_bytes()[..1]),
+    ]);
     Some(sign(
         &key,
         created,
         KIND_APP_DATA,
-        tags(label, created)?,
+        fields,
         &STANDARD.encode(blob),
     ))
 }
@@ -56,10 +63,15 @@ fn open(label: &[u8], raw: &[u8], clock: i64) -> Option<String> {
         return None;
     }
     let event: Event = serde_json::from_slice(raw).ok()?;
+    let mut expected = tags(label, event.created_at)?;
+    // Read existing events without the index until their normal expiry.
+    if event.tags.len() == expected.len() + 1 {
+        expected.push(vec!["b".into(), event.pubkey.get(..2)?.to_owned()]);
+    }
     if event.kind != KIND_APP_DATA
         || event.created_at > clock.saturating_add(120)
         || event.created_at <= clock.saturating_sub(LIFETIME)
-        || event.tags != tags(label, event.created_at)?
+        || event.tags != expected
         || event.content.is_empty()
         || event.content.len() > MAX_BLOB.div_ceil(3) * 4
         || STANDARD.decode(&event.content).ok()?.len() > MAX_BLOB
@@ -176,6 +188,23 @@ pub unsafe extern "C" fn veil_nostr_mail_checkpoint(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn indexed_and_legacy_events_share_the_same_mailbox() {
+        let label = [3; 32];
+        let t = 1900000000;
+        let indexed = wrap(&label, b"mail", t).unwrap();
+        assert_eq!(indexed.tags[2], ["b", &indexed.pubkey[..2]]);
+        let key = identity_from_seed(&[7; 32], 0);
+        let mut fields = tags(&label, t).unwrap();
+        let event = |fields| {
+            let signed = sign(&key, t, KIND_APP_DATA, fields, &STANDARD.encode(b"mail"));
+            serde_json::to_vec(&signed).unwrap()
+        };
+        assert!(open(&label, &event(fields.clone()), t).is_some());
+        fields.push(vec!["b".into(), "invalid".into()]);
+        assert!(open(&label, &event(fields), t).is_none());
+    }
 
     #[test]
     fn bounded_signed_events_are_distinct_and_expire_locally() {
