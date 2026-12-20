@@ -231,9 +231,9 @@ pub async fn find_peers<N: GetPeers>(
             }
         }
 
-        // No new lead this round means the search has converged; another round
-        // would ask the same nodes the same question.
-        if !learned_closer {
+        // A silent initial batch says nothing about the remaining seeds.
+        // In particular ALPHA is three, but there are four public routers.
+        if !learned_closer && seeds.iter().all(|a| asked.contains(a)) {
             break;
         }
         // The candidate set is bounded too: an adversary that answers with

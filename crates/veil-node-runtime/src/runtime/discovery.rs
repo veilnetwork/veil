@@ -318,6 +318,7 @@ impl NodeRuntime {
         let Some(shutdown_tx) = self.shutdown_tx.clone() else {
             return;
         };
+        let manual_seeds = config.global.mainline_seeds.clone();
         let host_snapshot = self
             .mainline_snapshot
             .clone()
@@ -446,11 +447,12 @@ impl NodeRuntime {
                             .clone()
                     };
                     let found = contacts
-                        .lookup(
+                        .lookup_with_seeds(
                             &net,
                             info_hash,
                             Limits::default(),
                             client.has_ipv6(),
+                            &manual_seeds,
                             resolve,
                         )
                         .await;

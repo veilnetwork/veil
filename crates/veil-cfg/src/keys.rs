@@ -21,6 +21,7 @@ pub enum ConfigKey {
     GlobalMeetingPolicy,
     GlobalAnnounceSchedule,
     GlobalRememberedPeers,
+    GlobalMainlineSeeds,
     GlobalMeetingMinPeers,
     IpcEnabled,
     IpcSocketUri,
@@ -59,6 +60,7 @@ impl ConfigKey {
             "global.meeting_min_peers" => Ok(Self::GlobalMeetingMinPeers),
             "global.announce_schedule" => Ok(Self::GlobalAnnounceSchedule),
             "global.remembered_peers" => Ok(Self::GlobalRememberedPeers),
+            "global.mainline_seeds" => Ok(Self::GlobalMainlineSeeds),
             "ipc.enabled" => Ok(Self::IpcEnabled),
             "ipc.socket_uri" => Ok(Self::IpcSocketUri),
             "ipc.app_socket_dir" => Ok(Self::IpcAppSocketDir),
@@ -98,6 +100,7 @@ impl ConfigKey {
             Self::GlobalMeetingMinPeers => "global.meeting_min_peers",
             Self::GlobalAnnounceSchedule => "global.announce_schedule",
             Self::GlobalRememberedPeers => "global.remembered_peers",
+            Self::GlobalMainlineSeeds => "global.mainline_seeds",
             Self::IpcEnabled => "ipc.enabled",
             Self::IpcSocketUri => "ipc.socket_uri",
             Self::IpcAppSocketDir => "ipc.app_socket_dir",
@@ -123,7 +126,7 @@ mod every_key_is_reachable {
 
     /// How many keys there are. Bump it when you add one, and give the new
     /// variant the next ordinal below.
-    const KEY_COUNT: usize = 30;
+    const KEY_COUNT: usize = 31;
 
     /// A distinct number per variant.
     ///
@@ -167,6 +170,7 @@ mod every_key_is_reachable {
             // keys to make two look tidy is a diff nobody can review.
             ConfigKey::GlobalAnnounceSchedule => 28,
             ConfigKey::GlobalRememberedPeers => 29,
+            ConfigKey::GlobalMainlineSeeds => 30,
         }
     }
 
@@ -208,6 +212,7 @@ mod every_key_is_reachable {
             ConfigKey::TransportTlsClientConnectTimeoutMs,
             ConfigKey::GlobalAnnounceSchedule,
             ConfigKey::GlobalRememberedPeers,
+            ConfigKey::GlobalMainlineSeeds,
         ];
         // The list is complete, or the loop below proves nothing about the key
         // somebody forgot to add to it.

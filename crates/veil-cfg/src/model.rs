@@ -3834,6 +3834,23 @@ impl TlsClientConfig {
     }
 }
 
+pub(crate) fn check_mainline_seeds(
+    seeds: &[std::net::SocketAddr],
+) -> std::result::Result<(), &'static str> {
+    if seeds.len() > 3 || seeds.iter().any(|a| a.port() == 0) {
+        return Err("expected at most three numeric Mainline endpoints with nonzero UDP ports");
+    }
+    Ok(())
+}
+
+fn read_mainline_seeds<'de, D: Deserializer<'de>>(
+    d: D,
+) -> std::result::Result<Vec<std::net::SocketAddr>, D::Error> {
+    let seeds = Vec::<std::net::SocketAddr>::deserialize(d)?;
+    check_mainline_seeds(&seeds).map_err(serde::de::Error::custom)?;
+    Ok(seeds)
+}
+
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
 /// Global config (see field docs for details).
 pub struct GlobalConfig {
@@ -3961,6 +3978,15 @@ pub struct GlobalConfig {
     /// the runtime does not write it back.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub remembered_peers: Vec<String>,
+
+    /// Optional public Mainline UDP contacts for a cold boot without router DNS.
+    /// These are hints, never authenticated Veil peers or confirmed responders.
+    #[serde(
+        default,
+        deserialize_with = "read_mainline_seeds",
+        skip_serializing_if = "Vec::is_empty"
+    )]
+    pub mainline_seeds: Vec<std::net::SocketAddr>,
 
     #[serde(default)]
     pub meeting_points: MeetingPoints,
@@ -4547,6 +4573,7 @@ impl Default for GlobalConfig {
             runtime_flavor: RuntimeFlavor::MultiThread,
             announce_schedule: crate::announce_schedule::AnnounceSchedule::Always,
             remembered_peers: Vec::new(),
+            mainline_seeds: Vec::new(),
             worker_threads: None,
             max_blocking_threads: None,
             thread_keep_alive_ms: None,

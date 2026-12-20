@@ -137,6 +137,8 @@ fn update_document(document: &mut DocumentMut, config: &Config) -> Result<()> {
         "announce_schedule",
         &g.announce_schedule.to_string(),
     );
+    let mainline: Vec<String> = g.mainline_seeds.iter().map(ToString::to_string).collect();
+    set_string_array(global, "mainline_seeds", &mainline);
     set_string_array(global, "remembered_peers", &g.remembered_peers);
 
     set_transport(document, &config.transport)?;
@@ -1135,6 +1137,7 @@ mod every_settable_key_survives_a_save {
             ConfigKey::IpcSocketUri => (14, Some("unix:///tmp/b.sock")),
             ConfigKey::IpcAppSocketDir => (15, Some("/tmp/apps")),
             ConfigKey::GlobalAnnounceSchedule => (28, Some("01:00-09:00")),
+            ConfigKey::GlobalMainlineSeeds => (30, Some("192.0.2.1:6881,[2001:db8::1]:6881")),
             ConfigKey::GlobalRememberedPeers => (29, Some("obfs4-tcp://198.51.100.7:5555")),
             ConfigKey::IdentityAlgo => (16, None),
             ConfigKey::IdentityRole => (17, None),
@@ -1152,7 +1155,31 @@ mod every_settable_key_survives_a_save {
     }
 
     /// How many keys there are. Bump it when you add one.
-    const KEY_COUNT: usize = 28;
+    const KEY_COUNT: usize = 31;
+
+    #[test]
+    fn mainline_seed_limits_apply_to_both_cli_and_toml() {
+        let mut config = Config::default();
+        let key = "global.mainline_seeds";
+        for invalid in [
+            "localhost:9000",
+            "192.0.2.1:0",
+            "192.0.2.1:1,192.0.2.2:2,192.0.2.3:3,192.0.2.4:4",
+        ] {
+            assert!(access::set(&mut config, key, invalid).is_err());
+            let items = invalid
+                .split(',')
+                .map(|s| format!(r#""{s}""#))
+                .collect::<Vec<_>>()
+                .join(",");
+            assert!(
+                crate::parse_toml_str(&format!("[global]\nmainline_seeds = [{items}]")).is_err()
+            );
+        }
+        access::set(&mut config, key, "192.0.2.1:6881").unwrap();
+        access::set(&mut config, key, "").unwrap();
+        assert!(config.global.mainline_seeds.is_empty());
+    }
 
     #[test]
     fn a_value_you_set_is_still_there_after_the_file_is_rewritten() {
@@ -1203,6 +1230,9 @@ mod every_settable_key_survives_a_save {
             ConfigKey::NatUdpReflectors,
             ConfigKey::NatUdpReflectorBind,
             ConfigKey::TransportTlsClientConnectTimeoutMs,
+            ConfigKey::GlobalAnnounceSchedule,
+            ConfigKey::GlobalRememberedPeers,
+            ConfigKey::GlobalMainlineSeeds,
         ];
         // The list is complete, or the loop below proves nothing about the
         // key somebody forgot to add to it.

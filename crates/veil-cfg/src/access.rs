@@ -29,6 +29,13 @@ pub fn get(config: &Config, key: &str) -> Result<String> {
         ConfigKey::GlobalAnnounceSchedule => Ok(config.global.announce_schedule.to_string()),
         // Comma-separated, which is how every other list this layer reads and
         // writes is spelled on the command line.
+        ConfigKey::GlobalMainlineSeeds => Ok(config
+            .global
+            .mainline_seeds
+            .iter()
+            .map(ToString::to_string)
+            .collect::<Vec<_>>()
+            .join(",")),
         ConfigKey::GlobalRememberedPeers => Ok(config.global.remembered_peers.join(",")),
         ConfigKey::IpcEnabled => Ok(config.ipc.enabled.to_string()),
         ConfigKey::IpcSocketUri => Ok(option_to_string(config.ipc.socket_uri.as_deref())),
@@ -198,6 +205,28 @@ pub fn set(config: &mut Config, key: &str, value: &str) -> Result<()> {
                         value: value.to_owned(),
                         reason,
                     })?;
+            Ok(())
+        }
+        ConfigKey::GlobalMainlineSeeds => {
+            let invalid = |reason: &str| ConfigError::InvalidValue {
+                key: key.as_str().to_owned(),
+                value: value.to_owned(),
+                reason: reason.to_owned(),
+            };
+            let seeds = if value.trim().is_empty() {
+                Vec::new()
+            } else {
+                value
+                    .split(',')
+                    .map(|s| {
+                        s.trim()
+                            .parse::<std::net::SocketAddr>()
+                            .map_err(|_| invalid("expected IPv4:port or [IPv6]:port"))
+                    })
+                    .collect::<Result<Vec<_>>>()?
+            };
+            crate::model::check_mainline_seeds(&seeds).map_err(invalid)?;
+            config.global.mainline_seeds = seeds;
             Ok(())
         }
         ConfigKey::GlobalRememberedPeers => {

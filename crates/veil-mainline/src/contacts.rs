@@ -73,8 +73,23 @@ impl Contacts {
         &mut self,
         net: &N,
         target: NodeId,
+        limits: Limits,
+        ipv6: bool,
+        routers: impl Future<Output = Vec<SocketAddr>>,
+    ) -> Found {
+        self.lookup_with_seeds(net, target, limits, ipv6, &[], routers)
+            .await
+    }
+
+    /// Operator hints get one batch after the warm set and before router DNS.
+    /// An imported address must earn its place by answering a lookup.
+    pub async fn lookup_with_seeds<N: GetPeers>(
+        &mut self,
+        net: &N,
+        target: NodeId,
         mut limits: Limits,
         ipv6: bool,
+        hints: &[SocketAddr],
         routers: impl Future<Output = Vec<SocketAddr>>,
     ) -> Found {
         let now = veil_util::unix_secs_now_u64();
@@ -90,7 +105,20 @@ impl Contacts {
         let mut spent = 0;
         // A small number of unresponsive contacts must not consume the
         // entire cold-start budget. Empty replies are not a usable path.
-        for batch in warm.chunks(ALPHA).take(2) {
+        let manual: Vec<_> = hints
+            .iter()
+            .copied()
+            .filter(|a| {
+                usable(*a) && (ipv6 || a.is_ipv4()) && !warm.iter().take(ALPHA).any(|w| w == a)
+            })
+            .take(ALPHA)
+            .collect();
+        let warm_batches = if manual.is_empty() { 2 } else { 1 };
+        for batch in warm
+            .chunks(ALPHA)
+            .take(warm_batches)
+            .chain(manual.chunks(ALPHA))
+        {
             limits.deadline = deadline.saturating_sub(start.elapsed());
             if limits.queries < batch.len()
                 || limits.rounds == 0
@@ -168,7 +196,7 @@ mod tests {
     }
     impl GetPeers for Sim {
         async fn get_peers(&self, a: SocketAddr, id: NodeId) -> Result<Response, QueryError> {
-            if a == addr(1) {
+            if a == addr(1) || a == addr(9) {
                 assert!(self.cold, "queried bootstrap after losing access");
                 return Ok(Response::Nodes {
                     id,
@@ -301,6 +329,46 @@ mod tests {
             })
             .await;
         assert_eq!(found.peers, [addr(4)]);
+    }
+
+    #[tokio::test]
+    async fn manual_cold_start_works_without_routers_and_never_promotes_a_timeout() {
+        let net = Sim {
+            cold: false,
+            token: 5,
+        };
+        let mut contacts = Contacts::default();
+        let hints = ["127.0.0.1:6881".parse().unwrap(), addr(5), addr(2)];
+        let found = contacts
+            .lookup_with_seeds(
+                &net,
+                NodeId([1; 20]),
+                Limits::default(),
+                false,
+                &hints,
+                async { panic!("DNS on manual start") },
+            )
+            .await;
+        assert_eq!(found.queries, 2);
+        assert_eq!(found.peers, [addr(4)]);
+        assert_eq!(contacts.snapshot().len(), 1);
+        assert_eq!(contacts.snapshot()[0].0, addr(2));
+    }
+
+    #[tokio::test]
+    async fn fourth_router_can_supply_first_contact_when_three_are_down() {
+        let net = Sim {
+            cold: true,
+            token: 7,
+        };
+        let mut contacts = Contacts::default();
+        let found = contacts
+            .lookup(&net, NodeId([7; 20]), Limits::default(), false, async {
+                vec![addr(5), addr(6), addr(7), addr(9)]
+            })
+            .await;
+        assert_eq!(found.peers, [addr(4)]);
+        assert_eq!(found.queries, 6); // four routers, two referrals
     }
 
     #[test]
