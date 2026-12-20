@@ -9,8 +9,8 @@ use veil_mainline::{
     lookup::{AnnouncePeer, GetPeers, Limits, announce},
 };
 
-fn router() -> SocketAddr {
-    ([192, 0, 2, 1], 6881).into()
+fn router(index: u8) -> SocketAddr {
+    ([192, 0, 2, index], 6881).into()
 }
 fn contact() -> SocketAddr {
     ([198, 51, 100, 2], 6881).into()
@@ -21,17 +21,19 @@ fn peer() -> SocketAddr {
 
 struct Loopback {
     client: Client,
-    router: Option<SocketAddr>,
+    routers: Vec<SocketAddr>,
     contact: SocketAddr,
 }
 
 impl GetPeers for Loopback {
     async fn get_peers(&self, addr: SocketAddr, target: NodeId) -> Result<Response, QueryError> {
-        let local = if addr == router() {
-            self.router.expect("bootstrap after restart")
-        } else {
-            assert_eq!(addr, contact());
+        let local = if addr == contact() {
             self.contact
+        } else {
+            let index = (1..=4)
+                .position(|n| router(n) == addr)
+                .expect("unknown destination");
+            *self.routers.get(index).expect("bootstrap after shutdown")
         };
         (&self.client, Duration::from_secs(2))
             .get_peers(local, target)
@@ -69,73 +71,135 @@ async fn answer(socket: &UdpSocket, reply: impl FnOnce(Query) -> Response) {
     socket.send_to(&packet, from).await.unwrap();
 }
 
-#[tokio::test]
-async fn fresh_client_reuses_only_verified_contact_and_announces_with_new_token() {
-    let seed = UdpSocket::bind("127.0.0.1:0").await.unwrap();
-    let mut bootstrap = Some(seed.local_addr().unwrap());
-    let seed_task = tokio::spawn(async move {
-        answer(&seed, |query| {
-            assert!(matches!(query, Query::GetPeers { .. }));
-            Response::Nodes {
-                id: NodeId([1; 20]),
-                nodes: vec![NodeInfo {
-                    id: NodeId([2; 20]),
-                    addr: contact(),
-                }],
+async fn lookup_and_publish(
+    net: &Loopback,
+    contacts: &mut super::Contacts,
+    server: &UdpSocket,
+    pass: u8,
+) {
+    let target = NodeId([pass; 20]);
+    let id = NodeId([2; 20]);
+    let serve = async {
+        answer(server, |q| {
+            assert!(matches!(q,Query::GetPeers{info_hash,..} if info_hash==target));
+            Response::Peers {
+                id,
+                token: vec![pass; 8],
+                peers: vec![peer()],
+                nodes: vec![],
             }
         })
         .await;
-    });
-    let server = UdpSocket::bind("127.0.0.1:0").await.unwrap();
-    let mut saved: Option<String> = None;
-    for pass in 1..=2 {
-        let handle = MainlineSnapshot::default();
-        if let Some(rows) = &saved {
-            assert!(handle.restore(rows.as_bytes()));
-        }
-        let mut contacts = handle.begin();
-        let net = Loopback {
-            client: Client::bind(random_node_id()).await.unwrap(),
-            router: bootstrap.take(),
-            contact: server.local_addr().unwrap(),
-        };
-        let target = NodeId([pass; 20]);
-        let id = NodeId([2; 20]);
-        let serve = async {
-            answer(&server, |q| {
-                assert!(matches!(q,Query::GetPeers{info_hash,..} if info_hash==target));
-                Response::Peers {
-                    id,
-                    token: vec![pass; 8],
-                    peers: vec![peer()],
-                    nodes: vec![],
+        answer(server, |q| {
+            let Query::AnnouncePeer {
+                info_hash,
+                port,
+                implied_port,
+                token,
+                ..
+            } = q
+            else {
+                panic!("expected announce")
+            };
+            assert_eq!(info_hash, target);
+            assert_eq!(port, 9000);
+            assert!(!implied_port);
+            assert_eq!(token, vec![pass; 8]);
+            Response::Id { id }
+        })
+        .await;
+    };
+    let search = async {
+        let found = contacts
+            .lookup(net, target, Limits::default(), false, async {
+                assert_eq!(pass, 1, "DNS after successful bootstrap");
+                (1..=4).map(router).collect()
+            })
+            .await;
+        assert_eq!(found.peers, [peer()]);
+        assert_eq!(announce(net, target, 9000, &found.closest).await, 1);
+    };
+    tokio::join!(serve, search);
+    let rows = contacts.snapshot();
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0].0, contact());
+}
+
+#[tokio::test]
+async fn four_routers_then_udp_loss_and_restart_with_only_the_cached_contact() {
+    let mut tasks = Vec::new();
+    let mut routers = Vec::new();
+    for index in 1..=4 {
+        let seed = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        routers.push(seed.local_addr().unwrap());
+        tasks.push(tokio::spawn(async move {
+            answer(&seed, |q| {
+                assert!(matches!(q, Query::GetPeers { .. }));
+                Response::Nodes {
+                    id: NodeId([index; 20]),
+                    nodes: vec![NodeInfo {
+                        id: NodeId([2; 20]),
+                        addr: contact(),
+                    }],
                 }
             })
             .await;
-            answer(&server,|q|{
-                assert!(matches!(q,Query::AnnouncePeer{info_hash,port:9000,implied_port:false,token,..} if info_hash==target && token==vec![pass;8]));
-                Response::Id{id}
-            }).await;
-        };
-        let search = async {
-            let result = contacts
-                .lookup(&net, target, Limits::default(), false, async {
-                    assert_eq!(pass, 1, "DNS after restart");
-                    vec![router()]
-                })
-                .await;
-            assert_eq!(result.peers, [peer()]);
-            assert_eq!(announce(&net, target, 9000, &result.closest).await, 1);
-        };
-        tokio::join!(serve, search);
-        handle.update(&contacts);
-        let rows = contacts.snapshot();
-        assert_eq!(rows.len(), 1);
-        assert_eq!(rows[0].0, contact());
-        saved = Some(handle.export().unwrap());
-        if pass == 1 {
-            assert!(seed_task.is_finished());
-        }
+        }));
     }
-    seed_task.await.unwrap();
+    let server = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    let mut net = Loopback {
+        client: Client::bind(random_node_id()).await.unwrap(),
+        routers,
+        contact: server.local_addr().unwrap(),
+    };
+    let handle = MainlineSnapshot::default();
+    let mut contacts = handle.begin();
+    lookup_and_publish(&net, &mut contacts, &server, 1).await;
+    for task in tasks {
+        task.await.unwrap();
+    }
+    net.routers.clear();
+    lookup_and_publish(&net, &mut contacts, &server, 2).await;
+    handle.update(&contacts);
+    let good = handle.export().unwrap();
+
+    // Receive the packet and discard it. No DNS answer is available during
+    // this pass either. The last confirmed contacts must survive.
+    let loss = async {
+        let mut buf = [0; 2048];
+        let (n, _) = tokio::time::timeout(Duration::from_secs(5), server.recv_from(&mut buf))
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(matches!(
+            decode_message(&buf[..n]).unwrap(),
+            Message::Query {
+                query: Query::GetPeers { .. },
+                ..
+            }
+        ));
+    };
+    let mut dns_attempted = false;
+    let lookup = contacts.lookup(&net, NodeId([3; 20]), Limits::default(), false, async {
+        dns_attempted = true;
+        Vec::new()
+    });
+    let (_, failed) = tokio::join!(loss, lookup);
+    assert!(failed.peers.is_empty() && failed.closest.is_empty());
+    assert_eq!(failed.queries, 1);
+    assert!(dns_attempted);
+    handle.update(&contacts);
+    let saved = handle.export().unwrap();
+    assert_eq!(saved, good);
+    drop((net, contacts, handle));
+
+    let next = MainlineSnapshot::default();
+    assert!(next.restore(saved.as_bytes()));
+    let mut contacts = next.begin();
+    let net = Loopback {
+        client: Client::bind(random_node_id()).await.unwrap(),
+        routers: vec![],
+        contact: server.local_addr().unwrap(),
+    };
+    lookup_and_publish(&net, &mut contacts, &server, 4).await;
 }
