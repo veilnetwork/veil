@@ -1441,7 +1441,9 @@ pub enum DeferredRole {
 fn configure_volunteer(cfg: &mut veil_cfg::Config) {
     const SESSIONS: usize = 8;
     cfg.anonymity.relay_capable = true;
-    cfg.anonymity.advertised_bps = 128000;
+    // BandwidthGate interprets legacy *_kbps as KiB/s. 1024 kbit/s = 128000 B/s.
+    const KIB_PER_SECOND: i64 = 125;
+    cfg.anonymity.advertised_bps = KIB_PER_SECOND as u32 * 1024;
     cfg.session.max_concurrent = SESSIONS;
     cfg.session.referral_headroom = 0;
     // The handshake enforces the hard limit. Keep occupancy below the
@@ -1449,8 +1451,8 @@ fn configure_volunteer(cfg: &mut veil_cfg::Config) {
     // still forward. TX queue pressure independently raises the score.
     cfg.capacity.max_total_sessions = 2 * SESSIONS;
     cfg.capacity.max_relay_sessions = 2 * SESSIONS;
-    cfg.capacity.max_inbound_bandwidth_kbps = 1024;
-    cfg.capacity.max_outbound_bandwidth_kbps = 1024;
+    cfg.capacity.max_inbound_bandwidth_kbps = KIB_PER_SECOND;
+    cfg.capacity.max_outbound_bandwidth_kbps = KIB_PER_SECOND;
 }
 
 pub async fn run_embedded_with_role<F>(
@@ -4337,6 +4339,22 @@ async fn run_debug_capture(
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn volunteer_limits_match_advertised_bytes_per_second() {
+        let mut cfg = veil_cfg::build_stub_config_with_ephemeral_identity(false).unwrap();
+        super::configure_volunteer(&mut cfg);
+        assert_eq!(cfg.anonymity.advertised_bps, 128_000);
+        for limit in [
+            cfg.capacity.max_inbound_bandwidth_kbps,
+            cfg.capacity.max_outbound_bandwidth_kbps,
+        ] {
+            assert_eq!(limit, 125);
+            let mut gate = veil_abuse::BandwidthGate::new(limit as u32);
+            assert!(gate.allow_bytes(256_000));
+            assert!(!gate.allow_bytes(256_001));
+        }
+    }
+
     #[test]
     fn full_volunteer_forwards_unless_tx_queue_is_congested() {
         let mut cfg = veil_cfg::build_stub_config_with_ephemeral_identity(false).unwrap();
