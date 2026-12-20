@@ -137,6 +137,26 @@ pub unsafe extern "C" fn veil_nostr_mail_verify(
     owned(now().and_then(|t| open(label, raw, t)))
 }
 
+/// Refresh hint in seconds, or zero when no usable window remains.
+/// This is not a permission to encrypt, deliver, or accept a message.
+///
+/// # Safety
+/// peer must point to 32 readable bytes and data to len readable bytes.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn veil_nostr_mail_checkpoint_lifetime(
+    peer: *const u8,
+    data: *const u8,
+    len: size_t,
+) -> u64 {
+    if peer.is_null() || data.is_null() || len == 0 || len > 131072 {
+        return 0;
+    }
+    let peer = unsafe { *peer.cast::<[u8; 32]>() };
+    let raw = unsafe { std::slice::from_raw_parts(data, len) };
+    veil_node_runtime::mlkem_cert_store::MlKemCertStore::offline_snapshot_lifetime(peer, raw)
+        .unwrap_or(0)
+}
+
 /// Transfer public mailbox candidates to/from the host's encrypted profile.
 /// Returns bytes written on export, 1 on successful import, 0 on failure.
 /// Import with zero length clears the candidate set for the contact.

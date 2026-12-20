@@ -214,6 +214,41 @@ impl MlKemCertStore {
             lock!(self.offline).remove(&peer);
             return Some(());
         }
+        let (rows, _) = Self::decode_offline_candidates(peer, raw)?;
+        let mut held = lock!(self.offline);
+        if held.len() >= 16 && !held.contains_key(&peer) {
+            return None;
+        }
+        held.insert(peer, rows);
+        Some(())
+    }
+
+    /// Advisory lifetime for refreshing an encrypted host snapshot.
+    /// This does not authorize a send or advance the live document floor.
+    /// The resolver must still revalidate against its own time and state.
+    pub fn offline_snapshot_lifetime(peer: [u8; 32], raw: &[u8]) -> Option<u64> {
+        let (rows, doc) = Self::decode_offline_candidates(peer, raw)?;
+        let now = veil_identity::certificate_clock::now();
+        veil_identity::verify::verify_identity_document(&doc, now).ok()?;
+        let registry =
+            InstanceRegistry::decode(rows.get(&InstanceRegistry::dht_key(&peer))?).ok()?;
+        registry
+            .instances
+            .iter()
+            .filter_map(|instance| {
+                let key = MlKemKeyCert::dht_key(&peer, &instance.instance_id);
+                let cert = MlKemKeyCert::decode(rows.get(&key)?).ok()?;
+                let verified = verify_mlkem_cert_in_interval(&cert, &doc, now.into()).ok()?;
+                verified.valid_until_unix.checked_sub(now)
+            })
+            .filter(|remaining| *remaining > 0)
+            .min()
+    }
+
+    fn decode_offline_candidates(
+        peer: [u8; 32],
+        raw: &[u8],
+    ) -> Option<(OfflineCandidates, IdentityDocument)> {
         if raw.len() > MAX_OFFLINE_BYTES {
             return None;
         }
@@ -250,12 +285,7 @@ impl MlKemCertStore {
                 return None;
             }
         }
-        let mut held = lock!(self.offline);
-        if held.len() >= 16 && !held.contains_key(&peer) {
-            return None;
-        }
-        held.insert(peer, rows);
-        Some(())
+        Some((rows, identity))
     }
 
     pub(crate) fn offline_candidate(&self, peer: &[u8; 32], key: &[u8; 32]) -> Option<Vec<u8>> {

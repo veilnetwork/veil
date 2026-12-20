@@ -5272,6 +5272,87 @@ mod tests {
         (make_test_resolver(dht), signer.doc, instances, certs)
     }
 
+    #[tokio::test(flavor = "current_thread")]
+    async fn nostr_snapshot_expires_then_renews_and_survives_another_cold_start() {
+        use crate::mlkem_cert_store::MlKemCertStore;
+        use veil_identity::certificate_clock::{stand_calendar, stand_cold_calendar};
+
+        struct Reset;
+        impl Drop for Reset {
+            fn drop(&mut self) {
+                stand_calendar(None);
+            }
+        }
+        let _reset = Reset;
+        let now = unix_now();
+        stand_cold_calendar(now);
+        let (source, doc, instances, _) = family_walk_fixture(1);
+        let peer = doc.node_id;
+        let instance = instances[0].instance_id;
+        let registry = source
+            .dht
+            .get_local(&InstanceRegistry::dht_key(&peer))
+            .unwrap();
+        let initial = source.fetch_verified_certs(peer).await;
+        assert_eq!(initial.certs[0].cert_version, 1);
+        let old = source
+            .cert_store
+            .offline_snapshot(&peer, &registry)
+            .unwrap();
+        assert!(
+            MlKemCertStore::offline_snapshot_lifetime(peer, &old)
+                .is_some_and(|s| s > 1700 && s <= 1800)
+        );
+
+        let cold = |raw: &[u8]| {
+            let store = Arc::new(MlKemCertStore::ephemeral());
+            store.restore_offline_candidates(peer, raw).unwrap();
+            make_test_resolver_with_store(Arc::new(KademliaService::new([1; 32])), store)
+        };
+        let restarted = cold(&old);
+        assert_eq!(
+            restarted.fetch_verified_certs(peer).await.certs[0].cert_version,
+            1
+        );
+        stand_cold_calendar(now + 1900);
+        assert!(MlKemCertStore::offline_snapshot_lifetime(peer, &old).is_none());
+        assert!(restarted.fetch_verified_certs(peer).await.certs.is_empty());
+        assert!(cold(&old).fetch_verified_certs(peer).await.certs.is_empty());
+
+        // Restore only the newly published certificate. The document and
+        // registry remain valid and the device identity stays the same.
+        let replacement = crate::mlkem_cert_store::fixture::signer(0x2c).cert(
+            instance,
+            now + 1850,
+            now + 7200,
+            2,
+        );
+        restarted.dht.store_local(
+            MlKemKeyCert::dht_key(&peer, &instance),
+            replacement.encode(),
+        );
+        let current = restarted.fetch_verified_certs(peer).await;
+        assert_eq!(current.certs[0].cert_version, 2);
+        let fresh = restarted
+            .cert_store
+            .offline_snapshot(&peer, &registry)
+            .unwrap();
+        assert_ne!(old, fresh);
+        // The document ends before the new device certificate.
+        assert!(
+            MlKemCertStore::offline_snapshot_lifetime(peer, &fresh)
+                .is_some_and(|s| s > 1600 && s <= 1700)
+        );
+        let reopened = cold(&fresh);
+        assert_eq!(
+            reopened.fetch_verified_certs(peer).await.certs[0].cert_version,
+            2
+        );
+        stand_cold_calendar(now + 3700);
+        assert!(MlKemCertStore::offline_snapshot_lifetime(peer, &fresh).is_none());
+        assert!(reopened.fetch_verified_certs(peer).await.certs.is_empty());
+    }
+
     // Use ordinary signed records of an existing identity. The test changes
     // neither the identity nor its instance when the certificate is renewed.
     #[tokio::test]
