@@ -4,7 +4,7 @@
 
 use crate::endpoint::{is_internal, normalize};
 use crate::krpc::NodeId;
-use crate::lookup::{ALPHA, Found, GetPeers, Limits, find_peers};
+use crate::lookup::{ALPHA, Found, GetPeers, Limits, find_peers, find_peers_counted};
 use std::collections::VecDeque;
 use std::future::Future;
 use std::net::{IpAddr, SocketAddr};
@@ -103,6 +103,7 @@ impl Contacts {
         let start = Instant::now();
         let deadline = limits.deadline;
         let mut spent = 0;
+        let mut publish = None;
         // A small number of unresponsive contacts must not consume the
         // entire cold-start budget. Empty replies are not a usable path.
         let manual: Vec<_> = hints
@@ -126,24 +127,44 @@ impl Contacts {
             {
                 break;
             }
-            let mut found = find_peers(net, target, batch, limits).await;
+            let (mut found, rounds) = find_peers_counted(net, target, batch, limits).await;
             spent += found.queries;
+            limits.queries -= found.queries;
+            limits.rounds -= rounds;
             if !found.peers.is_empty() || !found.closest.is_empty() {
                 for &a in &found.responders {
                     self.record(a, now);
                 }
-                found.queries = spent;
-                return found;
             }
-            limits.queries -= found.queries;
-            limits.rounds = limits.rounds.saturating_sub(found.queries.div_ceil(ALPHA));
-            for a in batch.iter().take(found.queries) {
-                if let Some(i) = self.0.iter().position(|(addr, _)| addr == a)
-                    && let Some(row) = self.0.remove(i)
-                {
-                    self.0.push_back(row)
+            // Rotate referrals too, so token-only responders cannot keep
+            // moving ahead of untried contacts on every restart.
+            if found.peers.is_empty() {
+                for a in batch.iter().take(found.queries).chain(&found.responders) {
+                    if let Some(i) = self.0.iter().position(|(addr, _)| addr == a)
+                        && let Some(row) = self.0.remove(i)
+                    {
+                        self.0.push_back(row)
+                    }
                 }
             }
+            if let Some(earlier) = publish.take() {
+                found.include_earlier(earlier, &target);
+            }
+            found.queries = spent;
+            if !found.peers.is_empty() {
+                return found;
+            }
+            // A token lets us announce but does not locate a peer. Preserve
+            // it for this pass while trying the next independent batch.
+            if !found.closest.is_empty() {
+                publish = Some(found);
+            }
+        }
+        if let Some(mut found) = publish {
+            // No router DNS solely to improve a usable publication path.
+            found.hit_a_limit |=
+                limits.queries == 0 || limits.rounds == 0 || start.elapsed() >= deadline;
+            return found;
         }
         if limits.queries == 0 || limits.rounds == 0 || start.elapsed() >= deadline {
             return Found {
@@ -204,6 +225,20 @@ mod tests {
                         NodeInfo { id, addr: addr(2) },
                         NodeInfo { id, addr: addr(3) },
                     ],
+                });
+            }
+            if (10..=15).any(|n| a == addr(n)) {
+                return Ok(Response::Peers {
+                    id,
+                    token: vec![self.token],
+                    peers: vec![],
+                    nodes: vec![],
+                });
+            }
+            if a == addr(20) {
+                return Ok(Response::Nodes {
+                    id,
+                    nodes: vec![NodeInfo { id, addr: addr(21) }],
                 });
             }
             if a == addr(8) {
@@ -369,6 +404,124 @@ mod tests {
             .await;
         assert_eq!(found.peers, [addr(4)]);
         assert_eq!(found.queries, 6); // four routers, two referrals
+    }
+
+    #[tokio::test]
+    async fn token_only_batch_does_not_hide_cached_peers() {
+        let now = veil_util::unix_secs_now_u64();
+        let mut contacts = Contacts::restore(
+            &[
+                (addr(10), now),
+                (addr(11), now),
+                (addr(12), now),
+                (addr(2), now),
+            ],
+            now,
+        );
+        let net = Sim {
+            cold: false,
+            token: 4,
+        };
+        let found = contacts
+            .lookup(&net, NodeId([1; 20]), Limits::default(), false, async {
+                panic!("router DNS despite available contacts")
+            })
+            .await;
+        assert_eq!(found.peers, [addr(4)]);
+        assert_eq!(found.queries, 4);
+        assert_eq!(found.responders.len(), 4);
+        assert_eq!(found.closest.len(), 4);
+        assert!(found.closest.iter().all(|(_, token)| token == &[4]));
+    }
+
+    #[tokio::test]
+    async fn token_only_rotation_survives_restart_and_keeps_publish_targets() {
+        let now = veil_util::unix_secs_now_u64();
+        let mut contacts = Contacts::restore(
+            &[
+                (addr(10), now),
+                (addr(11), now),
+                (addr(12), now),
+                (addr(2), now),
+            ],
+            now,
+        );
+        for pass in 1..=2 {
+            let net = Sim {
+                cold: false,
+                token: pass,
+            };
+            let found = contacts
+                .lookup(
+                    &net,
+                    NodeId([pass; 20]),
+                    Limits {
+                        queries: 3,
+                        ..Limits::default()
+                    },
+                    false,
+                    async { panic!("unexpected DNS") },
+                )
+                .await;
+            assert_eq!(found.queries, 3);
+            assert_eq!(found.closest.len(), 3);
+            assert!(found.closest.iter().all(|(_, token)| token == &[pass]));
+            if pass == 1 {
+                assert!(found.peers.is_empty());
+                contacts = Contacts::restore(&contacts.snapshot(), veil_util::unix_secs_now_u64());
+            } else {
+                assert_eq!(found.peers, [addr(4)]);
+            }
+        }
+    }
+
+    #[test]
+    fn merged_publish_targets_keep_new_tokens_and_nearest_nodes() {
+        let target = NodeId([0; 20]);
+        let batch = |range: std::ops::RangeInclusive<u8>, token| Found {
+            closest: range
+                .map(|n| {
+                    (
+                        NodeInfo {
+                            id: NodeId([n; 20]),
+                            addr: addr(n),
+                        },
+                        vec![token],
+                    )
+                })
+                .collect(),
+            ..Found::default()
+        };
+        let mut latest = batch(5..=10, 2);
+        latest.include_earlier(batch(1..=6, 1), &target);
+        assert_eq!(latest.closest.len(), crate::lookup::K);
+        for (i, (node, token)) in latest.closest.iter().enumerate() {
+            assert_eq!(node.addr, addr(i as u8 + 1));
+            assert_eq!(token, &[if i < 4 { 1 } else { 2 }]);
+        }
+    }
+
+    #[tokio::test]
+    async fn referral_rounds_count_against_the_shared_budget() {
+        let now = veil_util::unix_secs_now_u64();
+        let mut contacts = Contacts::restore(&[(addr(20), now)], now);
+        let found = contacts
+            .lookup(
+                &Sim {
+                    cold: false,
+                    token: 1,
+                },
+                NodeId([1; 20]),
+                Limits {
+                    rounds: 2,
+                    ..Limits::default()
+                },
+                false,
+                async { panic!("no rounds left for routers") },
+            )
+            .await;
+        assert_eq!(found.queries, 2);
+        assert!(found.hit_a_limit);
     }
 
     #[test]

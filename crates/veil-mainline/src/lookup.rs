@@ -86,6 +86,32 @@ pub struct Found {
     pub hit_a_limit: bool,
 }
 
+impl Found {
+    fn rank_tokens(&mut self, target: &NodeId) {
+        self.closest
+            .sort_by_key(|(node, _)| id_distance(&node.id, target));
+        self.closest.truncate(K);
+    }
+
+    /// Independent batches in one lookup may reach the same endpoint.
+    /// Keep its most recent token, and rank the combined set just once.
+    pub(crate) fn include_earlier(&mut self, earlier: Self, target: &NodeId) {
+        debug_assert!(earlier.peers.is_empty());
+        self.hit_a_limit |= earlier.hit_a_limit;
+        for addr in earlier.responders {
+            if !self.responders.contains(&addr) {
+                self.responders.push(addr);
+            }
+        }
+        for (node, token) in earlier.closest {
+            if !self.closest.iter().any(|(n, _)| n.addr == node.addr) {
+                self.closest.push((node, token));
+            }
+        }
+        self.rank_tokens(target);
+    }
+}
+
 /// The one thing a lookup needs from the network.
 ///
 /// A trait rather than a `Client` so the algorithm can be driven by a
@@ -123,6 +149,16 @@ pub async fn find_peers<N: GetPeers>(
     seeds: &[SocketAddr],
     limits: Limits,
 ) -> Found {
+    find_peers_counted(net, info_hash, seeds, limits).await.0
+}
+
+pub(crate) async fn find_peers_counted<N: GetPeers>(
+    net: &N,
+    info_hash: NodeId,
+    seeds: &[SocketAddr],
+    limits: Limits,
+) -> (Found, usize) {
+    let mut rounds = 0;
     let started = std::time::Instant::now();
     let mut found = Found::default();
 
@@ -164,6 +200,7 @@ pub async fn find_peers<N: GetPeers>(
             break; // Converged: nobody left to ask.
         }
 
+        rounds += 1;
         let mut learned_closer = false;
         for addr in batch {
             if started.elapsed() >= limits.deadline || found.queries >= limits.queries {
@@ -245,11 +282,8 @@ pub async fn find_peers<N: GetPeers>(
     }
 
     // Nearest first, and only the k that a BEP 5 announce would go to.
-    found
-        .closest
-        .sort_by_key(|(node, _)| id_distance(&node.id, &info_hash));
-    found.closest.truncate(K);
-    found
+    found.rank_tokens(&info_hash);
+    (found, rounds)
 }
 
 /// The other half: telling the nodes we found that we are here.

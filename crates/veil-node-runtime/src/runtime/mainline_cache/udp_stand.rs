@@ -280,3 +280,97 @@ async fn empty_or_broken_snapshot_recovers_from_numeric_hint_without_dns() {
         assert!(host.export().is_some());
     }
 }
+
+#[tokio::test]
+async fn token_only_neighbors_do_not_starve_peer_discovery_after_restart() {
+    // All four cached contacts accept announcements. Only the last knows
+    // the peer. Neither DNS nor any bootstrap router is available.
+    struct Local {
+        client: Client,
+        endpoints: Vec<(SocketAddr, SocketAddr)>,
+    }
+    impl Local {
+        fn resolve(&self, addr: SocketAddr) -> SocketAddr {
+            self.endpoints.iter().find(|e| e.0 == addr).unwrap().1
+        }
+    }
+    impl GetPeers for Local {
+        async fn get_peers(
+            &self,
+            addr: SocketAddr,
+            target: NodeId,
+        ) -> Result<Response, QueryError> {
+            (&self.client, Duration::from_secs(2))
+                .get_peers(self.resolve(addr), target)
+                .await
+        }
+    }
+    impl AnnouncePeer for Local {
+        async fn announce_peer(
+            &self,
+            addr: SocketAddr,
+            target: NodeId,
+            port: u16,
+            token: Vec<u8>,
+        ) -> Result<Response, QueryError> {
+            (&self.client, Duration::from_secs(2))
+                .announce_peer(self.resolve(addr), target, port, token)
+                .await
+        }
+    }
+    let now = veil_util::unix_secs_now_u64();
+    let rows: Vec<_> = (1..=4).map(|i| (silent_contact(i), now)).collect();
+    let mut snapshot = serde_json::to_vec(&rows).unwrap();
+    for pass in 1..=2_u8 {
+        let host = MainlineSnapshot::default();
+        assert!(host.restore(&snapshot));
+        let mut contacts = host.begin();
+        let previous = contacts.snapshot();
+        let target = NodeId([pass; 20]);
+        let mut net = Local {
+            client: Client::bind(random_node_id()).await.unwrap(),
+            endpoints: vec![],
+        };
+        let mut tasks = vec![];
+        for (index, &(addr, _)) in previous.iter().take(3).enumerate() {
+            let socket = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+            net.endpoints.push((addr, socket.local_addr().unwrap()));
+            tasks.push(tokio::spawn(async move {
+                let id = NodeId([index as u8;20]);
+                let token = vec![pass, index as u8];
+                answer(&socket, |q| {
+                    assert!(matches!(q,Query::GetPeers{info_hash,..} if info_hash==target));
+                    Response::Peers {id, token: token.clone(), peers: if addr == silent_contact(4) {vec![peer()]} else {vec![]}, nodes: vec![]}
+                }).await;
+                answer(&socket, |q| {
+                    assert!(matches!(q,Query::AnnouncePeer{info_hash, port:9000, token:got,..} if info_hash==target && got==token));
+                    Response::Id {id}
+                }).await;
+            }));
+        }
+        let found = contacts
+            .lookup(
+                &net,
+                target,
+                Limits {
+                    queries: 3,
+                    ..Limits::default()
+                },
+                false,
+                async { panic!("unexpected DNS") },
+            )
+            .await;
+        assert_eq!(found.queries, 3);
+        if pass == 1 {
+            assert!(found.peers.is_empty());
+            super::checkpoint(&previous, &contacts, Some(&host)).unwrap();
+            snapshot = host.export().unwrap().into_bytes();
+        } else {
+            assert_eq!(found.peers, [peer()]);
+        }
+        assert_eq!(announce(&net, target, 9000, &found.closest).await, 3);
+        for task in tasks {
+            task.await.unwrap();
+        }
+    }
+}
