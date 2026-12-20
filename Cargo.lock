@@ -5578,6 +5578,7 @@ dependencies = [
  "veil-ipc",
  "veil-mailbox",
  "veil-node-runtime",
+ "veil-nostr",
  "veil-observability",
  "veil-onion-stream",
  "veil-proto",

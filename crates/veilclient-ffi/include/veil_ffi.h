@@ -3899,6 +3899,27 @@ int veil_node_publication_time_window(const VeilNode *node,
  void veil_node_stop(VeilNode *node) ;
 #endif
 
+#if defined(VEIL_FFI_NODE_EMBEDDED)
+/**
+ * Sign one pre-encrypted blob as a short-lived Nostr event with a fresh
+ * author. Return JSON or NULL. Release the result with veil_free_string.
+ * # Safety
+ * label must point to 32 readable public routing bytes and blob to len bytes.
+ */
+ char *veil_nostr_mail_event(const uint8_t *label, const uint8_t *blob, size_t len) ;
+#endif
+
+#if defined(VEIL_FFI_NODE_EMBEDDED)
+/**
+ * Check the signature, routing label, expiry and bounds. Return base64 sealed
+ * bytes or NULL. The recipient MUST authenticate the inner envelope separately.
+ * Release the result with veil_free_string.
+ * # Safety
+ * label must point to 32 readable public routing bytes and json to len bytes.
+ */
+ char *veil_nostr_mail_verify(const uint8_t *label, const uint8_t *json, size_t len) ;
+#endif
+
 #if defined(VEIL_FFI_PACKET_TUNNEL)
 /**
  * How many runtime THREADS did not come back, since this process started.

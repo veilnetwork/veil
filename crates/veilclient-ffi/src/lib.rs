@@ -106,6 +106,8 @@ mod identity_sign;
 mod nickname_net;
 #[cfg(feature = "node-embedded")]
 mod node;
+#[cfg(feature = "node-embedded")]
+mod nostr_mail;
 #[cfg(feature = "packet-tunnel")]
 mod packet_tunnel;
 pub mod path_acl;

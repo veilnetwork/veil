@@ -40,6 +40,7 @@ packet-tunnel = ["dep:tun2proxy", "dep:tun", "dep:serde"]
 # persistent DHT on desktop/server.
 node-embedded = [
     "dep:veil-node-runtime",
+    "dep:veil-nostr",
     "dep:veil-ipc",
     "dep:veil-cfg",
     "dep:veil-e2e",
@@ -62,6 +63,7 @@ veil-types = { path = "../veil-types" }
 veil-session = { path = "../veil-session" }
 veil-observability = { path = "../veil-observability" }
 # Embedded node runtime — optional, NO default features (see `node-embedded`).
+veil-nostr = { path = "../veil-nostr", optional = true }
 veil-node-runtime = { path = "../veil-node-runtime", default-features = false, optional = true }
 # Origin admission tracing shares the embedded node's existing stand toggle.
 veil-ipc = { path = "../veil-ipc", optional = true }
