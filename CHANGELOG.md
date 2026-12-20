@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+## v0.12.13 — 2026-12-20
+
+- Recheck current device authorization when sending application traffic to a live identity, including delivery retries and direct copies after restart.
+
 ## v0.12.12 — 2026-12-20
 
 - Allow signed browser seed advertisements for direct WSS endpoints on public IPv4 addresses with TLS on port 443. Local and special-use ranges remain excluded.

@@ -593,13 +593,35 @@ fn session_proven_instance(ctx: &IpcSendContext, device: &[u8; 32]) -> Option<[u
         .or_else(|| lookup.session_instance(device))
 }
 
+/// A live transport binding may predate a durable device revocation.
+/// Use the same current document for chat traffic, retries and calls.
+fn recipient_allowed(
+    lookup: Option<&dyn veil_types::SessionInstanceLookup>,
+    dst: &[u8; 32],
+    device: &[u8; 32],
+) -> bool {
+    let Some(lookup) = lookup else {
+        return true;
+    };
+    let pairing = lookup
+        .own_device_pairing(device)
+        .or_else(|| lookup.session_pairing(device));
+    if device != dst {
+        pairing.is_none_or(|pair| pair.identity == *dst)
+            && lookup.application_device_allowed(dst, device)
+    } else {
+        pairing.is_none_or(|pair| lookup.application_device_allowed(&pair.identity, device))
+    }
+}
+
 /// A resolved family slot must still belong to the identity being addressed.
 /// Check again after certificate resolution, which may yield across reconnect.
 fn device_matches_identity(ctx: &IpcSendContext, device: &[u8; 32], identity: &[u8; 32]) -> bool {
-    ctx.session_instance_lookup
-        .as_deref()
-        .and_then(|lookup| lookup.session_pairing(device))
-        .is_none_or(|pairing| pairing.identity == *identity)
+    let lookup = ctx.session_instance_lookup.as_deref();
+    lookup
+        .and_then(|l| l.session_pairing(device))
+        .is_none_or(|p| p.identity == *identity)
+        && recipient_allowed(lookup, identity, device)
 }
 
 /// Reuse the same sealed bytes over reliable relay hops, including after a
@@ -694,7 +716,8 @@ async fn forward_ordinary_family_copy(
         };
         let admitted = tokio::time::timeout_at(family_deadline, async {
             for frame in frames {
-                if ctx.app_registry.is_peer_revoked(&device)
+                if !device_matches_identity(ctx, &device, &send.dst_node_id)
+                    || ctx.app_registry.is_peer_revoked(&device)
                     || ctx.app_registry.is_peer_revoked(&send.dst_node_id)
                 {
                     return DirectAdmission::Rejected;
@@ -1055,26 +1078,30 @@ async fn send_family_relay_copies(
 /// sibling.
 fn hand_to_sealed_device(
     reg: &dyn FrameBroadcaster,
+    lookup: Option<&dyn veil_types::SessionInstanceLookup>,
     dst: &[u8; 32],
     sealed_for: Option<[u8; 16]>,
     instance_of: &dyn Fn(&[u8; 32]) -> [u8; 16],
     priority: u8,
     frame: Vec<u8>,
 ) -> bool {
-    let Some(instance) = sealed_for else {
-        return reg.send_to_peer_or_identity(dst, priority, frame);
-    };
-    let devices = reg.devices_of(dst);
+    let mut devices = reg.devices_of(dst);
     if devices.is_empty() {
-        return reg.send_to_peer_or_identity(dst, priority, frame);
+        devices.push(*dst);
+    } else if let Some(instance) = sealed_for {
+        devices.retain(|d| instance_of(d) == instance);
+        devices.truncate(1);
     }
-    match devices
-        .iter()
-        .find(|device| instance_of(device) == instance)
-    {
-        Some(device) => reg.send_to(device, priority, frame),
-        None => false,
+    devices.retain(|device| recipient_allowed(lookup, dst, device));
+    // Never re-expand the filtered list through the identity alias.
+    let Some((last, rest)) = devices.split_last() else {
+        return false;
+    };
+    let mut sent = false;
+    for device in rest {
+        sent |= reg.send_to(device, priority, frame.clone());
     }
+    sent | reg.send_to(last, priority, frame)
 }
 
 /// Relay hops for a frame sealed for one device of `dst`, without the
@@ -1743,8 +1770,15 @@ async fn handle_ipc_send_inner(
         Ok(s) => s,
         Err(_) => return Ok(()), // drop malformed
     };
-    let recipient_revoked =
-        || send.dst_node_id != *local_node_id && app_registry.is_peer_revoked(&send.dst_node_id);
+    let recipient_revoked = || {
+        send.dst_node_id != *local_node_id
+            && (app_registry.is_peer_revoked(&send.dst_node_id)
+                || !recipient_allowed(
+                    ctx.session_instance_lookup.as_deref(),
+                    &send.dst_node_id,
+                    &send.dst_node_id,
+                ))
+    };
     if !send.is_reply && recipient_revoked() {
         return app_send_error(sink, ipc_send_err::NO_ROUTE).await;
     }
@@ -2512,7 +2546,9 @@ async fn handle_ipc_send_inner(
                     .into_iter()
                     .find(|device| sealed_for == Some(device_instance(ctx, device)))
             };
-            if let Some(device) = selected {
+            if let Some(device) = selected.filter(|d| {
+                recipient_allowed(ctx.session_instance_lookup.as_deref(), &send.dst_node_id, d)
+            }) {
                 let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(30);
                 let outcome = if needs_chunks {
                     admit_direct_sealed(ctx, &send, device, payload, deadline).await
@@ -2530,6 +2566,7 @@ async fn handle_ipc_send_inner(
                     .await
                 } else if hand_to_sealed_device(
                     reg,
+                    ctx.session_instance_lookup.as_deref(),
                     &send.dst_node_id,
                     sealed_for,
                     &|device| device_instance(ctx, device),
@@ -2564,9 +2601,11 @@ async fn handle_ipc_send_inner(
             let request = &send;
             let mut copies = stream::iter(devices)
                 .map(|device| async move {
-                    if device != request.dst_node_id
-                        && !device_matches_identity(ctx, &device, &request.dst_node_id)
-                    {
+                    if !recipient_allowed(
+                        ctx.session_instance_lookup.as_deref(),
+                        &request.dst_node_id,
+                        &device,
+                    ) {
                         return DirectAdmission::Rejected;
                     }
                     if ctx
@@ -2599,6 +2638,7 @@ async fn handle_ipc_send_inner(
             !relay_realtime
                 && hand_to_sealed_device(
                     reg,
+                    ctx.session_instance_lookup.as_deref(),
                     &send.dst_node_id,
                     sealed_for,
                     &|device| device_instance(ctx, device),
@@ -3519,23 +3559,7 @@ pub(crate) async fn handle_rt_send(
     if devices.is_empty() {
         devices.push(send.dst_node_id);
     }
-    devices.retain(|device| {
-        let Some(lookup) = recipient_authorization else {
-            return true;
-        };
-        let pairing = lookup
-            .own_device_pairing(device)
-            .or_else(|| lookup.session_pairing(device));
-        // A transport alias is not continuing permission to receive call
-        // control. Recheck the exact device of this identity, or the proven
-        // identity of an explicitly addressed physical device. No DHT wait.
-        if device != &send.dst_node_id {
-            pairing.is_none_or(|pair| pair.identity == send.dst_node_id)
-                && lookup.application_device_allowed(&send.dst_node_id, device)
-        } else {
-            pairing.is_none_or(|pair| lookup.application_device_allowed(&pair.identity, device))
-        }
-    });
+    devices.retain(|device| recipient_allowed(recipient_authorization, &send.dst_node_id, device));
     let mut sent = false;
     if let Some((last, rest)) = devices.split_last() {
         for device in rest {
@@ -8012,6 +8036,34 @@ mod ratchet_send_tests {
         );
     }
 
+    #[test]
+    fn ordinary_fanout_checks_revocation_for_live_and_explicit_recipients() {
+        let old = [6; 32];
+        let current = [7; 32];
+        let reg = Outbox {
+            live: vec![old, current],
+            datagram: vec![],
+            sent: Mutex::new(Vec::new()),
+            family: vec![old, current],
+        };
+        let auth = RtAuthorization(vec![old]);
+        let send = |dst, instance| {
+            hand_to_sealed_device(
+                &reg,
+                Some(&auth),
+                dst,
+                instance,
+                &|d| d[..16].try_into().unwrap(),
+                0,
+                vec![1],
+            )
+        };
+        assert!(!send(&old, None));
+        assert!(!send(&PEER, Some([6; 16])));
+        assert!(send(&PEER, None));
+        assert_eq!(*lock!(reg.sent), vec![(current, vec![1])]);
+    }
+
     /// A frame sealed for one device of an identity goes to that device and to
     /// no other live one (defect №35, the fallback half); with that device
     /// offline it goes nowhere directly rather than to a sibling that can only
@@ -8035,6 +8087,7 @@ mod ratchet_send_tests {
         };
         assert!(hand_to_sealed_device(
             &both,
+            None,
             &PEER,
             Some(f_instance),
             &prefix,
@@ -8052,6 +8105,7 @@ mod ratchet_send_tests {
         };
         assert!(!hand_to_sealed_device(
             &only_e,
+            None,
             &PEER,
             Some(f_instance),
             &prefix,
@@ -8071,6 +8125,7 @@ mod ratchet_send_tests {
         };
         assert!(hand_to_sealed_device(
             &unsealed,
+            None,
             &PEER,
             None,
             &prefix,
