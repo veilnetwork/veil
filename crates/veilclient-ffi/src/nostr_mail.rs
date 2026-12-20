@@ -43,11 +43,15 @@ fn wrap(label: &[u8], blob: &[u8], created: i64) -> Option<Event> {
     OsRng.try_fill_bytes(seed.as_mut()).ok()?;
     let key = identity_from_seed(seed.as_ref(), 0);
     // A public, signed index for subdividing a saturated timestamp.
-    // Reuse a byte already visible in the disposable event author.
+    // Use two independent bytes already visible in the disposable author.
     let mut fields = tags(label, created)?;
     fields.push(vec![
         "b".into(),
         hex_lower(&key.verifying_key().to_bytes()[..1]),
+    ]);
+    fields.push(vec![
+        "c".into(),
+        hex_lower(&key.verifying_key().to_bytes()[1..2]),
     ]);
     Some(sign(
         &key,
@@ -65,8 +69,11 @@ fn open(label: &[u8], raw: &[u8], clock: i64) -> Option<String> {
     let event: Event = serde_json::from_slice(raw).ok()?;
     let mut expected = tags(label, event.created_at)?;
     // Read existing events without the index until their normal expiry.
-    if event.tags.len() == expected.len() + 1 {
+    if event.tags.len() > expected.len() {
         expected.push(vec!["b".into(), event.pubkey.get(..2)?.to_owned()]);
+    }
+    if event.tags.len() > expected.len() {
+        expected.push(vec!["c".into(), event.pubkey.get(2..4)?.to_owned()]);
     }
     if event.kind != KIND_APP_DATA
         || event.created_at > clock.saturating_add(120)
@@ -215,6 +222,7 @@ mod tests {
         let t = 1900000000;
         let indexed = wrap(&label, b"mail", t).unwrap();
         assert_eq!(indexed.tags[2], ["b", &indexed.pubkey[..2]]);
+        assert_eq!(indexed.tags[3], ["c", &indexed.pubkey[2..4]]);
         let key = identity_from_seed(&[7; 32], 0);
         let mut fields = tags(&label, t).unwrap();
         let event = |fields| {
@@ -222,7 +230,13 @@ mod tests {
             serde_json::to_vec(&signed).unwrap()
         };
         assert!(open(&label, &event(fields.clone()), t).is_some());
-        fields.push(vec!["b".into(), "invalid".into()]);
+        let author = key.verifying_key().to_bytes();
+        fields.push(vec!["b".into(), hex_lower(&author[..1])]);
+        assert!(open(&label, &event(fields.clone()), t).is_some());
+        fields.push(vec!["c".into(), hex_lower(&[author[1] ^ 1])]);
+        assert!(open(&label, &event(fields.clone()), t).is_none());
+        fields.pop();
+        fields[2][1] = "invalid".into();
         assert!(open(&label, &event(fields), t).is_none());
     }
 
