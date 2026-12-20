@@ -1438,6 +1438,21 @@ pub enum DeferredRole {
     Volunteer,
 }
 
+fn configure_volunteer(cfg: &mut veil_cfg::Config) {
+    const SESSIONS: usize = 8;
+    cfg.anonymity.relay_capable = true;
+    cfg.anonymity.advertised_bps = 128000;
+    cfg.session.max_concurrent = SESSIONS;
+    cfg.session.referral_headroom = 0;
+    // The handshake enforces the hard limit. Keep occupancy below the
+    // congestion recovery watermark even when full so existing peers can
+    // still forward. TX queue pressure independently raises the score.
+    cfg.capacity.max_total_sessions = 2 * SESSIONS;
+    cfg.capacity.max_relay_sessions = 2 * SESSIONS;
+    cfg.capacity.max_inbound_bandwidth_kbps = 1024;
+    cfg.capacity.max_outbound_bandwidth_kbps = 1024;
+}
+
 pub async fn run_embedded_with_role<F>(
     admin_endpoint: Option<String>,
     role: DeferredRole,
@@ -1485,14 +1500,7 @@ where
         .map_err(crate::error::NodeError::Config)?;
 
     if matches!(role, DeferredRole::Volunteer) {
-        stub_config.anonymity.relay_capable = true;
-        stub_config.anonymity.advertised_bps = 128000;
-        stub_config.session.max_concurrent = 8;
-        stub_config.session.referral_headroom = 0;
-        stub_config.capacity.max_total_sessions = 8;
-        stub_config.capacity.max_relay_sessions = 8;
-        stub_config.capacity.max_inbound_bandwidth_kbps = 1024;
-        stub_config.capacity.max_outbound_bandwidth_kbps = 1024;
+        configure_volunteer(&mut stub_config);
     }
 
     // Caller-chosen admin endpoint (embedded hosts pick either an ephemeral
@@ -4329,6 +4337,26 @@ async fn run_debug_capture(
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn full_volunteer_forwards_unless_tx_queue_is_congested() {
+        let mut cfg = veil_cfg::build_stub_config_with_ephemeral_identity(false).unwrap();
+        super::configure_volunteer(&mut cfg);
+        assert_eq!(cfg.session.max_concurrent, 8);
+        assert_eq!(cfg.session.referral_headroom, 0);
+        let monitor = veil_congestion::CongestionMonitor::new(cfg.capacity, 100);
+        for n in 1..=8 {
+            monitor.set_total_sessions(n);
+            monitor.set_relay_sessions(n);
+            assert!(monitor.is_admitting());
+            assert!(monitor.score_u8() <= 200);
+        }
+        monitor.set_tx_queue_depth(100);
+        assert!(!monitor.is_admitting());
+        assert!(monitor.score_u8() > 200);
+        monitor.set_tx_queue_depth(0);
+        assert!(monitor.is_admitting());
+    }
+
     #[test]
     fn capture_length_extension_reads_legacy_events_and_preserves_wire_length() {
         let legacy = serde_json::json!({
