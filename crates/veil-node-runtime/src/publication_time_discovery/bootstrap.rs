@@ -94,7 +94,7 @@ impl RoutePins {
         // authenticated results may cancel the independent DHT lookup.
         let mut fallback = JoinSet::new();
         if mainline {
-            fallback.spawn(dht());
+            fallback.spawn(dht(config.global.mainline_seeds.clone()));
         }
         let local = Arc::new(local);
         let candidates = gather(queries, Duration::from_secs(5)).await;
@@ -143,47 +143,106 @@ async fn gather(mut queries: JoinSet<Vec<SocketAddr>>, budget: Duration) -> Vec<
     draw
 }
 
-async fn dht() -> Vec<SocketAddr> {
-    use veil_mainline::{
-        client::{Client, PUBLIC_ROUTERS, random_node_id},
-        lookup::{Limits, find_peers},
-    };
+async fn dht(hints: Vec<SocketAddr>) -> Vec<SocketAddr> {
+    use veil_mainline::client::{Client, PUBLIC_ROUTERS, random_node_id};
     let Ok(client) = Client::bind(random_node_id()).await else {
         return Vec::new();
     };
-    let mut seeds = Vec::new();
-    for router in PUBLIC_ROUTERS {
-        if let Ok(Ok(addrs)) =
-            timeout(Duration::from_secs(1), tokio::net::lookup_host(*router)).await
-        {
-            seeds.extend(addrs.filter(|a| a.is_ipv4() || client.has_ipv6()).take(8));
+    let ipv6 = client.has_ipv6();
+    let routers = async {
+        let mut seeds = Vec::new();
+        for router in PUBLIC_ROUTERS {
+            if let Ok(Ok(addrs)) =
+                timeout(Duration::from_secs(1), tokio::net::lookup_host(*router)).await
+            {
+                seeds.extend(addrs.filter(|a| a.is_ipv4() || ipv6).take(8));
+            }
         }
-    }
-    if seeds.is_empty() {
-        return Vec::new();
-    }
+        seeds
+    };
+    lookup_routes(&(&client, Duration::from_secs(1)), ipv6, &hints, routers).await
+}
+
+// This standalone verifier runs before a node exists. It can use explicit
+// numeric hints but must never read another profile's daemon cache.
+async fn lookup_routes(
+    net: &impl veil_mainline::lookup::GetPeers,
+    ipv6: bool,
+    hints: &[SocketAddr],
+    routers: impl std::future::Future<Output = Vec<SocketAddr>>,
+) -> Vec<SocketAddr> {
+    use veil_mainline::{contacts::Contacts, lookup::Limits};
     let key = veil_mainline::rendezvous::permanent_infohash(DiscoveryNetworkName::PRODUCTION);
-    let net = (&client, Duration::from_secs(1));
-    find_peers(
-        &net,
-        key,
-        &seeds,
-        Limits {
-            deadline: Duration::from_secs(12),
-            per_query: Duration::from_secs(1),
-            ..Default::default()
-        },
-    )
-    .await
-    .peers
-    .into_iter()
-    .take(64)
-    .collect()
+    Contacts::default()
+        .lookup_with_seeds(
+            net,
+            key,
+            Limits {
+                deadline: Duration::from_secs(16),
+                per_query: Duration::from_secs(1),
+                ..Default::default()
+            },
+            ipv6,
+            hints,
+            routers,
+        )
+        .await
+        .peers
+        .into_iter()
+        .take(64)
+        .collect()
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[tokio::test]
+    async fn manual_contact_skips_dns_and_unusable_hints_fall_back() {
+        use veil_mainline::{
+            client::QueryError,
+            krpc::{NodeId, Response},
+            lookup::GetPeers,
+        };
+        struct Net;
+        impl GetPeers for Net {
+            async fn get_peers(
+                &self,
+                addr: SocketAddr,
+                key: NodeId,
+            ) -> Result<Response, QueryError> {
+                assert_eq!(addr, "192.0.2.1:6881".parse().unwrap());
+                assert_eq!(
+                    key,
+                    veil_mainline::rendezvous::permanent_infohash(DiscoveryNetworkName::PRODUCTION)
+                );
+                Ok(Response::Peers {
+                    id: NodeId([1; 20]),
+                    token: vec![1],
+                    peers: vec!["192.0.2.2:5556".parse().unwrap()],
+                    nodes: vec![],
+                })
+            }
+        }
+        let good = "192.0.2.1:6881".parse().unwrap();
+        let wanted = vec!["192.0.2.2:5556".parse::<SocketAddr>().unwrap()];
+        assert_eq!(
+            lookup_routes(&Net, false, &[good], async { panic!("unexpected DNS") }).await,
+            wanted
+        );
+        let invalid = [
+            "127.0.0.1:6881".parse().unwrap(),
+            "[2001:db8::1]:6881".parse().unwrap(),
+        ];
+        assert_eq!(
+            lookup_routes(&Net, false, &invalid, async { vec![good] }).await,
+            wanted
+        );
+        assert!(
+            lookup_routes(&Net, false, &[], async { vec![] })
+                .await
+                .is_empty()
+        );
+    }
     fn pins() -> RoutePins {
         RoutePins {
             scope: veil_util::hex_str(&[9; 32]),
