@@ -1,0 +1,329 @@
+//! Small warm-start set for Mainline lookups. The caller owns persistence.
+//! Only socket addresses of actual respondents cross lookup boundaries.
+//! Write tokens, targets, Veil peers and referral lists stay in the lookup.
+
+use crate::endpoint::{is_internal, normalize};
+use crate::krpc::NodeId;
+use crate::lookup::{ALPHA, Found, GetPeers, Limits, find_peers};
+use std::collections::VecDeque;
+use std::future::Future;
+use std::net::{IpAddr, SocketAddr};
+use std::time::Instant;
+
+const CAPACITY: usize = 64;
+const LIFETIME: u64 = 7 * 86400;
+const MAX_PER_PREFIX: usize = 2;
+
+#[derive(Default)]
+pub struct Contacts(VecDeque<(SocketAddr, u64)>);
+
+fn prefix(ip: IpAddr) -> IpAddr {
+    match ip {
+        IpAddr::V4(a) => std::net::Ipv4Addr::from(u32::from(a) & 0xffff_ff00).into(),
+        IpAddr::V6(a) => std::net::Ipv6Addr::from(u128::from(a) & (u128::MAX << 80)).into(),
+    }
+}
+
+fn usable(a: SocketAddr) -> bool {
+    a.port() != 0
+        && !is_internal(a.ip())
+        && normalize(a.ip()) == a.ip()
+        && !matches!(a, SocketAddr::V6(v) if v.scope_id()!=0)
+}
+
+impl Contacts {
+    fn record(&mut self, addr: SocketAddr, now: u64) {
+        if !usable(addr) {
+            return;
+        }
+        self.0.retain(|(a, _)| a.ip() != addr.ip());
+        let group = prefix(addr.ip());
+        if self
+            .0
+            .iter()
+            .filter(|(a, _)| prefix(a.ip()) == group)
+            .count()
+            >= MAX_PER_PREFIX
+        {
+            return;
+        }
+        self.0.push_front((addr, now));
+        self.0.truncate(CAPACITY);
+    }
+
+    /// Rows are in lookup preference order. Only restore from an authenticated store.
+    pub fn snapshot(&self) -> Vec<(SocketAddr, u64)> {
+        self.0.iter().copied().collect()
+    }
+
+    pub fn restore(rows: &[(SocketAddr, u64)], now: u64) -> Self {
+        let mut contacts = Self::default();
+        for &(addr, seen) in rows.iter().take(CAPACITY).rev() {
+            if seen <= now && now - seen < LIFETIME {
+                contacts.record(addr, seen)
+            }
+        }
+        contacts
+    }
+
+    /// Try independent batches of known contacts before even resolving routers.
+    /// Share the query count and deadline across retries. A failed batch moves
+    /// behind the others, so an offline pass cannot erase the last good set.
+    pub async fn lookup<N: GetPeers>(
+        &mut self,
+        net: &N,
+        target: NodeId,
+        mut limits: Limits,
+        ipv6: bool,
+        routers: impl Future<Output = Vec<SocketAddr>>,
+    ) -> Found {
+        let now = veil_util::unix_secs_now_u64();
+        self.0.retain(|(_, t)| now.saturating_sub(*t) < LIFETIME);
+        let warm: Vec<_> = self
+            .0
+            .iter()
+            .map(|(a, _)| *a)
+            .filter(|a| ipv6 || a.is_ipv4())
+            .collect();
+        let start = Instant::now();
+        let deadline = limits.deadline;
+        let mut spent = 0;
+        // A small number of unresponsive contacts must not consume the
+        // entire cold-start budget. Empty replies are not a usable path.
+        for batch in warm.chunks(ALPHA).take(2) {
+            limits.deadline = deadline.saturating_sub(start.elapsed());
+            if limits.queries < batch.len()
+                || limits.rounds == 0
+                || limits.deadline < limits.per_query.saturating_mul(batch.len() as u32)
+            {
+                break;
+            }
+            let mut found = find_peers(net, target, batch, limits).await;
+            spent += found.queries;
+            if !found.peers.is_empty() || !found.closest.is_empty() {
+                for &a in &found.responders {
+                    self.record(a, now);
+                }
+                found.queries = spent;
+                return found;
+            }
+            limits.queries -= found.queries;
+            limits.rounds = limits.rounds.saturating_sub(found.queries.div_ceil(ALPHA));
+            for a in batch.iter().take(found.queries) {
+                if let Some(i) = self.0.iter().position(|(addr, _)| addr == a)
+                    && let Some(row) = self.0.remove(i)
+                {
+                    self.0.push_back(row)
+                }
+            }
+        }
+        if limits.queries == 0 || limits.rounds == 0 || start.elapsed() >= deadline {
+            return Found {
+                queries: spent,
+                hit_a_limit: true,
+                ..Found::default()
+            };
+        }
+        let Ok(resolved) =
+            tokio::time::timeout(deadline.saturating_sub(start.elapsed()), routers).await
+        else {
+            return Found {
+                queries: spent,
+                hit_a_limit: true,
+                ..Found::default()
+            };
+        };
+        let seeds: Vec<_> = resolved
+            .into_iter()
+            .filter(|a| usable(*a) && (ipv6 || a.is_ipv4()))
+            .take(32)
+            .collect();
+        limits.deadline = deadline.saturating_sub(start.elapsed());
+        let mut found = find_peers(net, target, &seeds, limits).await;
+        for &a in &found.responders {
+            if !seeds.contains(&a) {
+                self.record(a, now)
+            }
+        }
+        found.queries += spent;
+        found
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{
+        client::QueryError,
+        krpc::{NodeInfo, Response},
+        lookup::{AnnouncePeer, announce},
+    };
+
+    fn addr(n: u8) -> SocketAddr {
+        ([11, 1, n, 1], 6881).into()
+    }
+    struct Sim {
+        cold: bool,
+        token: u8,
+    }
+    impl GetPeers for Sim {
+        async fn get_peers(&self, a: SocketAddr, id: NodeId) -> Result<Response, QueryError> {
+            if a == addr(1) {
+                assert!(self.cold, "queried bootstrap after losing access");
+                return Ok(Response::Nodes {
+                    id,
+                    nodes: vec![
+                        NodeInfo { id, addr: addr(2) },
+                        NodeInfo { id, addr: addr(3) },
+                    ],
+                });
+            }
+            if a == addr(8) {
+                return Ok(Response::Id { id });
+            }
+            if a == addr(2) {
+                return Ok(Response::Peers {
+                    id,
+                    token: vec![self.token],
+                    peers: vec![addr(4)],
+                    nodes: vec![],
+                });
+            }
+            Err(QueryError::TimedOut)
+        }
+    }
+    impl AnnouncePeer for Sim {
+        async fn announce_peer(
+            &self,
+            a: SocketAddr,
+            id: NodeId,
+            port: u16,
+            token: Vec<u8>,
+        ) -> Result<Response, QueryError> {
+            assert_eq!(a, addr(2));
+            assert_eq!(token, [self.token]);
+            assert_eq!(port, 9000);
+            Ok(Response::Id { id })
+        }
+    }
+
+    #[tokio::test]
+    async fn lookup_and_announce_survive_router_loss_and_restart() {
+        let mut contacts = Contacts::default();
+        for token in 1..=3 {
+            let net = Sim {
+                cold: token == 1,
+                token,
+            };
+            if token == 3 {
+                contacts = Contacts::restore(&contacts.snapshot(), veil_util::unix_secs_now_u64());
+            }
+            let target = NodeId([token; 20]);
+            let found = contacts
+                .lookup(&net, target, Limits::default(), true, async {
+                    assert!(net.cold, "resolved routers on warm lookup");
+                    vec![addr(1)]
+                })
+                .await;
+            assert_eq!(found.peers, [addr(4)]);
+            assert_eq!(announce(&net, target, 9000, &found.closest).await, 1);
+            let rows = contacts.snapshot();
+            assert_eq!(rows.len(), 1);
+            assert_eq!(rows[0].0, addr(2));
+        }
+    }
+
+    #[tokio::test]
+    async fn partial_outage_uses_second_batch_and_caps_queries() {
+        let net = Sim {
+            cold: false,
+            token: 1,
+        };
+        let now = veil_util::unix_secs_now_u64();
+        let mut contacts = Contacts::restore(
+            &[
+                (addr(5), now),
+                (addr(6), now),
+                (addr(7), now),
+                (addr(2), now),
+            ],
+            now,
+        );
+        let found = contacts
+            .lookup(
+                &net,
+                NodeId([1; 20]),
+                Limits {
+                    queries: 4,
+                    ..Default::default()
+                },
+                false,
+                async { panic!("unexpected DNS") },
+            )
+            .await;
+        assert_eq!(found.queries, 4);
+        assert_eq!(found.peers, [addr(4)]);
+    }
+
+    #[tokio::test]
+    async fn stale_cache_and_failed_dns_can_recover_next_pass() {
+        let net = Sim {
+            cold: true,
+            token: 1,
+        };
+        let target = NodeId([1; 20]);
+        let mut contacts = Contacts::default();
+        contacts.record(addr(5), veil_util::unix_secs_now_u64());
+        let empty = contacts
+            .lookup(&net, target, Limits::default(), false, async { vec![] })
+            .await;
+        assert!(empty.peers.is_empty());
+        assert_eq!(contacts.snapshot().len(), 1);
+        let found = contacts
+            .lookup(&net, target, Limits::default(), false, async {
+                vec![addr(1)]
+            })
+            .await;
+        assert_eq!(found.peers, [addr(4)]);
+    }
+
+    #[tokio::test]
+    async fn empty_reply_does_not_pin_a_dead_end() {
+        let mut contacts = Contacts::default();
+        contacts.record(addr(8), veil_util::unix_secs_now_u64());
+        let net = Sim {
+            cold: true,
+            token: 1,
+        };
+        let found = contacts
+            .lookup(&net, NodeId([1; 20]), Limits::default(), false, async {
+                vec![addr(1)]
+            })
+            .await;
+        assert_eq!(found.peers, [addr(4)]);
+    }
+
+    #[test]
+    fn bounded_public_contacts_only() {
+        let now = LIFETIME + 1;
+        let mut c = Contacts::restore(
+            &[
+                (addr(2), 1),
+                (addr(3), now + 1),
+                ("127.0.0.1:42".parse().unwrap(), now),
+                ("[::ffff:10.1.1.1]:42".parse().unwrap(), now),
+                (SocketAddr::new(addr(1).ip(), 0), now),
+            ],
+            now,
+        );
+        assert!(c.snapshot().is_empty());
+        for i in 1..100 {
+            c.record(([11, 1, 1, i], 6881).into(), now)
+        }
+        assert_eq!(c.snapshot().len(), MAX_PER_PREFIX);
+        for i in 1..100 {
+            c.record(addr(i), now)
+        }
+        assert_eq!(c.snapshot().len(), CAPACITY);
+    }
+}

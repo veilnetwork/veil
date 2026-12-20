@@ -76,6 +76,9 @@ pub struct Found {
     /// The closest nodes that answered, nearest first, with the write token
     /// each gave. These are who an announce goes to.
     pub closest: Vec<(NodeInfo, Vec<u8>)>,
+    /// Responding DHT endpoints, including those that returned no write token.
+    /// Never includes unqueried referrals or the peers in a values list.
+    pub responders: Vec<SocketAddr>,
     /// How many queries were spent.
     pub queries: usize,
     /// Whether the search stopped because it ran out of room rather than
@@ -173,6 +176,7 @@ pub async fn find_peers<N: GetPeers>(
                 continue;
             };
 
+            found.responders.push(addr);
             let (id, nodes, token, peers) = match response {
                 Response::Id { id } => (id, Vec::new(), None, Vec::new()),
                 Response::Nodes { id, nodes } => (id, nodes, None, Vec::new()),

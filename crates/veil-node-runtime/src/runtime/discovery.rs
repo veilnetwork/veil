@@ -318,9 +318,14 @@ impl NodeRuntime {
         let Some(shutdown_tx) = self.shutdown_tx.clone() else {
             return;
         };
+        let cache_path = config
+            .global
+            .discovered_peers_cache_path
+            .clone()
+            .filter(|_| config.persist_enabled && self.configured_private_network.is_none());
         let handle = supervised_spawn(Arc::clone(&self.logger), "mainline_discovery", async move {
             use veil_mainline::client::{Client, PUBLIC_ROUTERS, random_node_id};
-            use veil_mainline::lookup::{Limits, announce, find_peers};
+            use veil_mainline::lookup::{Limits, announce};
             use veil_mainline::rendezvous::discovery_points;
             let Some(name) = rendezvous.network_name(default_name) else {
                 return;
@@ -336,25 +341,17 @@ impl NodeRuntime {
                     return;
                 }
             };
-            let mut seeds = Vec::new();
-            for router in PUBLIC_ROUTERS {
-                if let Ok(addrs) = tokio::net::lookup_host(*router).await {
-                    // BOTH families. The filter that used to stand here dropped
-                    // every AAAA the routers publish, and the reason had never
-                    // been written down: the client simply could not parse an
-                    // IPv6 contact. It can now, so a host with IPv6 uses it and
-                    // a host without one is unaffected -- the client keeps only
-                    // the families it managed to bind.
-                    seeds.extend(addrs.filter(|a| a.is_ipv4() || client.has_ipv6()));
-                }
-            }
-            if seeds.is_empty() {
-                logger.warn(
-                    "mainline.no_routers",
-                    "no public DHT router resolved; layer 7 has no way in",
-                );
-                return;
-            }
+            let (cache, mut contacts) = if let Some(path) = cache_path {
+                tokio::task::spawn_blocking(move || {
+                    let cache = super::mainline_cache::Cache::open(path.into()).map(Arc::new);
+                    let contacts = cache.as_ref().and_then(|c| c.load()).unwrap_or_default();
+                    (cache, contacts)
+                })
+                .await
+                .unwrap_or_default()
+            } else {
+                (None, Default::default())
+            };
 
             let mut ticker = tokio::time::interval(RENDEZVOUS_INTERVAL);
             ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
@@ -405,14 +402,68 @@ impl NodeRuntime {
                 // shared candidate ordering and dial budget.
                 let mut candidates: Vec<String> = Vec::new();
                 let mut seen = std::collections::HashSet::new();
+                // Lazy and shared for this pass only. Retry DNS next pass after
+                // a cold-start failure, and skip it entirely for warm lookups.
+                let routers = tokio::sync::OnceCell::new();
                 for info_hash in discovery_points(name, &rendezvous.key, legacy) {
-                    let found = find_peers(&net, info_hash, &seeds, Limits::default()).await;
+                    let resolve = async {
+                        routers
+                            .get_or_init(|| async {
+                                let mut seeds = Vec::new();
+                                for router in PUBLIC_ROUTERS {
+                                    if let Ok(Ok(addrs)) = tokio::time::timeout(
+                                        std::time::Duration::from_secs(1),
+                                        tokio::net::lookup_host(*router),
+                                    )
+                                    .await
+                                    {
+                                        seeds.extend(
+                                            addrs
+                                                .filter(|a| a.is_ipv4() || client.has_ipv6())
+                                                .take(8),
+                                        );
+                                    }
+                                }
+                                if seeds.is_empty() {
+                                    logger.warn(
+                                        "mainline.no_routers",
+                                        "no router resolved; will retry on a later pass",
+                                    );
+                                }
+                                seeds
+                            })
+                            .await
+                            .clone()
+                    };
+                    let found = contacts
+                        .lookup(
+                            &net,
+                            info_hash,
+                            Limits::default(),
+                            client.has_ipv6(),
+                            resolve,
+                        )
+                        .await;
+                    if !found.responders.is_empty()
+                        && let Some(cache) = cache.clone()
+                    {
+                        let rows = contacts.snapshot();
+                        if !matches!(
+                            tokio::task::spawn_blocking(move || cache.save(&rows)).await,
+                            Ok(Ok(()))
+                        ) {
+                            logger.warn(
+                                "mainline.cache_write_failed",
+                                "keeping Mainline contacts in memory",
+                            );
+                        }
+                    }
                     logger.info(
                         "mainline.looked",
                         format!(
                             "{} quer(ies), {} DHT node(s) answered, {} address(es) at the rendezvous",
                             found.queries,
-                            found.closest.len(),
+                            found.responders.len(),
                             found.peers.len()
                         ),
                     );

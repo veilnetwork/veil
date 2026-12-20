@@ -13,6 +13,7 @@
 
 pub mod bencode;
 pub mod client;
+pub mod contacts;
 pub mod endpoint;
 pub mod krpc;
 pub mod lookup;

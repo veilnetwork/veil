@@ -15,6 +15,7 @@ mod anonymity_state;
 mod bootstrap;
 mod dht_republish;
 mod discovery;
+mod mainline_cache;
 pub(crate) use discovery::mobile_fallback_target_met;
 mod ephemeral_rotator;
 mod handoff_runtime;
