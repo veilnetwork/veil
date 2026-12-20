@@ -1354,6 +1354,7 @@ where
         work_dir,
         None,
         external_shutdown,
+        None,
         ProcessSignals::Register,
     )
     .await
@@ -1394,12 +1395,37 @@ pub async fn run_embedded_deferred_with_log_and_shutdown<F>(
 where
     F: std::future::Future<Output = ()> + Send + 'static,
 {
+    run_embedded_deferred_with_contacts(
+        admin_endpoint,
+        anonymous,
+        work_dir,
+        log_file,
+        external_shutdown,
+        None,
+    )
+    .await
+}
+
+/// Embedder-owned memory only. Attach before exposing the admin socket,
+/// so apply-config's first discovery pass can see the host's warm contacts.
+pub async fn run_embedded_deferred_with_contacts<F>(
+    admin_endpoint: Option<String>,
+    anonymous: bool,
+    work_dir: Option<PathBuf>,
+    log_file: Option<String>,
+    external_shutdown: F,
+    contacts: Option<crate::runtime::MainlineSnapshot>,
+) -> Result<()>
+where
+    F: std::future::Future<Output = ()> + Send + 'static,
+{
     run_deferred_with_shutdown(
         admin_endpoint,
         anonymous,
         work_dir,
         log_file,
         external_shutdown,
+        contacts,
         ProcessSignals::PreserveHost,
     )
     .await
@@ -1416,6 +1442,7 @@ async fn run_deferred_with_shutdown<F>(
     work_dir: Option<PathBuf>,
     log_file: Option<String>,
     external_shutdown: F,
+    contacts: Option<crate::runtime::MainlineSnapshot>,
     signals: ProcessSignals,
 ) -> Result<()>
 where
@@ -1486,7 +1513,15 @@ where
     // code leaked the dir to OS reap).
     // The stub's `[identity]` is the placeholder, and the file cannot carry
     // that fact; it is passed alongside instead.
-    let result = run_foreground_marked(&config_path, true, external_shutdown, true, signals).await;
+    let result = run_foreground_marked(
+        &config_path,
+        true,
+        external_shutdown,
+        true,
+        contacts,
+        signals,
+    )
+    .await;
     drop(tmp_dir);
     result
 }
@@ -1510,6 +1545,7 @@ where
         foreground_mode,
         external_shutdown,
         false,
+        None,
         ProcessSignals::Register,
     )
     .await
@@ -1528,6 +1564,7 @@ where
         true,
         external_shutdown,
         false,
+        None,
         ProcessSignals::PreserveHost,
     )
     .await
@@ -1541,6 +1578,7 @@ async fn run_foreground_marked<F>(
     foreground_mode: bool,
     external_shutdown: F,
     ephemeral_identity: bool,
+    contacts: Option<crate::runtime::MainlineSnapshot>,
     signals: ProcessSignals,
 ) -> Result<()>
 where
@@ -1552,9 +1590,10 @@ where
     // Default runtime_dir = config file's parent. Multi-node setups are then
     // self-isolating: each node's config dir hosts its own admin sidecars.
     let endpoint = resolve_admin_endpoint(&config, config_path.parent())?;
-    let runtime = Arc::new(Mutex::new(
-        NodeRuntime::start_marked(&config_path, foreground_mode, ephemeral_identity).await?,
-    ));
+    let mut started =
+        NodeRuntime::start_marked(&config_path, foreground_mode, ephemeral_identity).await?;
+    started.mainline_snapshot = contacts;
+    let runtime = Arc::new(Mutex::new(started));
 
     // Reload config on SIGHUP — Unix-only; the helper itself is gated and
     // absent on Windows, so we omit the call entirely there.

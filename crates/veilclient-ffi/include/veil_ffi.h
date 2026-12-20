@@ -3549,6 +3549,25 @@ int veil_nickname_resolve(const uint8_t *self_node_id,
 
 #if defined(VEIL_FFI_NODE_EMBEDDED)
 /**
+ * Restore a previous snapshot from the same profile before applying config.
+ * Returns false on invalid input, stale handles or an already active search.
+ *
+ * # Safety
+ * `data` must be readable for `len` bytes.
+ */
+ bool veil_node_restore_mainline_contacts(const VeilNode *node, const uint8_t *data, size_t len) ;
+#endif
+
+#if defined(VEIL_FFI_NODE_EMBEDDED)
+/**
+ * Return the node's Mainline snapshot for encrypted storage, or NULL if empty.
+ * Free the returned string with veil_free_string.
+ */
+ char *veil_node_mainline_contacts(const VeilNode *node) ;
+#endif
+
+#if defined(VEIL_FFI_NODE_EMBEDDED)
+/**
  * Provision a fresh node identity IN-PROCESS — generate an Ed25519 keypair and
  * mine its proof-of-work nonce — and return a ready-to-use config (TOML)
  * carrying that identity, WITHOUT writing anything to disk. The host stores the

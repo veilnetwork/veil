@@ -73,6 +73,7 @@ pub(crate) fn initialize_logging() {
 
 /// Opaque handle to a running embedded node.
 pub struct VeilNode {
+    mainline: veil_node_runtime::runtime::MainlineSnapshot,
     shutdown: Mutex<Option<watch::Sender<bool>>>,
     thread: Mutex<Option<JoinHandle<()>>>,
     /// Admin socket path — set when the node was started in deferred mode. This
@@ -99,6 +100,40 @@ pub struct VeilNode {
     /// obvious dereferences.
     #[cfg(feature = "packet-tunnel")]
     owned_runtime_dir: Mutex<Option<tempfile::TempDir>>,
+}
+
+/// Restore a previous snapshot from the same profile before applying config.
+/// Returns false on invalid input, stale handles or an already active search.
+///
+/// # Safety
+/// `data` must be readable for `len` bytes.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn veil_node_restore_mainline_contacts(
+    node: *const VeilNode,
+    data: *const u8,
+    len: size_t,
+) -> bool {
+    if data.is_null() || len == 0 || len > 8192 {
+        return false;
+    }
+    let Some(live) = crate::HandleTable::get(crate::node_table(), node as usize) else {
+        return false;
+    };
+    live.admin_socket.is_some()
+        && live
+            .mainline
+            .restore(unsafe { std::slice::from_raw_parts(data, len) })
+}
+
+/// Return the node's Mainline snapshot for encrypted storage, or NULL if empty.
+/// Free the returned string with veil_free_string.
+#[unsafe(no_mangle)]
+pub extern "C" fn veil_node_mainline_contacts(node: *const VeilNode) -> *mut c_char {
+    crate::HandleTable::get(crate::node_table(), node as usize)
+        .filter(|live| live.admin_socket.is_some())
+        .and_then(|live| live.mainline.export())
+        .and_then(|s| CString::new(s).ok())
+        .map_or(std::ptr::null_mut(), CString::into_raw)
 }
 
 fn provision_identity() -> Result<veil_cfg::IdentityConfig, String> {
@@ -639,6 +674,8 @@ fn start_thread(
 ) -> *mut VeilNode {
     let (tx, mut rx) = watch::channel(false);
     let mut shutdown_deadline = rx.clone();
+    let mainline = veil_node_runtime::runtime::MainlineSnapshot::default();
+    let thread_contacts = mainline.clone();
     let thread_admin_endpoint = admin_endpoint;
     // THIS boot's working directory, from THIS boot's socket.
     let thread_work_dir = deferred_work_dir_for(admin_socket.as_deref());
@@ -688,12 +725,13 @@ fn start_thread(
                         veil_node_runtime::admin::run_embedded_with_shutdown(p, shutdown).await
                     }
                     None => {
-                        veil_node_runtime::admin::run_embedded_deferred_with_log_and_shutdown(
+                        veil_node_runtime::admin::run_embedded_deferred_with_contacts(
                             thread_admin_endpoint,
                             anonymous,
                             thread_work_dir,
                             log_file,
                             shutdown,
+                            Some(thread_contacts),
                         )
                         .await
                     }
@@ -737,6 +775,7 @@ fn start_thread(
         Ok(thread) => crate::HandleTable::insert(
             crate::node_table(),
             VeilNode {
+                mainline,
                 shutdown: Mutex::new(Some(tx)),
                 thread: Mutex::new(Some(thread)),
                 admin_socket,
@@ -1523,6 +1562,7 @@ mod tests {
         crate::HandleTable::insert(
             crate::node_table(),
             VeilNode {
+                mainline: Default::default(),
                 shutdown: std::sync::Mutex::new(Some(tx)),
                 thread: std::sync::Mutex::new(Some(thread)),
                 admin_socket: None,
@@ -1662,6 +1702,7 @@ mod tests {
         let node = crate::HandleTable::insert(
             crate::node_table(),
             VeilNode {
+                mainline: Default::default(),
                 shutdown: std::sync::Mutex::new(Some(tx)),
                 thread: std::sync::Mutex::new(Some(thread)),
                 admin_socket: None,
@@ -2261,6 +2302,7 @@ mod tests {
         let node = crate::HandleTable::insert(
             crate::node_table(),
             VeilNode {
+                mainline: Default::default(),
                 shutdown: Mutex::new(None),
                 thread: Mutex::new(None),
                 admin_socket: None,
@@ -2299,6 +2341,7 @@ mod tests {
         let node = crate::HandleTable::insert(
             crate::node_table(),
             VeilNode {
+                mainline: Default::default(),
                 shutdown: Mutex::new(None),
                 thread: Mutex::new(Some(done)),
                 admin_socket: Some(sock.clone()),

@@ -318,6 +318,10 @@ impl NodeRuntime {
         let Some(shutdown_tx) = self.shutdown_tx.clone() else {
             return;
         };
+        let host_snapshot = self
+            .mainline_snapshot
+            .clone()
+            .filter(|_| !config.persist_enabled && self.configured_private_network.is_none());
         let cache_path = config
             .global
             .discovered_peers_cache_path
@@ -350,7 +354,13 @@ impl NodeRuntime {
                 .await
                 .unwrap_or_default()
             } else {
-                (None, Default::default())
+                (
+                    None,
+                    host_snapshot
+                        .as_ref()
+                        .map(|s| s.begin())
+                        .unwrap_or_default(),
+                )
             };
 
             let mut ticker = tokio::time::interval(RENDEZVOUS_INTERVAL);
@@ -444,6 +454,11 @@ impl NodeRuntime {
                             resolve,
                         )
                         .await;
+                    if !found.responders.is_empty()
+                        && let Some(snapshot) = &host_snapshot
+                    {
+                        snapshot.update(&contacts);
+                    }
                     if !found.responders.is_empty()
                         && let Some(cache) = cache.clone()
                     {

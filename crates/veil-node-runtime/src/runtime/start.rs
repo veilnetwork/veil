@@ -1333,6 +1333,7 @@ impl NodeRuntime {
             // so a local attacker that rewrites the JSON cannot
             // make us dial peers of their choosing. The key file
             // is auto-generated on first start.
+            mainline_snapshot: None,
             discovered_peers_cache: Arc::new(Mutex::new({
                 let cache_path: Option<std::path::PathBuf> = config
                     .global

@@ -17,6 +17,7 @@ mod dht_republish;
 mod discovery;
 mod mainline_cache;
 pub(crate) use discovery::mobile_fallback_target_met;
+pub use mainline_cache::MainlineSnapshot;
 mod ephemeral_rotator;
 mod handoff_runtime;
 mod holder_leases;
@@ -648,6 +649,7 @@ pub fn pick_quorum_match(
 }
 
 pub struct NodeRuntime {
+    pub(crate) mainline_snapshot: Option<MainlineSnapshot>,
     config_path: PathBuf,
     /// Home of this node's identity material, resolved ONCE at construction
     /// from `[global] identity_dir` or, failing that, the config file's
