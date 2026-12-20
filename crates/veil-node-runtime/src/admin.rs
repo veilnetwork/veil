@@ -1350,7 +1350,7 @@ where
 {
     run_deferred_with_shutdown(
         admin_endpoint,
-        anonymous,
+        DeferredRole::Client { anonymous },
         work_dir,
         None,
         external_shutdown,
@@ -1419,9 +1419,39 @@ pub async fn run_embedded_deferred_with_contacts<F>(
 where
     F: std::future::Future<Output = ()> + Send + 'static,
 {
+    run_embedded_with_role(
+        admin_endpoint,
+        DeferredRole::Client { anonymous },
+        work_dir,
+        log_file,
+        external_shutdown,
+        contacts,
+    )
+    .await
+}
+
+/// A separate volunteer node can carry other clients' traffic. The normal
+/// client boot path never opts into forwarding, even for an onion identity.
+#[derive(Clone, Copy)]
+pub enum DeferredRole {
+    Client { anonymous: bool },
+    Volunteer,
+}
+
+pub async fn run_embedded_with_role<F>(
+    admin_endpoint: Option<String>,
+    role: DeferredRole,
+    work_dir: Option<PathBuf>,
+    log_file: Option<String>,
+    external_shutdown: F,
+    contacts: Option<crate::runtime::MainlineSnapshot>,
+) -> Result<()>
+where
+    F: std::future::Future<Output = ()> + Send + 'static,
+{
     run_deferred_with_shutdown(
         admin_endpoint,
-        anonymous,
+        role,
         work_dir,
         log_file,
         external_shutdown,
@@ -1438,7 +1468,7 @@ enum ProcessSignals {
 
 async fn run_deferred_with_shutdown<F>(
     admin_endpoint: Option<String>,
-    anonymous: bool,
+    role: DeferredRole,
     work_dir: Option<PathBuf>,
     log_file: Option<String>,
     external_shutdown: F,
@@ -1450,8 +1480,20 @@ where
 {
     // Build stub config (CPU-heavy — runs PoW search; tolerated because
     // deferred-init is a one-time startup cost).
+    let anonymous = matches!(role, DeferredRole::Client { anonymous: true });
     let mut stub_config = veil_cfg::build_stub_config_with_ephemeral_identity(anonymous)
         .map_err(crate::error::NodeError::Config)?;
+
+    if matches!(role, DeferredRole::Volunteer) {
+        stub_config.anonymity.relay_capable = true;
+        stub_config.anonymity.advertised_bps = 128000;
+        stub_config.session.max_concurrent = 8;
+        stub_config.session.referral_headroom = 0;
+        stub_config.capacity.max_total_sessions = 8;
+        stub_config.capacity.max_relay_sessions = 8;
+        stub_config.capacity.max_inbound_bandwidth_kbps = 1024;
+        stub_config.capacity.max_outbound_bandwidth_kbps = 1024;
+    }
 
     // Caller-chosen admin endpoint (embedded hosts pick either an ephemeral
     // Unix path or authenticated loopback-TCP discovery URI they can reach with

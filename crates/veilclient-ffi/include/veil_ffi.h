@@ -3591,6 +3591,17 @@ int veil_nickname_resolve(const uint8_t *self_node_id,
 
 #if defined(VEIL_FFI_NODE_EMBEDDED)
 /**
+ * Mine a fresh canonical identity for a temporary relay without occupying
+ * every host core. The first parameter limits worker threads, not difficulty.
+ *
+ * # Safety
+ * `err_out` must be null or writable. Release the result via veil_free_string.
+ */
+ char *veil_config_init_volunteer(uint32_t threads, char **err_out) ;
+#endif
+
+#if defined(VEIL_FFI_NODE_EMBEDDED)
+/**
  * Like `veil_config_init`, but the Ed25519 identity is DERIVED FROM A MASTER
  * PHRASE instead of random (onboarding-phrase epic P2): phrase → master seed
  * (checksum verified) → the SAME HKDF the sovereign restore uses
@@ -3705,6 +3716,23 @@ VeilNode *veil_node_start_deferred_with_log(const uint8_t *admin_socket_ptr,
                                             const uint8_t *log_path_ptr,
                                             size_t log_path_len,
                                             char **err_out)
+;
+#endif
+
+#if defined(VEIL_FFI_NODE_EMBEDDED)
+/**
+ * Start a separate deferred forwarding node for an explicit, time-limited
+ * volunteer session. The host must apply a matching ephemeral relay config
+ * and release the node handle even after automatic shutdown.
+ *
+ * # Safety
+ * Same pointer contract as veil_node_start_deferred.
+ */
+
+VeilNode *veil_node_start_volunteer(const uint8_t *admin_socket_ptr,
+                                    size_t admin_socket_len,
+                                    uint32_t lifetime_seconds,
+                                    char **err_out)
 ;
 #endif
 

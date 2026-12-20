@@ -195,6 +195,37 @@ pub unsafe extern "C" fn veil_config_init(
             return std::ptr::null_mut();
         }
     };
+    unsafe { render_ephemeral_config(identity, err_out) }
+}
+
+/// Mine a fresh canonical identity for a temporary relay without occupying
+/// every host core. The first parameter limits worker threads, not difficulty.
+///
+/// # Safety
+/// `err_out` must be null or writable. Release the result via veil_free_string.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn veil_config_init_volunteer(
+    threads: u32,
+    err_out: *mut *mut c_char,
+) -> *mut c_char {
+    use veil_cfg::identity_ops::{IdentityPowParams, IdentityProvisionParams, IdentityUseCases};
+    let params = IdentityPowParams {
+        threads: threads.clamp(1, 2) as usize,
+        ..IdentityPowParams::default()
+    };
+    match IdentityUseCases::new(params).provision(IdentityProvisionParams::default().algo, None) {
+        Ok(identity) => unsafe { render_ephemeral_config(identity, err_out) },
+        Err(_) => {
+            unsafe { set_err(err_out, "volunteer identity provisioning failed") };
+            std::ptr::null_mut()
+        }
+    }
+}
+
+unsafe fn render_ephemeral_config(
+    identity: veil_cfg::IdentityConfig,
+    err_out: *mut *mut c_char,
+) -> *mut c_char {
     let config = veil_cfg::Config {
         identity: Some(identity),
         ..veil_cfg::Config::default()
@@ -521,7 +552,7 @@ pub unsafe extern "C" fn veil_node_start(
     }
     // Config-file mode carries its own `[anonymity]` in that file — the stub
     // `anonymous` flag only applies to the deferred (config-less) boot.
-    start_thread(Some(path), None, None, false, None, err_out)
+    start_thread(Some(path), None, None, false, None, None, err_out)
 }
 
 /// Start an embedded node in deferred-init mode: it boots under an ephemeral
@@ -551,7 +582,16 @@ pub unsafe extern "C" fn veil_node_start_deferred(
     anonymous: bool,
     err_out: *mut *mut c_char,
 ) -> *mut VeilNode {
-    unsafe { start_deferred_impl(admin_socket_ptr, admin_socket_len, anonymous, None, err_out) }
+    unsafe {
+        start_deferred_impl(
+            admin_socket_ptr,
+            admin_socket_len,
+            anonymous,
+            None,
+            None,
+            err_out,
+        )
+    }
 }
 
 /// Start a deferred embedded node with an explicit diagnostic file sink.
@@ -592,6 +632,36 @@ pub unsafe extern "C" fn veil_node_start_deferred_with_log(
             admin_socket_len,
             anonymous,
             Some(log_path),
+            None,
+            err_out,
+        )
+    }
+}
+
+/// Start a separate deferred forwarding node for an explicit, time-limited
+/// volunteer session. The host must apply a matching ephemeral relay config
+/// and release the node handle even after automatic shutdown.
+///
+/// # Safety
+/// Same pointer contract as veil_node_start_deferred.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn veil_node_start_volunteer(
+    admin_socket_ptr: *const u8,
+    admin_socket_len: size_t,
+    lifetime_seconds: u32,
+    err_out: *mut *mut c_char,
+) -> *mut VeilNode {
+    if !(1..=900).contains(&lifetime_seconds) {
+        unsafe { set_err(err_out, "volunteer lifetime must be 1..900 seconds") };
+        return std::ptr::null_mut();
+    }
+    unsafe {
+        start_deferred_impl(
+            admin_socket_ptr,
+            admin_socket_len,
+            false,
+            None,
+            Some(Duration::from_secs(u64::from(lifetime_seconds))),
             err_out,
         )
     }
@@ -602,6 +672,7 @@ unsafe fn start_deferred_impl(
     admin_socket_len: size_t,
     anonymous: bool,
     log_file: Option<String>,
+    volunteer: Option<Duration>,
     err_out: *mut *mut c_char,
 ) -> *mut VeilNode {
     if admin_socket_ptr.is_null() {
@@ -643,6 +714,7 @@ unsafe fn start_deferred_impl(
         Some(anchor),
         anonymous,
         log_file,
+        volunteer,
         err_out,
     )
 }
@@ -670,10 +742,12 @@ fn start_thread(
     admin_socket: Option<PathBuf>,
     anonymous: bool,
     log_file: Option<String>,
+    volunteer: Option<Duration>,
     err_out: *mut *mut c_char,
 ) -> *mut VeilNode {
     let (tx, mut rx) = watch::channel(false);
     let mut shutdown_deadline = rx.clone();
+    let lease = volunteer.map(|duration| (duration, tx.clone()));
     let mainline = veil_node_runtime::runtime::MainlineSnapshot::default();
     let thread_contacts = mainline.clone();
     let thread_admin_endpoint = admin_endpoint;
@@ -712,6 +786,15 @@ fn start_thread(
                     return;
                 }
             };
+            let role = if let Some((duration, stop)) = lease {
+                rt.spawn(async move {
+                    tokio::time::sleep(duration).await;
+                    let _ = stop.send(true);
+                });
+                veil_node_runtime::admin::DeferredRole::Volunteer
+            } else {
+                veil_node_runtime::admin::DeferredRole::Client { anonymous }
+            };
             let shutdown = async move {
                 while !*rx.borrow() {
                     if rx.changed().await.is_err() {
@@ -725,9 +808,9 @@ fn start_thread(
                         veil_node_runtime::admin::run_embedded_with_shutdown(p, shutdown).await
                     }
                     None => {
-                        veil_node_runtime::admin::run_embedded_deferred_with_contacts(
+                        veil_node_runtime::admin::run_embedded_with_role(
                             thread_admin_endpoint,
-                            anonymous,
+                            role,
                             thread_work_dir,
                             log_file,
                             shutdown,
@@ -2193,6 +2276,35 @@ mod tests {
         assert_ne!(a, b, "the second boot must use its own runtime parent");
         assert_eq!(deferred_work_dir_for(Some(Path::new("admin.sock"))), None);
         assert_eq!(deferred_work_dir_for(None), None);
+    }
+
+    #[test]
+    fn volunteer_deadline_stops_the_native_thread_without_a_host_timer() {
+        let dir = tempfile::tempdir().unwrap();
+        let endpoint = format!("tcp://127.0.0.1:0?runtime_dir={}", dir.path().display());
+        for lifetime in [0, 901] {
+            let node = unsafe {
+                veil_node_start_volunteer(
+                    endpoint.as_ptr(),
+                    endpoint.len(),
+                    lifetime,
+                    std::ptr::null_mut(),
+                )
+            };
+            assert!(node.is_null());
+        }
+        let node = unsafe {
+            veil_node_start_volunteer(endpoint.as_ptr(), endpoint.len(), 2, std::ptr::null_mut())
+        };
+        assert!(!node.is_null());
+        let live = crate::HandleTable::get(crate::node_table(), node as usize).unwrap();
+        let start = std::time::Instant::now();
+        while !node_thread_finished(&live) && start.elapsed() < Duration::from_secs(14) {
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        let finished = node_thread_finished(&live);
+        unsafe { veil_node_stop(node) };
+        assert!(finished && start.elapsed() >= Duration::from_secs(2));
     }
 
     #[test]
