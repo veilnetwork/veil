@@ -63,6 +63,23 @@ impl MainlineSnapshot {
     }
 }
 
+/// A silent pass can still rotate failed contacts behind untried ones.
+/// Keep the original timestamps and never replace the last copy with an empty set.
+pub(super) fn checkpoint(
+    previous: &[(SocketAddr, u64)],
+    contacts: &Contacts,
+    host: Option<&MainlineSnapshot>,
+) -> Option<Vec<(SocketAddr, u64)>> {
+    let rows = contacts.snapshot();
+    if rows.is_empty() || rows == previous {
+        return None;
+    }
+    if let Some(snapshot) = host {
+        snapshot.update(contacts);
+    }
+    Some(rows)
+}
+
 pub(super) struct Cache {
     path: PathBuf,
     key: [u8; 32],

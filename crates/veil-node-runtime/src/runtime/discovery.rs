@@ -446,6 +446,7 @@ impl NodeRuntime {
                             .await
                             .clone()
                     };
+                    let previous = contacts.snapshot();
                     let found = contacts
                         .lookup_with_seeds(
                             &net,
@@ -456,15 +457,12 @@ impl NodeRuntime {
                             resolve,
                         )
                         .await;
-                    if !found.responders.is_empty()
-                        && let Some(snapshot) = &host_snapshot
+                    if let Some(rows) = super::mainline_cache::checkpoint(
+                        &previous,
+                        &contacts,
+                        host_snapshot.as_ref(),
+                    ) && let Some(cache) = cache.clone()
                     {
-                        snapshot.update(&contacts);
-                    }
-                    if !found.responders.is_empty()
-                        && let Some(cache) = cache.clone()
-                    {
-                        let rows = contacts.snapshot();
                         if !matches!(
                             tokio::task::spawn_blocking(move || cache.save(&rows)).await,
                             Ok(Ok(()))

@@ -23,10 +23,16 @@ struct Loopback {
     client: Client,
     routers: Vec<SocketAddr>,
     contact: SocketAddr,
+    silent: Option<SocketAddr>,
 }
 
 impl GetPeers for Loopback {
     async fn get_peers(&self, addr: SocketAddr, target: NodeId) -> Result<Response, QueryError> {
+        if (1..=6).any(|i| addr == silent_contact(i)) {
+            return (&self.client, Duration::from_millis(50))
+                .get_peers(self.silent.expect("missing black hole"), target)
+                .await;
+        }
         let local = if addr == contact() {
             self.contact
         } else {
@@ -76,6 +82,7 @@ async fn lookup_and_publish(
     contacts: &mut super::Contacts,
     server: &UdpSocket,
     pass: u8,
+    hints: &[SocketAddr],
 ) {
     let target = NodeId([pass; 20]);
     let id = NodeId([2; 20]);
@@ -111,7 +118,7 @@ async fn lookup_and_publish(
     };
     let search = async {
         let found = contacts
-            .lookup(net, target, Limits::default(), false, async {
+            .lookup_with_seeds(net, target, Limits::default(), false, hints, async {
                 assert_eq!(pass, 1, "DNS after successful bootstrap");
                 (1..=4).map(router).collect()
             })
@@ -121,7 +128,7 @@ async fn lookup_and_publish(
     };
     tokio::join!(serve, search);
     let rows = contacts.snapshot();
-    assert_eq!(rows.len(), 1);
+    assert_eq!(rows.len(), if net.silent.is_some() { 7 } else { 1 });
     assert_eq!(rows[0].0, contact());
 }
 
@@ -151,15 +158,16 @@ async fn four_routers_then_udp_loss_and_restart_with_only_the_cached_contact() {
         client: Client::bind(random_node_id()).await.unwrap(),
         routers,
         contact: server.local_addr().unwrap(),
+        silent: None,
     };
     let handle = MainlineSnapshot::default();
     let mut contacts = handle.begin();
-    lookup_and_publish(&net, &mut contacts, &server, 1).await;
+    lookup_and_publish(&net, &mut contacts, &server, 1, &[]).await;
     for task in tasks {
         task.await.unwrap();
     }
     net.routers.clear();
-    lookup_and_publish(&net, &mut contacts, &server, 2).await;
+    lookup_and_publish(&net, &mut contacts, &server, 2, &[]).await;
     handle.update(&contacts);
     let good = handle.export().unwrap();
 
@@ -200,6 +208,75 @@ async fn four_routers_then_udp_loss_and_restart_with_only_the_cached_contact() {
         client: Client::bind(random_node_id()).await.unwrap(),
         routers: vec![],
         contact: server.local_addr().unwrap(),
+        silent: None,
     };
-    lookup_and_publish(&net, &mut contacts, &server, 4).await;
+    lookup_and_publish(&net, &mut contacts, &server, 4, &[]).await;
+}
+
+fn silent_contact(index: u8) -> SocketAddr {
+    ([198, 51, 100 + index, 10], 6881).into()
+}
+
+#[tokio::test]
+async fn restart_after_two_silent_batches_reaches_untried_contact_without_dns() {
+    let sink = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    let server = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    let open = || async {
+        Loopback {
+            client: Client::bind(random_node_id()).await.unwrap(),
+            routers: vec![],
+            contact: server.local_addr().unwrap(),
+            silent: Some(sink.local_addr().unwrap()),
+        }
+    };
+    let now = veil_util::unix_secs_now_u64();
+    let mut rows = vec![(router(1), now - 8 * 86400)];
+    rows.extend((1..=6).map(|i| (silent_contact(i), now - 3600)));
+    rows.push((contact(), now - 7200));
+    let host = MainlineSnapshot::default();
+    assert!(host.restore(&serde_json::to_vec(&rows).unwrap()));
+    let mut contacts = host.begin();
+    let previous = contacts.snapshot();
+    assert_eq!(previous, rows[1..]);
+    let net = open().await;
+    let mut dns = false;
+    let failed = contacts
+        .lookup(&net, NodeId([5; 20]), Limits::default(), false, async {
+            dns = true;
+            vec![]
+        })
+        .await;
+    assert!(dns && failed.responders.is_empty());
+    assert_eq!(failed.queries, 6);
+    let persisted = super::checkpoint(&previous, &contacts, Some(&host)).unwrap();
+    assert_eq!(persisted[0], (contact(), now - 7200));
+    assert_eq!(persisted[1..], previous[..6]);
+    let saved = host.export().unwrap();
+    drop((host, contacts, net));
+
+    let next = MainlineSnapshot::default();
+    assert!(next.restore(saved.as_bytes()));
+    let mut restored = next.begin();
+    assert_eq!(restored.snapshot(), persisted);
+    lookup_and_publish(&open().await, &mut restored, &server, 6, &[]).await;
+}
+
+#[tokio::test]
+async fn empty_or_broken_snapshot_recovers_from_numeric_hint_without_dns() {
+    let server = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    for (pass, input) in [(7, "[]"), (8, "[broken")] {
+        let host = MainlineSnapshot::default();
+        assert_eq!(host.restore(input.as_bytes()), input == "[]");
+        let mut contacts = host.begin();
+        assert!(contacts.snapshot().is_empty());
+        let net = Loopback {
+            client: Client::bind(random_node_id()).await.unwrap(),
+            routers: vec![],
+            contact: server.local_addr().unwrap(),
+            silent: None,
+        };
+        lookup_and_publish(&net, &mut contacts, &server, pass, &[contact()]).await;
+        super::checkpoint(&[], &contacts, Some(&host)).unwrap();
+        assert!(host.export().is_some());
+    }
 }
