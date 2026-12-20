@@ -56,6 +56,7 @@ use veil_identity::mlkem_fanout::{
 };
 use veil_identity::publication_time::PublicationTimeInterval;
 use veil_proto::identity_document::IdentityDocument;
+use veil_proto::instance_registry::{InstanceRegistry, MAX_INSTANCES};
 use veil_proto::mlkem_cert::MlKemKeyCert;
 use veil_util::lock;
 
@@ -161,6 +162,9 @@ pub struct MlKemCertStore {
     /// never has to ask whether persistence is on.
     path: Option<PathBuf>,
     rows: Mutex<BTreeMap<CertKey, Row>>,
+    // Host-provided public records. Never serve these to other peers, write
+    // them to disk or use them as authorization evidence without verification.
+    offline: Mutex<BTreeMap<[u8; 32], OfflineCandidates>>,
 }
 
 /// Snapshot path for `config_path`: `…/config.toml` → `…/peer_mlkem_certs.json`.
@@ -173,7 +177,91 @@ pub fn peer_mlkem_certs_path(config_path: &Path) -> PathBuf {
         .join("peer_mlkem_certs.json")
 }
 
+const MAX_OFFLINE_BYTES: usize = 128 * 1024;
+type OfflineCandidates = BTreeMap<[u8; 32], Vec<u8>>;
+
 impl MlKemCertStore {
+    /// Snapshot one opted-in contact for the embedded host's encrypted space.
+    /// The records are candidates only, with no private or session keys.
+    pub fn offline_snapshot(&self, peer: &[u8; 32], registry: &[u8]) -> Option<Vec<u8>> {
+        let reg = InstanceRegistry::decode(registry).ok()?;
+        if reg.node_id != *peer {
+            return None;
+        }
+        let doc = self.document_floor.current(peer)?;
+        if !crate::mlkem_resolver::verify_instance_registry_sig(&reg, &doc) {
+            return None;
+        }
+        let mut records = vec![STANDARD.encode(doc.encode()), STANDARD.encode(reg.encode())];
+        let rows = lock!(self.rows);
+        for entry in reg.instances {
+            if let Some(row) = rows.get(&(*peer, entry.instance_id)) {
+                records.push(STANDARD.encode(&row.bytes));
+            }
+        }
+        drop(rows);
+        if records.len() < 3 {
+            return None;
+        }
+        let raw = serde_json::to_vec(&records).ok()?;
+        (raw.len() <= MAX_OFFLINE_BYTES).then_some(raw)
+    }
+
+    /// Structural checks bound memory and scope. The resolver still performs
+    /// signature, freshness, time and revocation checks on every use.
+    pub fn restore_offline_candidates(&self, peer: [u8; 32], raw: &[u8]) -> Option<()> {
+        if raw.is_empty() {
+            lock!(self.offline).remove(&peer);
+            return Some(());
+        }
+        if raw.len() > MAX_OFFLINE_BYTES {
+            return None;
+        }
+        let records: Vec<String> = serde_json::from_slice(raw).ok()?;
+        if !(3..=MAX_INSTANCES + 2).contains(&records.len()) {
+            return None;
+        }
+        let doc = STANDARD.decode(&records[0]).ok()?;
+        let registry = STANDARD.decode(&records[1]).ok()?;
+        let reg = InstanceRegistry::decode(&registry).ok()?;
+        let identity = IdentityDocument::decode(&doc).ok()?;
+        if identity.node_id != peer
+            || reg.node_id != peer
+            || !crate::mlkem_resolver::verify_instance_registry_sig(&reg, &identity)
+        {
+            return None;
+        }
+        let mut rows = BTreeMap::from([
+            (IdentityDocument::dht_key(&peer), doc),
+            (InstanceRegistry::dht_key(&peer), registry),
+        ]);
+        for record in &records[2..] {
+            let bytes = STANDARD.decode(record).ok()?;
+            let cert = MlKemKeyCert::decode(&bytes).ok()?;
+            if cert.node_id != peer
+                || !reg
+                    .instances
+                    .iter()
+                    .any(|e| e.instance_id == cert.instance_id)
+                || rows
+                    .insert(MlKemKeyCert::dht_key(&peer, &cert.instance_id), bytes)
+                    .is_some()
+            {
+                return None;
+            }
+        }
+        let mut held = lock!(self.offline);
+        if held.len() >= 16 && !held.contains_key(&peer) {
+            return None;
+        }
+        held.insert(peer, rows);
+        Some(())
+    }
+
+    pub(crate) fn offline_candidate(&self, peer: &[u8; 32], key: &[u8; 32]) -> Option<Vec<u8>> {
+        lock!(self.offline).get(peer)?.get(key).cloned()
+    }
+
     /// Process-local revision; unchanged by repeated cache reads.
     pub fn peer_authorization_version(&self) -> u64 {
         self.document_floor.revision()
@@ -259,6 +347,7 @@ impl MlKemCertStore {
                 config_path,
             ),
             path: Some(path),
+            offline: Mutex::default(),
             rows: Mutex::new(rows),
         }
     }
@@ -269,6 +358,7 @@ impl MlKemCertStore {
         Self {
             document_floor: crate::identity_document_floor::IdentityDocumentFloor::ephemeral(),
             path: None,
+            offline: Mutex::default(),
             rows: Mutex::new(BTreeMap::new()),
         }
     }
@@ -373,6 +463,7 @@ impl MlKemCertStore {
     /// re-wedging loop that invalidation exists to break, and worse, because
     /// this one survives a restart.
     pub fn forget_node(&self, node_id: &[u8; 32]) {
+        lock!(self.offline).remove(node_id);
         let (generation, snapshot) = {
             let mut rows = lock!(self.rows);
             let before = rows.len();

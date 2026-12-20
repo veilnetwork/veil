@@ -998,12 +998,18 @@ impl DhtMlKemEkResolver {
             // A caller joining during the checkpoint must also compare evidence
             // that arrived AFTER the network wave completed. Otherwise it could
             // reinstall old bytes over a new local revocation publication.
-            for bytes in self.dht.get_local(&doc_key).into_iter().chain(
-                self.cert_store
-                    .document_floor
-                    .current(&target_node_id)
-                    .map(|doc| doc.encode()),
-            ) {
+            for bytes in self
+                .dht
+                .get_local(&doc_key)
+                .into_iter()
+                .chain(self.cert_store.offline_candidate(&target_node_id, &doc_key))
+                .chain(
+                    self.cert_store
+                        .document_floor
+                        .current(&target_node_id)
+                        .map(|doc| doc.encode()),
+                )
+            {
                 if !candidates.contains(&bytes) {
                     candidates.push(bytes);
                 }
@@ -1812,6 +1818,9 @@ impl DhtMlKemEkResolver {
         {
             registries.push(local);
         }
+        if let Some(bytes) = self.cert_store.offline_candidate(&target_node_id, &reg_key) {
+            registries.push(bytes);
+        }
         let Some(reg) = self.select_freshest_candidate(
             reg_key,
             Some(DetailStage::Registry),
@@ -1907,11 +1916,17 @@ impl DhtMlKemEkResolver {
                 let instance_id = instances[index].instance_id;
                 async move {
                     let cert_key = MlKemKeyCert::dht_key(&target_node_id, &instance_id);
-                    let candidates = self
+                    let mut candidates = self
                         .shared_record_candidates(cert_key, DetailStage::Certificate, |bytes| {
                             MlKemKeyCert::decode(bytes).is_ok()
                         })
                         .await;
+                    if let Some(bytes) = self
+                        .cert_store
+                        .offline_candidate(&target_node_id, &cert_key)
+                    {
+                        candidates.push(bytes);
+                    }
                     let fetched = time_for_candidates().await.and_then(|now| {
                         self.select_freshest_candidate(
                             cert_key,
@@ -3153,7 +3168,7 @@ impl RelayKeyResolver for DhtMlKemEkResolver {
 /// Verify the `InstanceRegistry` Ed25519 signature against the document's
 /// active subkey indexed by `signing_identity_key_idx`.  Returns `true`
 /// iff the signature is valid AND the subkey is present.
-fn verify_instance_registry_sig(reg: &InstanceRegistry, doc: &IdentityDocument) -> bool {
+pub(crate) fn verify_instance_registry_sig(reg: &InstanceRegistry, doc: &IdentityDocument) -> bool {
     let Some(pk_arr) = registry_signing_key(reg, doc) else {
         return false;
     };

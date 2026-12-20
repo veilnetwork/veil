@@ -125,6 +125,54 @@ pub unsafe extern "C" fn veil_nostr_mail_verify(
     owned(now().and_then(|t| open(label, raw, t)))
 }
 
+/// Transfer public mailbox candidates to/from the host's encrypted profile.
+/// Returns bytes written on export, 1 on successful import, 0 on failure.
+/// Import with zero length clears the candidate set for the contact.
+///
+/// # Safety
+/// The handle must be live, peer readable for 32 bytes and buffer readable
+/// on import or writable on export for len bytes.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn veil_nostr_mail_checkpoint(
+    handle: *mut crate::VeilHandle,
+    peer: *const u8,
+    buffer: *mut u8,
+    len: size_t,
+    restore: u8,
+) -> size_t {
+    if peer.is_null() || buffer.is_null() || len > 131072 {
+        return 0;
+    }
+    let Some(live) = crate::HandleTable::get(crate::handle_table(), handle as usize) else {
+        return 0;
+    };
+    let Ok(services) = crate::embedded_services_for_bundle(&live.bundle) else {
+        return 0;
+    };
+    let peer = unsafe { *peer.cast::<[u8; 32]>() };
+    let store = &services.identity.peer_mlkem_cert_store;
+    if restore == 1 {
+        let raw = unsafe { std::slice::from_raw_parts(buffer, len) };
+        return usize::from(store.restore_offline_candidates(peer, raw).is_some());
+    }
+    if restore != 0 {
+        return 0;
+    }
+    let key = veil_proto::instance_registry::InstanceRegistry::dht_key(&peer);
+    let Some(raw) = services
+        .dht
+        .get_local(&key)
+        .and_then(|r| store.offline_snapshot(&peer, &r))
+    else {
+        return 0;
+    };
+    if raw.len() > len {
+        return 0;
+    }
+    unsafe { std::ptr::copy_nonoverlapping(raw.as_ptr(), buffer, raw.len()) };
+    raw.len()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

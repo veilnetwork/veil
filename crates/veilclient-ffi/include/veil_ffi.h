@@ -3920,6 +3920,25 @@ int veil_node_publication_time_window(const VeilNode *node,
  char *veil_nostr_mail_verify(const uint8_t *label, const uint8_t *json, size_t len) ;
 #endif
 
+#if defined(VEIL_FFI_NODE_EMBEDDED)
+/**
+ * Transfer public mailbox candidates to/from the host's encrypted profile.
+ * Returns bytes written on export, 1 on successful import, 0 on failure.
+ * Import with zero length clears the candidate set for the contact.
+ *
+ * # Safety
+ * The handle must be live, peer readable for 32 bytes and buffer readable
+ * on import or writable on export for len bytes.
+ */
+
+size_t veil_nostr_mail_checkpoint(VeilHandle *handle,
+                                  const uint8_t *peer,
+                                  uint8_t *buffer,
+                                  size_t len,
+                                  uint8_t restore)
+;
+#endif
+
 #if defined(VEIL_FFI_PACKET_TUNNEL)
 /**
  * How many runtime THREADS did not come back, since this process started.
