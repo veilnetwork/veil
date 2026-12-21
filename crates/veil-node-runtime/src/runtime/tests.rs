@@ -6817,6 +6817,14 @@ fn the_deferred_boot_marks_its_identity_as_a_placeholder() {
         ),
         (
             "pub async fn run_embedded_deferred_with_log_and_shutdown",
+            "run_embedded_deferred_with_contacts(",
+        ),
+        (
+            "pub async fn run_embedded_deferred_with_contacts",
+            "run_embedded_with_role(",
+        ),
+        (
+            "pub async fn run_embedded_with_role",
             "run_deferred_with_shutdown(",
         ),
     ] {
@@ -6828,10 +6836,14 @@ fn the_deferred_boot_marks_its_identity_as_a_placeholder() {
         .find("async fn run_deferred_with_shutdown")
         .expect("shared deferred boot")..];
     let deferred = &deferred[..deferred.find("\n}\n").expect("end of fn")];
-    let deferred = deferred.split_whitespace().collect::<String>();
+    let deferred = deferred
+        .split_whitespace()
+        .collect::<String>()
+        .replace(",)", ")");
     assert!(
-        deferred
-            .contains("run_foreground_marked(&config_path,true,external_shutdown,true,signals)"),
+        deferred.contains(
+            "run_foreground_marked(&config_path,true,external_shutdown,true,contacts,signals)"
+        ),
         "the deferred boot must start its node with the placeholder marker"
     );
 }
