@@ -232,7 +232,7 @@ pub(super) enum DirectAdmission {
     Rejected,
 }
 
-/// Retain a small private-network frame briefly when the existing source
+/// Retain a small direct frame briefly when the existing source
 /// credits are busy. Recheck admission before every poll that may queue it.
 pub(super) async fn admit_direct_recoverable(
     ctx: &super::IpcSendContext,
@@ -243,12 +243,13 @@ pub(super) async fn admit_direct_recoverable(
     deadline: tokio::time::Instant,
 ) -> DirectAdmission {
     use std::task::Poll;
-    let (Some(reg), Some(admission)) = (
-        ctx.session_tx_registry.as_deref(),
-        ctx.pnet_admission.as_deref(),
-    ) else {
+    let Some(reg) = ctx.session_tx_registry.as_deref() else {
         return DirectAdmission::Missing;
     };
+    let admission = ctx.pnet_admission.as_deref();
+    if ctx.app_registry.peer_revocations_enabled() && admission.is_none() {
+        return DirectAdmission::Rejected;
+    }
     let deadline =
         deadline.min(tokio::time::Instant::now() + std::time::Duration::from_millis(250));
     let mut pending =
@@ -269,7 +270,7 @@ pub(super) async fn admit_direct_recoverable(
             Some(_) => return Poll::Ready(DirectAdmission::Rejected),
             None => return Poll::Ready(DirectAdmission::Missing),
         }
-        if waited_for_credit && !admission.admits(device) {
+        if waited_for_credit && admission.is_some_and(|policy| !policy.admits(device)) {
             return Poll::Ready(DirectAdmission::Rejected);
         }
         waited_for_credit = true;

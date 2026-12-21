@@ -191,6 +191,9 @@ impl veil_types::FrameBroadcaster for SessionTxBroadcaster {
         local_lane: u8,
         bytes: Vec<u8>,
     ) -> std::pin::Pin<Box<dyn std::future::Future<Output = bool> + Send + 'a>> {
+        // This path bypasses try_send. Count the submission once, before
+        // credit waits, so expiry remains visible in metadata diagnostics.
+        crate::frame_diag::note_metadata(peer_id, &bytes, "source_wait");
         let sender = rlock!(self.inner).get_sender(peer_id).cloned();
         Box::pin(async move {
             match sender {

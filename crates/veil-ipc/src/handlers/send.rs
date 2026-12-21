@@ -1761,10 +1761,24 @@ async fn handle_ipc_send_inner(
     } else {
         ctx.local_priority
     };
-    let private_recoverable = raw_flags == 0
-        && local_priority == veil_proto::ipc::LOCAL_RECOVERABLE_DATA_LANE
-        && app_registry.peer_revocations_enabled()
-        && ctx.pnet_admission.is_some();
+    // A bounded call update and its receipt can need more than the four
+    // source credits together. Wait for the existing session briefly instead
+    // of treating a full lane as a missing route. Keep explicit relay retries
+    // and ordinary public traffic on their original paths.
+    let bounded_copy = raw_flags == veil_proto::ipc::IPC_SEND_FLAG_LOCAL_BOUNDED_RELIABLE;
+    let private_network = app_registry.peer_revocations_enabled();
+    let wait_for_credit = local_priority == veil_proto::ipc::LOCAL_RECOVERABLE_DATA_LANE
+        && ((private_network && ctx.pnet_admission.is_some() && (raw_flags == 0 || bounded_copy))
+            || (!private_network && bounded_copy));
+    let bounded_deadline = tokio::time::Instant::from_std(ctx.source_received_at)
+        + veil_proto::ipc::LOCAL_BOUNDED_RELIABLE_MAX_AGE;
+    let credit_deadline = |deadline| {
+        if bounded_copy {
+            bounded_deadline
+        } else {
+            deadline
+        }
+    };
     let relay_media_sealed = raw_flags & veil_proto::ipc::IPC_SEND_FLAG_RELAY_MEDIA_SEALED != 0;
     let send = match AppIpcSendPayload::decode(body) {
         Ok(s) => s,
@@ -2151,8 +2165,6 @@ async fn handle_ipc_send_inner(
         }
         use futures::{StreamExt, stream};
         let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(30);
-        let retry_deadline = tokio::time::Instant::from_std(ctx.source_received_at)
-            + veil_proto::ipc::LOCAL_BOUNDED_RELIABLE_MAX_AGE;
         timing.plan_ms.set(plan_started.elapsed().as_millis());
         let mut any_sent = false;
         let mut admission_failed = false;
@@ -2240,7 +2252,7 @@ async fn handle_ipc_send_inner(
                     .await
                 };
                 let preferred = if retry_via_relay {
-                    let relay_deadline = retry_deadline
+                    let relay_deadline = bounded_deadline
                         .min(tokio::time::Instant::now() + std::time::Duration::from_secs(1));
                     relay_copy(true, relay_deadline).await
                 } else {
@@ -2263,7 +2275,7 @@ async fn handle_ipc_send_inner(
                 } else {
                     let frame =
                         app_send_frame(request, sealed.as_ref().map(|(p, _, _)| p.as_slice()));
-                    if private_recoverable
+                    if wait_for_credit
                         && let Some(instance) = copy_for
                         && session_proven_instance(ctx, device) == Some(instance)
                     {
@@ -2273,7 +2285,7 @@ async fn handle_ipc_send_inner(
                             device,
                             instance,
                             frame,
-                            deadline,
+                            credit_deadline(deadline),
                         )
                         .await
                     } else if reg.send_to(device, local_priority, frame) {
@@ -2533,7 +2545,7 @@ async fn handle_ipc_send_inner(
             && sealed.as_ref().is_some_and(|(payload, _, _)| {
                 payload.len() > source_segment_bytes(reg, payload.len())
             });
-        let recoverable_instance = sealed_for.filter(|_| private_recoverable);
+        let recoverable_instance = sealed_for.filter(|_| wait_for_credit);
         let sent = if !relay_realtime
             && let Some((payload, _, _)) = &sealed
             && (needs_chunks || recoverable_instance.is_some())
@@ -2561,7 +2573,7 @@ async fn handle_ipc_send_inner(
                         &device,
                         instance,
                         app_send_frame(&send, Some(payload)),
-                        deadline,
+                        credit_deadline(deadline),
                     )
                     .await
                 } else if hand_to_sealed_device(
@@ -8868,6 +8880,20 @@ mod ratchet_send_tests {
 
     #[tokio::test(start_paused = true)]
     async fn small_private_send_waits_for_credit_and_rechecks_revocation() {
+        check_direct_credit(false, true).await;
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn bounded_private_send_waits_for_credit_and_rechecks_revocation() {
+        check_direct_credit(true, true).await;
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn bounded_public_send_waits_for_credit_within_original_deadline() {
+        check_direct_credit(true, false).await;
+    }
+
+    async fn check_direct_credit(bounded: bool, private: bool) {
         use std::sync::atomic::{AtomicBool, Ordering};
 
         struct HeldSource {
@@ -8919,12 +8945,16 @@ mod ratchet_send_tests {
             }
         }
 
-        for (revoke, expire_wait, expire_cert) in [
-            (false, false, false),
-            (true, false, false),
-            (false, true, false),
-            (false, false, true),
+        for (revoke, expire_wait, expire_cert, near_deadline) in [
+            (false, false, false, false),
+            (true, false, false, false),
+            (false, true, false, false),
+            (false, false, true, false),
+            (false, false, false, true),
         ] {
+            if !private && (revoke || expire_cert) {
+                continue;
+            }
             let mut fx = fixture(vec![PEER]);
             fx.session_instance = Some(PEER_INSTANCE);
             let revoked = Arc::new(AtomicBool::new(false));
@@ -8936,31 +8966,47 @@ mod ratchet_send_tests {
                 waiting: AtomicBool::new(false),
             });
             let mut ctx = fx.ctx(true);
+            ctx.source_received_at = tokio::time::Instant::now().into_std();
             ctx.local_priority = veil_proto::ipc::LOCAL_RECOVERABLE_DATA_LANE;
             let membership = Arc::new(Membership::default());
-            ctx.pnet_admission = Some(Arc::new(crate::handlers::queries::PnetStatusQueries::new(
-                membership.clone(),
-            )));
-            ctx.app_registry = Arc::new(
-                veil_app::AppEndpointRegistry::new().with_peer_revocation_check(move |peer| {
-                    *peer == PEER && banned.load(Ordering::Relaxed)
-                }),
-            );
+            if private {
+                ctx.pnet_admission = Some(Arc::new(
+                    crate::handlers::queries::PnetStatusQueries::new(membership.clone()),
+                ));
+                ctx.app_registry = Arc::new(
+                    veil_app::AppEndpointRegistry::new().with_peer_revocation_check(move |peer| {
+                        *peer == PEER && banned.load(Ordering::Relaxed)
+                    }),
+                );
+            }
             ctx.session_tx_registry = Some(source.clone());
             let mut wh = sink().await;
             let mut reply = SendReply::Inline(&mut wh);
-            let body = payload(false, b"admitted private payload");
+            let mut body = payload(false, b"admitted private payload");
+            if bounded {
+                body[AppIpcSendPayload::FLAGS_RANGE].copy_from_slice(
+                    &veil_proto::ipc::IPC_SEND_FLAG_LOCAL_BOUNDED_RELIABLE.to_be_bytes(),
+                );
+            }
+            if near_deadline {
+                ctx.source_received_at = tokio::time::Instant::now().into_std()
+                    - veil_proto::ipc::LOCAL_BOUNDED_RELIABLE_MAX_AGE
+                    + std::time::Duration::from_millis(100);
+            }
             let mut send = Box::pin(handle_ipc_send(&mut reply, &body, &ctx));
             assert!(futures::poll!(&mut send).is_pending());
             assert!(source.waiting.load(Ordering::Relaxed));
             revoked.store(revoke, Ordering::Relaxed);
             membership.expired.store(expire_cert, Ordering::Relaxed);
+            if near_deadline {
+                tokio::time::advance(std::time::Duration::from_millis(101)).await;
+            }
             if expire_wait {
                 tokio::time::advance(std::time::Duration::from_millis(251)).await;
             }
             assert_eq!(queued.try_recv().unwrap(), Vec::<u8>::new());
             send.await.unwrap();
-            if revoke || expire_wait || expire_cert {
+            if revoke || expire_wait || expire_cert || (bounded && near_deadline) {
                 assert!(queued.try_recv().is_err());
                 continue;
             }
