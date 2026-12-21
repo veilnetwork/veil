@@ -127,7 +127,7 @@ impl Contacts {
             {
                 break;
             }
-            let (mut found, rounds) = find_peers_counted(net, target, batch, limits).await;
+            let (mut found, rounds, asked) = find_peers_counted(net, target, batch, limits).await;
             spent += found.queries;
             limits.queries -= found.queries;
             limits.rounds -= rounds;
@@ -136,17 +136,13 @@ impl Contacts {
                     self.record(a, now);
                 }
             }
-            // Rotate referrals too, so token-only responders cannot keep
-            // moving ahead of untried contacts on every restart.
-            if found.peers.is_empty() {
-                for a in batch.iter().take(found.queries).chain(&found.responders) {
-                    if let Some(i) = self.0.iter().position(|(addr, _)| addr == a)
-                        && let Some(row) = self.0.remove(i)
-                    {
-                        self.0.push_back(row)
-                    }
-                }
-            }
+            // A successful batch can still have silent neighbors. Defer
+            // those even if a different contact returned peers. Without
+            // peers, rotate all attempted addresses, including referrals.
+            // Keep untried rows in order, even after a partial round.
+            self.0.make_contiguous().sort_by_key(|(addr, _)| {
+                asked.contains(addr) && (found.peers.is_empty() || !found.responders.contains(addr))
+            });
             if let Some(earlier) = publish.take() {
                 found.include_earlier(earlier, &target);
             }
@@ -522,6 +518,66 @@ mod tests {
             .await;
         assert_eq!(found.queries, 2);
         assert!(found.hit_a_limit);
+    }
+
+    #[tokio::test]
+    async fn mixed_success_rotates_timeouts_even_after_restart() {
+        let now = veil_util::unix_secs_now_u64();
+        let v6 = "[2001:db8:1::1]:6881".parse().unwrap();
+        let mut contacts = Contacts::restore(
+            &[
+                (v6, now - 1),
+                (addr(3), now - 1),
+                (addr(2), now - 1),
+                (addr(10), now - 1),
+                (addr(11), now - 1),
+            ],
+            now,
+        );
+        let net = Sim {
+            cold: false,
+            token: 1,
+        };
+        for pass in 0..2 {
+            let found = contacts
+                .lookup(&net, NodeId([1; 20]), Limits::default(), true, async {
+                    panic!("unexpected DNS")
+                })
+                .await;
+            assert_eq!(found.peers, [addr(4)]);
+            assert_eq!(found.queries, 3);
+            assert_eq!(found.responders.len(), if pass == 0 { 1 } else { 3 });
+            let rows = contacts.snapshot();
+            assert_eq!(rows.len(), 5);
+            assert!(rows[3..].contains(&(v6, now - 1)));
+            assert!(rows[3..].contains(&(addr(3), now - 1)));
+            contacts = Contacts::restore(&rows, veil_util::unix_secs_now_u64());
+        }
+    }
+
+    #[tokio::test]
+    async fn offline_ipv6_contacts_survive_an_ipv4_only_pass() {
+        let now = veil_util::unix_secs_now_u64();
+        let v6 = "[2001:db8:1::1]:6881".parse().unwrap();
+        let mut contacts = Contacts::restore(&[(v6, now - 1), (addr(2), now - 1)], now);
+        let net = Sim {
+            cold: false,
+            token: 1,
+        };
+        let found = contacts
+            .lookup(&net, NodeId([1; 20]), Limits::default(), false, async {
+                panic!("unexpected DNS")
+            })
+            .await;
+        assert_eq!(found.queries, 1);
+        assert!(contacts.snapshot().contains(&(v6, now - 1)));
+        let mut restored = Contacts::restore(&contacts.snapshot(), veil_util::unix_secs_now_u64());
+        let again = restored
+            .lookup(&net, NodeId([1; 20]), Limits::default(), true, async {
+                panic!("unexpected DNS")
+            })
+            .await;
+        assert_eq!(again.queries, 2);
     }
 
     #[test]

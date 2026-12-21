@@ -262,6 +262,38 @@ async fn restart_after_two_silent_batches_reaches_untried_contact_without_dns() 
 }
 
 #[tokio::test]
+async fn successful_lookup_defers_silent_neighbors_across_restarts() {
+    let sink = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    let server = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    let last_seen = veil_util::unix_secs_now_u64() - 3600;
+    let mut rows = vec![(contact(), last_seen)];
+    rows.extend((1..=6).map(|i| (silent_contact(i), last_seen)));
+    let mut snapshot = serde_json::to_string(&rows).unwrap();
+    // Two timeouts alongside a useful response on every pass. All six
+    // neighbors get a turn, without refreshing any silent timestamps.
+    for pass in 0..3 {
+        let host = MainlineSnapshot::default();
+        assert!(host.restore(snapshot.as_bytes()));
+        let mut contacts = host.begin();
+        let previous = contacts.snapshot();
+        assert_eq!(previous, rows);
+        let net = Loopback {
+            client: Client::bind(random_node_id()).await.unwrap(),
+            routers: vec![],
+            contact: server.local_addr().unwrap(),
+            silent: Some(sink.local_addr().unwrap()),
+        };
+        lookup_and_publish(&net, &mut contacts, &server, 9 + pass, &[]).await;
+        let saved = super::checkpoint(&previous, &contacts, Some(&host)).unwrap();
+        rows[1..].rotate_left(2);
+        assert_eq!(saved[1..], rows[1..]);
+        assert!(saved[0].1 > last_seen);
+        rows = saved;
+        snapshot = host.export().unwrap();
+    }
+}
+
+#[tokio::test]
 async fn empty_or_broken_snapshot_recovers_from_numeric_hint_without_dns() {
     let server = UdpSocket::bind("127.0.0.1:0").await.unwrap();
     for (pass, input) in [(7, "[]"), (8, "[broken")] {

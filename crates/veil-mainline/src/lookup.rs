@@ -157,7 +157,7 @@ pub(crate) async fn find_peers_counted<N: GetPeers>(
     info_hash: NodeId,
     seeds: &[SocketAddr],
     limits: Limits,
-) -> (Found, usize) {
+) -> (Found, usize, HashSet<SocketAddr>) {
     let mut rounds = 0;
     let started = std::time::Instant::now();
     let mut found = Found::default();
@@ -283,7 +283,7 @@ pub(crate) async fn find_peers_counted<N: GetPeers>(
 
     // Nearest first, and only the k that a BEP 5 announce would go to.
     found.rank_tokens(&info_hash);
-    (found, rounds)
+    (found, rounds, asked)
 }
 
 /// The other half: telling the nodes we found that we are here.
