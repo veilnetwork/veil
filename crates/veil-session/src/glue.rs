@@ -194,15 +194,24 @@ impl veil_types::FrameBroadcaster for SessionTxBroadcaster {
         // This path bypasses try_send. Count the submission once, before
         // credit waits, so expiry remains visible in metadata diagnostics.
         crate::frame_diag::note_metadata(peer_id, &bytes, "source_wait");
+        let admitted =
+            crate::frame_diag::prepare_metadata(None, peer_id, &bytes, "source_admitted");
         let sender = rlock!(self.inner).get_sender(peer_id).cloned();
         Box::pin(async move {
-            match sender {
-                Some(sender) => sender
-                    .send((local_lane, veil_bufpool::pooled_shared_from_vec(bytes)))
-                    .await
-                    .is_ok(),
-                None => false,
+            let Some(sender) = sender else {
+                return false;
+            };
+            if sender
+                .send((local_lane, veil_bufpool::pooled_shared_from_vec(bytes)))
+                .await
+                .is_err()
+            {
+                return false;
             }
+            if let Some(record) = admitted {
+                record.emit();
+            }
+            true
         })
     }
 

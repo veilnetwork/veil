@@ -1761,15 +1761,15 @@ async fn handle_ipc_send_inner(
     } else {
         ctx.local_priority
     };
-    // A bounded call update and its receipt can need more than the four
-    // source credits together. Wait for the existing session briefly instead
-    // of treating a full lane as a missing route. Keep explicit relay retries
-    // and ordinary public traffic on their original paths.
+    // An ordinary endpoint receipt and a bounded call update can exceed the
+    // four DATA credits together. Wait only for proven direct device copies.
+    // Explicit relay retries still take their independent first hop.
     let bounded_copy = raw_flags == veil_proto::ipc::IPC_SEND_FLAG_LOCAL_BOUNDED_RELIABLE;
     let private_network = app_registry.peer_revocations_enabled();
     let wait_for_credit = local_priority == veil_proto::ipc::LOCAL_RECOVERABLE_DATA_LANE
-        && ((private_network && ctx.pnet_admission.is_some() && (raw_flags == 0 || bounded_copy))
-            || (!private_network && bounded_copy));
+        && (raw_flags == 0 || bounded_copy)
+        && (!private_network || ctx.pnet_admission.is_some());
+    let ordinary_public = wait_for_credit && !private_network && !bounded_copy;
     let bounded_deadline = tokio::time::Instant::from_std(ctx.source_received_at)
         + veil_proto::ipc::LOCAL_BOUNDED_RELIABLE_MAX_AGE;
     let credit_deadline = |deadline| {
@@ -2235,8 +2235,12 @@ async fn handle_ipc_send_inner(
                     };
                     let mut hops =
                         ordinary_relay_hops(None, &request.dst_node_id, route_cache, reg, true);
+                    // A cached relay can outlive its session. A congested
+                    // direct recipient must not trigger a send to a stale hop.
                     hops.retain(|hop| {
-                        hop != device && (!independent || !direct_family.devices.contains(hop))
+                        hop != device
+                            && (!independent || !direct_family.devices.contains(hop))
+                            && (!ordinary_public || reg.has_active_session(hop))
                     });
                     hops.sort_by_key(|hop| direct_family.devices.contains(hop));
                     forward_ordinary_family_copy(
@@ -2279,7 +2283,7 @@ async fn handle_ipc_send_inner(
                         && let Some(instance) = copy_for
                         && session_proven_instance(ctx, device) == Some(instance)
                     {
-                        admit_direct_recoverable(
+                        let result = admit_direct_recoverable(
                             ctx,
                             &request.dst_node_id,
                             device,
@@ -2287,7 +2291,22 @@ async fn handle_ipc_send_inner(
                             frame,
                             credit_deadline(deadline),
                         )
-                        .await
+                        .await;
+                        // Preserve the ordinary relay fallback if the short wait
+                        // expires. Do not retry a revoked or replaced binding or
+                        // fall through to a second seal when there is no hop.
+                        if ordinary_public
+                            && result == DirectAdmission::TimedOut
+                            && device_matches_identity(ctx, device, &request.dst_node_id)
+                            && session_proven_instance(ctx, device) == Some(instance)
+                        {
+                            match relay_copy(false, deadline).await {
+                                DirectAdmission::Missing => result,
+                                other => other,
+                            }
+                        } else {
+                            result
+                        }
                     } else if reg.send_to(device, local_priority, frame) {
                         DirectAdmission::Accepted
                     } else {
@@ -2545,7 +2564,9 @@ async fn handle_ipc_send_inner(
             && sealed.as_ref().is_some_and(|(payload, _, _)| {
                 payload.len() > source_segment_bytes(reg, payload.len())
             });
-        let recoverable_instance = sealed_for.filter(|_| wait_for_credit);
+        // The ordinary public fallback may already have tried each direct
+        // device above. Keep its existing relay discovery and retry policy.
+        let recoverable_instance = sealed_for.filter(|_| wait_for_credit && !ordinary_public);
         let sent = if !relay_realtime
             && let Some((payload, _, _)) = &sealed
             && (needs_chunks || recoverable_instance.is_some())
@@ -8891,6 +8912,55 @@ mod ratchet_send_tests {
     #[tokio::test(start_paused = true)]
     async fn bounded_public_send_waits_for_credit_within_original_deadline() {
         check_direct_credit(true, false).await;
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn ordinary_public_send_waits_for_credit_on_a_proven_session() {
+        check_direct_credit(false, false).await;
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn ordinary_public_credit_timeout_preserves_relay_delivery() {
+        let mut fx = fixture(vec![PEER, RELAY]);
+        fx.session_instance = Some(PEER_INSTANCE);
+        let mut ctx = fx.ctx(true);
+        ctx.local_priority = veil_proto::ipc::LOCAL_RECOVERABLE_DATA_LANE;
+        let registry = Arc::new(RwLock::new(veil_session::SessionTxRegistry::with_capacity(
+            8,
+        )));
+        let mut direct = wlock!(registry).register(PEER);
+        let mut relay = wlock!(registry).register(RELAY);
+        ctx.session_tx_registry = Some(Arc::new(veil_session::glue::SessionTxBroadcaster::new(
+            registry.clone(),
+        )));
+        // One large frame owns all four credits with free queue slots.
+        let held = vec![1; 6144];
+        assert!(rlock!(registry).send_to(&PEER, ctx.local_priority, held.clone()));
+        let mut wh = sink().await;
+        let mut reply = SendReply::Inline(&mut wh);
+        let body = payload(false, b"still reachable");
+        let mut send = Box::pin(handle_ipc_send(&mut reply, &body, &ctx));
+        assert!(futures::poll!(&mut send).is_pending());
+        assert!(relay.try_recv().is_err());
+        tokio::time::advance(Duration::from_millis(251)).await;
+        send.await.unwrap();
+        let (_, frame) = relay.try_recv().unwrap();
+        let forward =
+            veil_proto::delivery::ForwardPayload::decode(&frame[veil_proto::HEADER_SIZE..])
+                .unwrap();
+        let opened = fx
+            .peer
+            .open_payload(
+                &ME,
+                &forward.envelope.payload,
+                veil_util::unix_secs_now_u64(),
+            )
+            .unwrap();
+        assert!(opened.authenticated);
+        assert_eq!(opened.plaintext, b"still reachable");
+        assert!(relay.try_recv().is_err());
+        assert_eq!(&*direct.try_recv().unwrap().1, held.as_slice());
+        assert!(direct.try_recv().is_err());
     }
 
     async fn check_direct_credit(bounded: bool, private: bool) {
