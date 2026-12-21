@@ -1,6 +1,6 @@
 [package]
 name = "veil-cli"
-version = "0.12.13"
+version = "0.12.14"
 edition = "2024"
 description = "Veil network CLI — veil-cli binary + supporting cmd/ modules. Phase 5 of veilcore extraction."
 license = "MIT OR Apache-2.0"

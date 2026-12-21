@@ -2,6 +2,13 @@
 
 ## Unreleased
 
+## v0.12.14 — 2026-12-21
+
+- Reuse responding Mainline DHT nodes across lookups and restarts. Accept numeric startup contacts through `global.mainline_seeds`. Rotate silent contacts while retaining fresh publication tokens for the current lookup.
+- Let embedded clients store verified Mainline contacts in their own encrypted profiles and restore public mailbox candidates for offline delivery.
+- Add native APIs for expiring signed Nostr events carrying sealed envelopes, certificate refresh timing and a temporary volunteer relay with a bounded lifetime.
+- Regenerate the native ABI contract. Rebuild embedded applications with the matching Flutter bindings and native library.
+
 ## v0.12.13 — 2026-12-20
 
 - Recheck current device authorization when sending application traffic to a live identity, including delivery retries and direct copies after restart.
