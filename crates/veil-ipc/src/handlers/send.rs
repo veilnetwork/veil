@@ -1772,6 +1772,15 @@ async fn handle_ipc_send_inner(
     let ordinary_public = wait_for_credit && !private_network && !bounded_copy;
     let bounded_deadline = tokio::time::Instant::from_std(ctx.source_received_at)
         + veil_proto::ipc::LOCAL_BOUNDED_RELIABLE_MAX_AGE;
+    // Under primary activity, two direct neighbors share a paced DATA
+    // budget. A single sealed control can occupy most credits past 250 ms.
+    // Let explicitly age-bounded public copies wait through that turn,
+    // preserving the shorter ordinary relay fallback and private policy.
+    let credit_wait = if bounded_copy && !private_network {
+        std::time::Duration::from_secs(1)
+    } else {
+        std::time::Duration::from_millis(250)
+    };
     let credit_deadline = |deadline| {
         if bounded_copy {
             bounded_deadline
@@ -2290,6 +2299,7 @@ async fn handle_ipc_send_inner(
                             instance,
                             frame,
                             credit_deadline(deadline),
+                            credit_wait,
                         )
                         .await;
                         // Preserve the ordinary relay fallback if the short wait
@@ -2595,6 +2605,7 @@ async fn handle_ipc_send_inner(
                         instance,
                         app_send_frame(&send, Some(payload)),
                         credit_deadline(deadline),
+                        credit_wait,
                     )
                     .await
                 } else if hand_to_sealed_device(
@@ -9071,8 +9082,14 @@ mod ratchet_send_tests {
             if near_deadline {
                 tokio::time::advance(std::time::Duration::from_millis(101)).await;
             }
+            if bounded && !private && !near_deadline {
+                // A competing DATA producer may retain credit past 250 ms.
+                tokio::time::advance(std::time::Duration::from_millis(500)).await;
+                assert!(futures::poll!(&mut send).is_pending());
+            }
             if expire_wait {
-                tokio::time::advance(std::time::Duration::from_millis(251)).await;
+                let ms = if bounded && !private { 501 } else { 251 };
+                tokio::time::advance(std::time::Duration::from_millis(ms)).await;
             }
             assert_eq!(queued.try_recv().unwrap(), Vec::<u8>::new());
             send.await.unwrap();

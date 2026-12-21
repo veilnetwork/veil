@@ -241,6 +241,7 @@ pub(super) async fn admit_direct_recoverable(
     instance: [u8; 16],
     frame: Vec<u8>,
     deadline: tokio::time::Instant,
+    max_wait: std::time::Duration,
 ) -> DirectAdmission {
     use std::task::Poll;
     let Some(reg) = ctx.session_tx_registry.as_deref() else {
@@ -250,8 +251,16 @@ pub(super) async fn admit_direct_recoverable(
     if ctx.app_registry.peer_revocations_enabled() && admission.is_none() {
         return DirectAdmission::Rejected;
     }
-    let deadline =
-        deadline.min(tokio::time::Instant::now() + std::time::Duration::from_millis(250));
+    let started = tokio::time::Instant::now();
+    let deadline = deadline.min(started + max_wait);
+    // Local stand diagnostics only. Keep the payload and peer identifiers out
+    // of the record, and distinguish expiry before the first queue poll.
+    static TRACE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    static ROWS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+    let trace = *TRACE.get_or_init(|| {
+        std::env::var("VEIL_DIAG_DIRECT_ADMISSION").is_ok_and(|value| value == "1")
+    }) && ROWS.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < 20_000;
+    let bytes = frame.len();
     let mut pending =
         reg.send_local_source_to(device, veil_proto::ipc::LOCAL_RECOVERABLE_DATA_LANE, frame);
     let mut waited_for_credit = false;
@@ -282,9 +291,18 @@ pub(super) async fn admit_direct_recoverable(
             }
         })
     });
-    tokio::time::timeout_at(deadline, result)
+    let outcome = tokio::time::timeout_at(deadline, result)
         .await
-        .unwrap_or(DirectAdmission::TimedOut)
+        .unwrap_or(DirectAdmission::TimedOut);
+    if trace {
+        log::info!(
+            target: "veil::direct_admission",
+            "outcome={outcome:?} polled={waited_for_credit} bytes={bytes} budget_us={} elapsed_us={}",
+            deadline.saturating_duration_since(started).as_micros(),
+            started.elapsed().as_micros(),
+        );
+    }
+    outcome
 }
 
 /// The caller has already verified which device the ciphertext is keyed to.
