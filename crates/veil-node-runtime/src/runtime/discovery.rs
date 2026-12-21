@@ -462,16 +462,15 @@ impl NodeRuntime {
                         &contacts,
                         host_snapshot.as_ref(),
                     ) && let Some(cache) = cache.clone()
-                    {
-                        if !matches!(
+                        && !matches!(
                             tokio::task::spawn_blocking(move || cache.save(&rows)).await,
                             Ok(Ok(()))
-                        ) {
-                            logger.warn(
-                                "mainline.cache_write_failed",
-                                "keeping Mainline contacts in memory",
-                            );
-                        }
+                        )
+                    {
+                        logger.warn(
+                            "mainline.cache_write_failed",
+                            "keeping Mainline contacts in memory",
+                        );
                     }
                     logger.info(
                         "mainline.looked",
