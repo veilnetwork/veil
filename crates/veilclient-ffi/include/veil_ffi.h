@@ -3950,6 +3950,21 @@ int veil_node_publication_time_window(const VeilNode *node,
 
 #if defined(VEIL_FFI_NODE_EMBEDDED)
 /**
+ * Refresh hint in seconds, or zero when no usable window remains.
+ * This is not a permission to encrypt, deliver, or accept a message.
+ *
+ * # Safety
+ * peer must point to 32 readable bytes and data to len readable bytes.
+ */
+
+uint64_t veil_nostr_mail_checkpoint_lifetime(const uint8_t *peer,
+                                             const uint8_t *data,
+                                             size_t len)
+;
+#endif
+
+#if defined(VEIL_FFI_NODE_EMBEDDED)
+/**
  * Transfer public mailbox candidates to/from the host's encrypted profile.
  * Returns bytes written on export, 1 on successful import, 0 on failure.
  * Import with zero length clears the candidate set for the contact.
