@@ -2283,6 +2283,8 @@ async fn handle_ipc_send_inner(
                         && let Some(instance) = copy_for
                         && session_proven_instance(ctx, device) == Some(instance)
                     {
+                        let direct_until = deadline
+                            .min(tokio::time::Instant::now() + source_envelope::PUBLIC_CREDIT_WAIT);
                         let result = admit_direct_recoverable(
                             ctx,
                             &request.dst_node_id,
@@ -2293,15 +2295,42 @@ async fn handle_ipc_send_inner(
                             ordinary_public && can_relay,
                         )
                         .await;
-                        // Preserve the ordinary relay fallback if the short wait
-                        // expires. Do not retry a revoked or replaced binding or
-                        // fall through to a second seal when there is no hop.
+                        // A live alternative can close while waiting for its own
+                        // credits. Only a missing hop permits a final direct try.
+                        // Reuse the device seal and the original budget. Never
+                        // retry a rejected session or an accepted relay copy.
                         if ordinary_public
+                            && can_relay
                             && result == DirectAdmission::TimedOut
                             && device_matches_identity(ctx, device, &request.dst_node_id)
                             && session_proven_instance(ctx, device) == Some(instance)
                         {
-                            match relay_copy(false, deadline).await {
+                            let relay = relay_copy(false, deadline).await;
+                            let retry = if relay == DirectAdmission::Missing
+                                && tokio::time::Instant::now() < direct_until
+                            {
+                                Some(
+                                    admit_direct_recoverable(
+                                        ctx,
+                                        &request.dst_node_id,
+                                        device,
+                                        instance,
+                                        app_send_frame(
+                                            request,
+                                            sealed.as_ref().map(|(p, _, _)| p.as_slice()),
+                                        ),
+                                        direct_until,
+                                        false,
+                                    )
+                                    .await,
+                                )
+                            } else {
+                                None
+                            };
+                            source_envelope::note_credit_fallback(&relay, retry.as_ref());
+                            match retry.unwrap_or(relay) {
+                                // Missing normally starts another relay search.
+                                // This copy has already exhausted that path.
                                 DirectAdmission::Missing => result,
                                 other => other,
                             }
@@ -8972,6 +9001,53 @@ mod ratchet_send_tests {
         assert!(relay.try_recv().is_err());
         assert_eq!(&*direct.try_recv().unwrap().1, held.as_slice());
         assert!(direct.try_recv().is_err());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn ordinary_credit_recovers_when_the_alternate_hop_closes() {
+        for expired in [false, true] {
+            let mut fx = fixture(vec![PEER, RELAY]);
+            fx.session_instance = Some(PEER_INSTANCE);
+            let mut ctx = fx.ctx(true);
+            ctx.local_priority = veil_proto::ipc::LOCAL_RECOVERABLE_DATA_LANE;
+            let registry = Arc::new(RwLock::new(veil_session::SessionTxRegistry::with_capacity(
+                8,
+            )));
+            let mut direct = wlock!(registry).register(PEER);
+            let relay = wlock!(registry).register(RELAY);
+            ctx.session_tx_registry = Some(Arc::new(
+                veil_session::glue::SessionTxBroadcaster::new(registry.clone()),
+            ));
+            let held = vec![1; 6144];
+            for peer in [PEER, RELAY] {
+                assert!(rlock!(registry).send_to(&peer, ctx.local_priority, held.clone()));
+            }
+            let mut wh = sink().await;
+            let mut reply = SendReply::Inline(&mut wh);
+            let body = payload(false, b"still direct");
+            let mut send = Box::pin(handle_ipc_send(&mut reply, &body, &ctx));
+            assert!(futures::poll!(&mut send).is_pending());
+            tokio::time::advance(Duration::from_millis(251)).await;
+            assert!(futures::poll!(&mut send).is_pending());
+            // The alternate session disappears before it can accept any bytes.
+            tokio::time::advance(Duration::from_millis(if expired { 1750 } else { 200 })).await;
+            drop(relay);
+            assert_eq!(&*direct.try_recv().unwrap().1, held.as_slice());
+            send.await.unwrap();
+            if !expired {
+                let (_, frame) = direct.try_recv().expect("direct path still has time");
+                let packet =
+                    veil_proto::app::AppSendPayload::decode(&frame[veil_proto::HEADER_SIZE..])
+                        .unwrap();
+                let opened = fx
+                    .peer
+                    .open_payload(&ME, &packet.data, veil_util::unix_secs_now_u64())
+                    .unwrap();
+                assert!(opened.authenticated);
+                assert_eq!(opened.plaintext, b"still direct");
+            }
+            assert!(direct.try_recv().is_err());
+        }
     }
 
     async fn check_direct_credit(bounded: bool, private: bool) {

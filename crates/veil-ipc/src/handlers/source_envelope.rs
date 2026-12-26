@@ -232,6 +232,22 @@ pub(super) enum DirectAdmission {
     Rejected,
 }
 
+pub(super) const PUBLIC_CREDIT_WAIT: std::time::Duration = std::time::Duration::from_secs(2);
+
+fn trace_admission(rows: &std::sync::atomic::AtomicUsize) -> bool {
+    static TRACE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *TRACE
+        .get_or_init(|| std::env::var("VEIL_DIAG_DIRECT_ADMISSION").is_ok_and(|value| value == "1"))
+        && rows.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < 20_000
+}
+
+pub(super) fn note_credit_fallback(relay: &DirectAdmission, retry: Option<&DirectAdmission>) {
+    static ROWS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+    if trace_admission(&ROWS) {
+        log::info!(target: "veil::credit_fallback", "relay={relay:?} retry={retry:?}");
+    }
+}
+
 /// Retain a small direct frame briefly when the existing source
 /// credits are busy. Recheck admission before every poll that may queue it.
 pub(super) async fn admit_direct_recoverable(
@@ -260,15 +276,12 @@ pub(super) async fn admit_direct_recoverable(
     let deadline = deadline.min(if private {
         short
     } else {
-        started + std::time::Duration::from_secs(2)
+        started + PUBLIC_CREDIT_WAIT
     });
     // Local stand diagnostics only. Keep the payload and peer identifiers out
     // of the record, and distinguish expiry before the first queue poll.
-    static TRACE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     static ROWS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
-    let trace = *TRACE.get_or_init(|| {
-        std::env::var("VEIL_DIAG_DIRECT_ADMISSION").is_ok_and(|value| value == "1")
-    }) && ROWS.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < 20_000;
+    let trace = trace_admission(&ROWS);
     let bytes = frame.len();
     let mut pending =
         reg.send_local_source_to(device, veil_proto::ipc::LOCAL_RECOVERABLE_DATA_LANE, frame);
