@@ -1772,15 +1772,6 @@ async fn handle_ipc_send_inner(
     let ordinary_public = wait_for_credit && !private_network && !bounded_copy;
     let bounded_deadline = tokio::time::Instant::from_std(ctx.source_received_at)
         + veil_proto::ipc::LOCAL_BOUNDED_RELIABLE_MAX_AGE;
-    // Under primary activity, two direct neighbors share a paced DATA
-    // budget. A single sealed control can occupy most credits past 250 ms.
-    // Let explicitly age-bounded public copies wait through that turn,
-    // preserving the shorter ordinary relay fallback and private policy.
-    let credit_wait = if bounded_copy && !private_network {
-        std::time::Duration::from_secs(1)
-    } else {
-        std::time::Duration::from_millis(250)
-    };
     let credit_deadline = |deadline| {
         if bounded_copy {
             bounded_deadline
@@ -2230,12 +2221,12 @@ async fn handle_ipc_send_inner(
                 // first hop. An open session can survive a peer's network change
                 // long enough to keep accepting sends without delivering them.
                 let sealed_copy = &sealed;
+                let can_relay = !relay_control_compat
+                    && !request.my_other_devices
+                    && !request.require_ack
+                    && !delegated_device;
                 let relay_copy = |independent: bool, deadline| async move {
-                    if relay_control_compat
-                        || request.my_other_devices
-                        || request.require_ack
-                        || delegated_device
-                    {
+                    if !can_relay {
                         return DirectAdmission::Missing;
                     }
                     let (Some((payload, _, sender)), Some(instance)) = (sealed_copy, copy_for)
@@ -2299,7 +2290,7 @@ async fn handle_ipc_send_inner(
                             instance,
                             frame,
                             credit_deadline(deadline),
-                            credit_wait,
+                            ordinary_public && can_relay,
                         )
                         .await;
                         // Preserve the ordinary relay fallback if the short wait
@@ -2605,7 +2596,7 @@ async fn handle_ipc_send_inner(
                         instance,
                         app_send_frame(&send, Some(payload)),
                         credit_deadline(deadline),
-                        credit_wait,
+                        false,
                     )
                     .await
                 } else if hand_to_sealed_device(
@@ -8932,6 +8923,11 @@ mod ratchet_send_tests {
 
     #[tokio::test(start_paused = true)]
     async fn ordinary_public_credit_timeout_preserves_relay_delivery() {
+        check_credit_fallback(false).await;
+        check_credit_fallback(true).await;
+    }
+
+    async fn check_credit_fallback(late_relay: bool) {
         let mut fx = fixture(vec![PEER, RELAY]);
         fx.session_instance = Some(PEER_INSTANCE);
         let mut ctx = fx.ctx(true);
@@ -8940,7 +8936,7 @@ mod ratchet_send_tests {
             8,
         )));
         let mut direct = wlock!(registry).register(PEER);
-        let mut relay = wlock!(registry).register(RELAY);
+        let relay = (!late_relay).then(|| wlock!(registry).register(RELAY));
         ctx.session_tx_registry = Some(Arc::new(veil_session::glue::SessionTxBroadcaster::new(
             registry.clone(),
         )));
@@ -8952,9 +8948,13 @@ mod ratchet_send_tests {
         let body = payload(false, b"still reachable");
         let mut send = Box::pin(handle_ipc_send(&mut reply, &body, &ctx));
         assert!(futures::poll!(&mut send).is_pending());
+        let mut relay = relay.unwrap_or_else(|| wlock!(registry).register(RELAY));
         assert!(relay.try_recv().is_err());
         tokio::time::advance(Duration::from_millis(251)).await;
-        send.await.unwrap();
+        assert!(matches!(
+            futures::poll!(&mut send),
+            std::task::Poll::Ready(Ok(()))
+        ));
         let (_, frame) = relay.try_recv().unwrap();
         let forward =
             veil_proto::delivery::ForwardPayload::decode(&frame[veil_proto::HEADER_SIZE..])
@@ -9082,13 +9082,16 @@ mod ratchet_send_tests {
             if near_deadline {
                 tokio::time::advance(std::time::Duration::from_millis(101)).await;
             }
-            if bounded && !private && !near_deadline {
-                // A competing DATA producer may retain credit past 250 ms.
-                tokio::time::advance(std::time::Duration::from_millis(500)).await;
-                assert!(futures::poll!(&mut send).is_pending());
+            if !private && !near_deadline {
+                // No other session can carry this copy. Keep the original
+                // reservation across both the relay check and a long turn.
+                for ms in [251, 1000] {
+                    tokio::time::advance(std::time::Duration::from_millis(ms)).await;
+                    assert!(futures::poll!(&mut send).is_pending());
+                }
             }
             if expire_wait {
-                let ms = if bounded && !private { 501 } else { 251 };
+                let ms = if private { 251 } else { 750 };
                 tokio::time::advance(std::time::Duration::from_millis(ms)).await;
             }
             assert_eq!(queued.try_recv().unwrap(), Vec::<u8>::new());

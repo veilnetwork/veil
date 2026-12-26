@@ -241,18 +241,27 @@ pub(super) async fn admit_direct_recoverable(
     instance: [u8; 16],
     frame: Vec<u8>,
     deadline: tokio::time::Instant,
-    max_wait: std::time::Duration,
+    ordinary_relay_fallback: bool,
 ) -> DirectAdmission {
     use std::task::Poll;
     let Some(reg) = ctx.session_tx_registry.as_deref() else {
         return DirectAdmission::Missing;
     };
     let admission = ctx.pnet_admission.as_deref();
-    if ctx.app_registry.peer_revocations_enabled() && admission.is_none() {
+    let private = ctx.app_registry.peer_revocations_enabled();
+    if private && admission.is_none() {
         return DirectAdmission::Rejected;
     }
     let started = tokio::time::Instant::now();
-    let deadline = deadline.min(started + max_wait);
+    let short = started + std::time::Duration::from_millis(250);
+    // Two neighbors share the paced DATA budget while media is active.
+    // Leave room for another turn without changing the caller's lifetime,
+    // the private-network cap, or the number of source credits.
+    let deadline = deadline.min(if private {
+        short
+    } else {
+        started + std::time::Duration::from_secs(2)
+    });
     // Local stand diagnostics only. Keep the payload and peer identifiers out
     // of the record, and distinguish expiry before the first queue poll.
     static TRACE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
@@ -291,14 +300,35 @@ pub(super) async fn admit_direct_recoverable(
             }
         })
     });
-    let outcome = tokio::time::timeout_at(deadline, result)
-        .await
-        .unwrap_or(DirectAdmission::TimedOut);
+    // Give a live alternative its usual 250 ms fallback. If there is no
+    // other first hop, keep polling the same reservation. Dropping this
+    // future would put the frame at the back of the semaphore queue.
+    tokio::pin!(result);
+    let first = if ordinary_relay_fallback {
+        short.min(deadline)
+    } else {
+        deadline
+    };
+    let has_alternative = || {
+        reg.active_node_ids()
+            .iter()
+            .any(|hop| hop != recipient && hop != device && reg.has_active_session(hop))
+    };
+    let (outcome, budget_end) = match tokio::time::timeout_at(first, &mut result).await {
+        Ok(outcome) => (outcome, deadline),
+        Err(_) if first < deadline && !has_alternative() => (
+            tokio::time::timeout_at(deadline, result)
+                .await
+                .unwrap_or(DirectAdmission::TimedOut),
+            deadline,
+        ),
+        Err(_) => (DirectAdmission::TimedOut, first),
+    };
     if trace {
         log::info!(
             target: "veil::direct_admission",
             "outcome={outcome:?} polled={waited_for_credit} bytes={bytes} budget_us={} elapsed_us={}",
-            deadline.saturating_duration_since(started).as_micros(),
+            budget_end.saturating_duration_since(started).as_micros(),
             started.elapsed().as_micros(),
         );
     }
