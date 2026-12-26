@@ -6,6 +6,7 @@
 
 - Wait briefly for send capacity on established direct sessions when application data competes with other traffic. Recheck session admission before using the available capacity.
 - Preserve relay fallback and the original send deadline. When an alternate hop disappears, retry the same sealed frame on the direct session once if time remains.
+- Update the locked etherparse dependency to 0.20.5 for RUSTSEC-2026-0720 and RUSTSEC-2026-0721.
 
 ## v0.12.14 — 2026-12-21
 
