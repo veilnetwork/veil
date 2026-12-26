@@ -2,6 +2,11 @@
 
 ## Unreleased
 
+## v0.12.15 — 2026-12-26
+
+- Wait briefly for send capacity on established direct sessions when application data competes with other traffic. Recheck session admission before using the available capacity.
+- Preserve relay fallback and the original send deadline. When an alternate hop disappears, retry the same sealed frame on the direct session once if time remains.
+
 ## v0.12.14 — 2026-12-21
 
 - Reuse responding Mainline DHT nodes across lookups and restarts. Accept numeric startup contacts through `global.mainline_seeds`. Rotate silent contacts while retaining fresh publication tokens for the current lookup.
